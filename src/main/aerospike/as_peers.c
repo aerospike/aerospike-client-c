@@ -939,8 +939,11 @@ as_peers_track_view(as_peers* peers, as_cluster* cluster, as_peer_record* rec)
 	rec->advertised = NULL;
 }
 
+// A peer omitted from the alternate list, or listed there with no hosts, is retried on the next
+// tend. It is only logged: it is not an invalid host, so it must not become the error that
+// initialization reports.
 static void
-as_peers_alt_missing_error(as_peers* peers, as_cluster* cluster, const char* name)
+as_peers_log_alt_missing(const char* name)
 {
 	as_error err;
 	as_error_update(&err, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING,
@@ -949,7 +952,6 @@ as_peers_alt_missing_error(as_peers* peers, as_cluster* cluster, const char* nam
 		"Configure alternate-access-address on the server or set use_services_alternate to false",
 		name);
 	as_log_warn("%s", err.message);
-	as_peers_record_error(peers, &err, true);
 }
 
 //---------------------------------
@@ -1275,7 +1277,7 @@ as_peers_validate_record(
 	as_peer_record* rec = as_vector_get(records, index);
 
 	if (rec->alt_missing) {
-		as_peers_alt_missing_error(peers, cluster, rec->node_name);
+		as_peers_log_alt_missing(rec->node_name);
 		return false;
 	}
 

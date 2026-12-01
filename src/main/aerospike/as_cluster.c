@@ -1231,11 +1231,11 @@ as_cluster_tend_nodes(as_cluster* cluster, as_error* err, bool is_init)
 
 		nodes = cluster->nodes;
 
-		// Abort cluster init if all peers of the seed are not reachable, or a peer has no
-		// alternate address, and fail_if_not_connected is true. Collisions and translation
-		// misses alone do not fail init.
+		// Abort cluster init if all peers of the seed are not reachable and fail_if_not_connected
+		// is true. A peer that is only missing from the alternate list, a collision and a
+		// translation miss are not invalid hosts: they are logged and retried on the next tend.
 		if (is_init && cluster->fail_if_not_connected && nodes->size == 1 &&
-			(peers.invalid_hosts.size > 0 || peers.alternate_missing)) {
+			peers.invalid_hosts.size > 0) {
 			if (peers.has_topology_error) {
 				*err = peers.topology_error;
 				status = err->code;

@@ -42,7 +42,8 @@ typedef struct as_peers_s {
 	bool view_changed;
 
 	// First translation, collision or alternate address error of this tend, replaced once by the
-	// first alternate address error. Valid when has_topology_error is true.
+	// first alternate address error of a peer that failed its own validation (a peer missing from
+	// the alternate list is only logged). Valid when has_topology_error is true.
 	bool has_topology_error;
 	bool alternate_missing;
 	as_error topology_error;

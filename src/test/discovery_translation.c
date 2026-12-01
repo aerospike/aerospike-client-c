@@ -1270,7 +1270,10 @@ log_capture_copy(as_log_level level, const char* needle, char* buf, size_t size)
 // Tests: alternate completeness and service translation
 //---------------------------------
 
-TEST(translation_alt_peer_only_in_standard, "N-14 peer present only in the standard list fails alternate init")
+// A peer omitted from the alternate list, or listed there with no hosts, is not an invalid host:
+// it is warned on every tend and never connected, so init does not fail.
+static void
+alt_peer_not_listed_connects(atf_test_result* __result__, const char* alt)
 {
 	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
@@ -1279,46 +1282,113 @@ TEST(translation_alt_peer_only_in_standard, "N-14 peer present only in the stand
 
 	char std[128];
 	format(std, sizeof(std), "[[B,,[127.0.0.1:%u]]]", b.port);
-	fake_node_set_peers(&s, 1, std, "[]");
+	fake_node_set_peers(&s, 1, std, alt);
 
 	as_config config;
 	fake_client c;
 	fake_config(&config, &s, true);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
-	assert_not_null(strstr(c.err.message, "Node B"));
-	assert_not_null(strstr(c.err.message, "alternate-access-address"));
-	assert_not_null(strstr(c.err.message, "use_services_alternate"));
-	fake_client_close(&c);
+	log_capture_start();
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 1);
+	assert_true(has_node(c.as, "S"));
 
-	// Both lists were requested in one command.
-	assert_true(fake_node_requests(&s, &s.peers_alt_requests) > 0);
+	// The peers generation is not advanced, so every tend reports B again.
+	uint64_t end = cf_getms() + 3000;
+
+	while (log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate", NULL) < 2 &&
+		cf_getms() < end) {
+		as_sleep(20);
+	}
+	assert_false(has_node(c.as, "B"));
+	fake_client_close(&c);
+	log_capture_stop();
+
+	// The tender has stopped, so every peers reply has been parsed: one warning per tend.
+	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate",
+		NULL);
+	assert_true(warnings >= 2);
+	assert_int_eq(warnings, fake_node_requests(&s, &s.peers_alt_requests));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
+	assert_int_eq(fake_node_requests(&b, &b.accepts), 0);
 
 	fake_node_stop(&b);
 	fake_node_stop(&s);
 }
 
-TEST(translation_alt_empty_host_list, "N-14 empty alternate host list fails alternate init")
+TEST(translation_alt_peer_only_in_standard, "N-14 CT-11 peer present only in the standard list does not fail alternate init")
+{
+	alt_peer_not_listed_connects(__result__, "[]");
+}
+
+TEST(translation_alt_empty_host_list, "N-14 empty alternate host list of a peer does not fail alternate init")
+{
+	alt_peer_not_listed_connects(__result__, "[[B,,[]]]");
+}
+
+// A peer that is only omitted is not an invalid host, so the unreachable peer is the reason init
+// fails and the omitted peer's -28 is not reported.
+TEST(translation_alt_omitted_and_unreachable_peer, "N-14 an omitted peer next to an unreachable peer fails init with the unreachable list")
 {
 	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
-	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
 	assert_true(fake_node_start(&s, "S"));
-	assert_true(fake_node_start(&b, "B"));
 
-	char std[128];
-	format(std, sizeof(std), "[[B,,[127.0.0.1:%u]]]", b.port);
-	fake_node_set_peers(&s, 1, std, "[[B,,[]]]");
+	fake_node_set_peers(&s, 1, "[[B,,[127.0.0.1:2]],[D,,[127.0.0.1:1]]]", "[[D,,[127.0.0.1:1]]]");
 
 	as_config config;
 	fake_client c;
 	fake_config(&config, &s, true);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
-	assert_not_null(strstr(c.err.message, "Node B"));
-	assert_not_null(strstr(c.err.message, "use_services_alternate"));
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_ERR_CLIENT);
+	assert_not_null(strstr(c.err.message, "Peers not reachable"));
+	assert_not_null(strstr(c.err.message, "127.0.0.1:1"));
+	assert_null(strstr(c.err.message, "127.0.0.1:2"));
+	assert_null(strstr(c.err.message, "use_services_alternate"));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
 	fake_client_close(&c);
 
-	fake_node_stop(&b);
+	fake_node_stop(&s);
+}
+
+// A peer that fails its own alternate validation is an invalid host, so it still fails init with
+// -28, whatever else is omitted.
+TEST(translation_alt_omitted_and_failed_peer, "N-14 an omitted peer does not hide a peer that fails its alternate validation")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	assert_true(fake_node_start(&d, "D"));
+	fake_node_set_service(&d, "127.0.0.1:1", "");
+
+	char std[160];
+	char alt[128];
+	format(std, sizeof(std), "[[B,,[127.0.0.1:2]],[D,,[127.0.0.1:%u]]]", d.port);
+	format(alt, sizeof(alt), "[[D,,[127.0.0.1:%u]]]", d.port);
+	fake_node_set_peers(&s, 1, std, alt);
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, true);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
+	assert_not_null(strstr(c.err.message, "Node D"));
+	assert_not_null(strstr(c.err.message, "use_services_alternate"));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Failed to connect to peer",
+		"AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING", "Node D", "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
+	fake_client_close(&c);
+
+	fake_node_stop(&d);
 	fake_node_stop(&s);
 }
 
@@ -1556,7 +1626,7 @@ TEST(translation_peers_default_port, "peer hosts without a port use the default 
 	}
 }
 
-TEST(translation_alt_peer_empty_service, "N-14 a peer without alternate service addresses fails init and names the setting")
+TEST(translation_alt_peer_empty_service, "N-14 a peer without alternate service addresses is an invalid host: init fails and names the setting")
 {
 	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
@@ -4322,6 +4392,8 @@ SUITE(discovery_translation, "pluggable discovery translation, topology and TLS 
 #ifdef DISCOVERY_FAKE_SERVERS
 	suite_add(translation_alt_peer_only_in_standard);
 	suite_add(translation_alt_empty_host_list);
+	suite_add(translation_alt_omitted_and_unreachable_peer);
+	suite_add(translation_alt_omitted_and_failed_peer);
 	suite_add(translation_alt_empty_service);
 	suite_add(translation_alt_empty_service_no_fail);
 	suite_add(translation_alt_missing_after_init);

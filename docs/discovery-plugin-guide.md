@@ -528,29 +528,30 @@ differs in these points:
 | Topic | C client | Java client |
 | --- | --- | --- |
 | Validation errors | `AEROSPIKE_ERR_PARAM` (-2). | `CLIENT_ERROR` (-1). |
-| Plugins across close | A sync `aerospike_close()` destroys every instance, and reconnect rebuilds the built-in, file-selected, code-selected, factory-set and binding ones; a table registered directly must be registered again. An async client releases every registration at close; see [Registration and ownership](#registration-and-ownership). | The provider is closed when the client closes; a translator has no close method. |
+| Plugins across close | A sync `aerospike_close()` destroys every instance, and reconnect rebuilds the built-in, file-selected, code-selected, factory-set and binding ones; a table registered directly must be registered again. An async client releases every registration at close; see [Registration and ownership](#registration-and-ownership). | The provider and the translator are each closed once after the client closes, and when construction fails. |
 | Selecting a registered name from code | `as_config_select_seed_provider()` and `as_config_select_address_translator()` call the factory at once, and again on every reconnect after a sync close. | Only the config file selects a registered name; the factory runs once, when the client is constructed. |
 | YAML factory options | Typed as SnakeYAML types them, with a few differences; see [Option values](yaml-config-discovery.md#option-values). | SnakeYAML 2.6. |
 | YAML aliases and merge keys | An alias to a collection works only in factory options and skipped content. Merge keys work only in factory options and directly under the blocks; anywhere else the client parses, they make the file invalid. See [Anchors, aliases and merge keys](yaml-config-discovery.md#anchors-aliases-and-merge-keys). | Applied everywhere. |
 | `ip_map` | Also rewrites configured seeds, and is ignored with a warning while another translator is registered; see [Built-ins](#built-ins). | Applies to the addresses servers advertise; no warning. |
 | Static `use_services_alternate` on reload | Not re-applied; only `dynamic.client.use_service_alternative` changes a running client. | Re-applied. |
-| aws-tags timeouts | One `timeout_ms`, default 5000; `init_timeout_ms` is accepted and ignored. | `timeout_ms` 2000, and `init_timeout_ms` 10000 for the first refresh. |
+| Init failure codes | With `fail_if_not_connected`, when initialization finds only the seed node and a peer is unreachable, `aerospike_connect()` returns the strict translation miss (-25), collision (-26) or missing alternate service address (-28) recorded for a peer in that tend, -28 first, instead of `Peers not reachable: ...`. A peer with no alternate service address of its own is unreachable; a miss or a collision alone does not fail initialization. `force_single_node` returns the seed's own error, for example -25 or -28; see [Status codes](#status-codes). | `CLIENT_ERROR` (-1): `Peers not reachable: ...` for the peers, and `Seed <host> <port> failed: ...` for `force_single_node`. A rejected seed with no seed left is typed as in the C client. |
 | Hostname address move | Only a node whose address is one of its hostname's addresses moves; the new address becomes the hostname's preferred address, and a collision has its own warning; see [Nodes behind a hostname with several addresses](#nodes-behind-a-hostname-with-several-addresses). | Also moves a node matched to a hostname only through a loopback address, records no preferred address, and logs a collision as a translation collision. |
 
 ## Nodes behind a hostname with several addresses
 
 A new peer whose hostname resolves to several addresses is connected one address at a time, the
 address last accepted for that hostname and port first. The next address starts 250 ms after the
-previous one, or at once when a connect fails. Each connect has the full `conn_timeout_ms`, and all
-of them end within one tend interval, so a silent address cannot hold the tend longer than that.
+previous one, or at once when a connect fails. Each connect has the full `conn_timeout_ms` (the
+tend interval when it is 0), and all of them end within one tend interval, so a silent address
+cannot hold the tend longer than that.
 When no connect completes, the error is
 `No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms within tend interval <ti>ms`,
 followed by `; first failure: <address> <port> <reason>` when a connect or TLS handshake failed.
 
 A seed whose hostname resolves to several addresses is connected the same way, in the order the
 resolver returned the addresses, with no preferred address. The connects of a seed are not bounded
-by the tend interval: each has the full `conn_timeout_ms`, so a seed whose `n` addresses are all
-silent fails after `(n - 1) x 250 ms + conn_timeout_ms`. The first address that connects is
+by the tend interval: each has the full connect timeout, so a seed whose `n` addresses are all
+silent fails after `(n - 1) x 250 ms` plus that timeout. The first address that connects is
 validated as a seed. When that address is rejected, its peers refresh fails, or it has no peers,
 the remaining addresses are tried the same way. When no address connects, the error is
 `No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms`, and

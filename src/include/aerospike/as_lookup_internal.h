@@ -148,6 +148,56 @@ as_lookup_validate_any(
 
 /**
  * @private
+ * Addresses of a seed host, validated one after the other.
+ */
+typedef struct as_lookup_seed_s as_lookup_seed;
+
+/**
+ * @private
+ * Start validating the addresses of host that as_lookup_host() returned in iter. The iterator
+ * stays owned by the caller and must outlive the result, which as_lookup_seed_end() frees.
+ */
+as_lookup_seed*
+as_lookup_seed_start(
+	struct as_cluster_s* cluster, struct as_host_s* host, as_address_iterator* iter
+	);
+
+/**
+ * @private
+ * Validate the next address of the seed host as a seed, with load balancer detection, and return
+ * true with the result of that one validation in status, as as_lookup_node() returns it. On
+ * success node_info holds the node. Return false when no address is left.
+ *
+ * A single address is validated as as_lookup_node() does. With several addresses, connects start
+ * one at a time in resolver order, the next one 250 ms after the previous or as soon as a connect
+ * fails or times out. Every connect has the full connect timeout, conn_timeout_ms or tend_interval
+ * when that is zero, and the race has no overall deadline. The first address whose TCP connect
+ * completes is validated on that socket. Its TLS handshake ends after the connect timeout. Login
+ * keeps login_timeout_ms and info requests conn_timeout_ms, so a winner that goes silent after its
+ * TCP connect costs the connect timeout with TLS, login_timeout_ms with a user, or otherwise
+ * conn_timeout_ms; with conn_timeout_ms zero its info requests have no deadline. The next call
+ * races the addresses that remain, their connects restarted.
+ *
+ * When no address connects and no earlier address got as far as validation, the status is
+ * AEROSPIKE_ERR_CONNECTION, "No connection to <host> <port> completed for <n> addresses with
+ * connect timeout <t>ms", n being all addresses of the host, with the first connect failure
+ * appended. Otherwise false is returned and the caller keeps the error of the first validation.
+ */
+bool
+as_lookup_seed_next(
+	as_lookup_seed* seed, as_error* err, as_status* status, struct as_node_info_s* node_info,
+	bool* alternate_missing
+	);
+
+/**
+ * @private
+ * Release the result of as_lookup_seed_start().
+ */
+void
+as_lookup_seed_end(as_lookup_seed* seed);
+
+/**
+ * @private
  * Record addr as the address last accepted for host name and port, at the node node_name.
  * Tend thread only.
  */

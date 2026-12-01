@@ -896,6 +896,7 @@ typedef struct {
 	char addrs[RESOLVER_MAX_ADDRS][16];
 	uint32_t count;
 	uint32_t lookups;
+	uint64_t first_lookup_us;
 
 	// Each lookup sleeps delay_ms, and the thread of the last delayed lookup is recorded.
 	uint32_t delay_ms;
@@ -938,7 +939,9 @@ resolver_getaddrinfo(
 		pthread_mutex_unlock(&g_resolver_lock);
 		return getaddrinfo(node, service, hints, res);
 	}
-	e->lookups++;
+	if (e->lookups++ == 0) {
+		e->first_lookup_us = cf_getus();
+	}
 
 	uint32_t delay_ms = e->delay_ms;
 
@@ -1043,6 +1046,7 @@ resolver_register(const char* name, ...)
 	if (e) {
 		e->count = 0;
 		e->lookups = 0;
+		e->first_lookup_us = 0;
 		e->delay_ms = 0;
 		e->delayed = false;
 
@@ -1066,6 +1070,17 @@ resolver_lookups(const char* name)
 	uint32_t lookups = e ? e->lookups : 0;
 	pthread_mutex_unlock(&g_resolver_lock);
 	return lookups;
+}
+
+// Time of the first lookup of the registered name since it was registered, 0 before it.
+static uint64_t
+resolver_first_lookup_us(const char* name)
+{
+	pthread_mutex_lock(&g_resolver_lock);
+	resolver_entry* e = resolver_find(name);
+	uint64_t us = e ? e->first_lookup_us : 0;
+	pthread_mutex_unlock(&g_resolver_lock);
+	return us;
 }
 
 // Make each later lookup of the registered name sleep delay_ms.
@@ -4857,6 +4872,414 @@ TEST(nodes_seeds_strict_miss_per_host,
 	}
 }
 
+//---------------------------------
+// Tests: seeds with several addresses (U-17)
+//---------------------------------
+
+typedef struct {
+	as_status status;
+	as_error err;
+	aerospike* client;
+	uint64_t begin_us;
+	uint64_t elapsed_ms;
+	uint64_t lookup_us;
+	uint32_t lookups;
+} seed_result;
+
+// Connect a client to config, whose seed is hostname, and time it. The client stays open, or is
+// NULL when the connect failed.
+static void
+seed_connect(as_config* config, const char* hostname, seed_result* r)
+{
+	r->client = aerospike_new(config);
+	r->begin_us = cf_getus();
+	r->status = aerospike_connect(r->client, &r->err);
+	r->elapsed_ms = (cf_getus() - r->begin_us) / 1000;
+	r->lookups = resolver_lookups(hostname);
+	r->lookup_us = resolver_first_lookup_us(hostname);
+	resolver_remove();
+
+	if (r->status != AEROSPIKE_OK) {
+		nodes_close(r->client);
+		r->client = NULL;
+	}
+}
+
+// Seed x named name at ip and port, which lists the live node B at FIRST. A node without peers is
+// an orphan, and the remaining addresses of its host are tried too.
+static bool
+seed_with_peer(fnode* x, fnode* b, const char* name, const char* ip, uint16_t port)
+{
+	uint16_t port_b = free_port();
+
+	if (port_b == 0 || !start_named(x, name, ip, port) || !start_named(b, "B", FIRST, port_b)) {
+		return false;
+	}
+	fnode_set_partitions(x, true);
+	set_peers(x, "[[B,,[%s:%u]]]", FIRST, port_b);
+	return true;
+}
+
+TEST(nodes_seed_stagger_hung_first_address,
+	"U-17 a seed whose first address hangs starts the second after the 250 ms stagger delay")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	assert_hung(&silent, SECOND, port);
+	assert_true(seed_with_peer(&x, &b, "X", FIRST, port));
+
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = 3000;
+	char hostname[64];
+	stagger_hostname(hostname, "seed-hung", SECOND, FIRST);
+	as_config_add_host(&config, hostname, port);
+
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	int64_t started = r.status == AEROSPIKE_OK ?
+		((int64_t)fnode_first_accept_us(&x) - (int64_t)r.begin_us) / 1000 : -1;
+	uint32_t size = r.status == AEROSPIKE_OK ? node_count(r.client->cluster) : 0;
+	as_node* node = r.status == AEROSPIKE_OK ? get_node(r.client->cluster, "X") : NULL;
+	bool at_x = node_at(node, &x);
+
+	if (node) {
+		as_node_release(node);
+	}
+
+	if (r.client) {
+		nodes_close(r.client);
+	}
+
+	// The first connect would have taken the whole 3000 ms before the second started.
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_that(started >= STAGGER_DELAY && started < STAGGER_DELAY + STAGGER_MARGIN,
+		"second address started at %lld ms", (long long)started);
+	assert_that(r.elapsed_ms < STAGGER_DELAY + STAGGER_MARGIN, "connect took %llu ms",
+		(unsigned long long)r.elapsed_ms);
+	assert_int_eq(size, 2);
+	assert_true(at_x);
+}
+
+TEST(nodes_seed_stagger_refused_first_address,
+	"U-17 a seed whose first address refuses starts the second at once")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	assert_true(seed_with_peer(&x, &b, "X", SECOND, port));
+
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = 1000;
+	char hostname[64];
+	stagger_hostname(hostname, "seed-refused", FIRST, SECOND);
+	as_config_add_host(&config, hostname, port);
+
+	// Timed from the seed lookup: client creation before it is slow under valgrind.
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	int64_t started = r.status == AEROSPIKE_OK && r.lookup_us ?
+		((int64_t)fnode_first_accept_us(&x) - (int64_t)r.lookup_us) / 1000 : -1;
+	as_node* node = r.status == AEROSPIKE_OK ? get_node(r.client->cluster, "X") : NULL;
+	bool at_x = node_at(node, &x);
+
+	if (node) {
+		as_node_release(node);
+	}
+
+	if (r.client) {
+		nodes_close(r.client);
+	}
+
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_that(started >= 0 && started < STAGGER_DELAY / 2, "second address started at %lld ms",
+		(long long)started);
+	assert_true(at_x);
+}
+
+TEST(nodes_seed_stagger_answering_first_one_connect,
+	"U-17 a seed whose first address answers is validated on one connect, the second never starts")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	DISCOVERY_SCOPED(fnode, y, fnode_stop);
+	assert_true(seed_with_peer(&x, &b, "X", FIRST, port));
+	assert_true(start_named(&y, "Y", SECOND, port));
+
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = 1000;
+	char hostname[64];
+	stagger_hostname(hostname, "seed-first", FIRST, SECOND);
+	as_config_add_host(&config, hostname, port);
+
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	uint32_t x_accepts = fnode_get(&x, &x.accepts);
+	uint32_t y_accepts = fnode_get(&y, &y.accepts);
+
+	if (r.client) {
+		nodes_close(r.client);
+	}
+
+	// The connect of the race is the one the node is validated on.
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_int_eq(x_accepts, 1);
+	assert_int_eq(y_accepts, 0);
+}
+
+TEST(nodes_seed_stagger_single_address_as_before,
+	"U-17 a seed with one address, or an IP literal, connects as before with no stagger")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	assert_true(seed_with_peer(&x, &b, "X", FIRST, port));
+
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = 600;
+	char hostname[64];
+	stagger_hostname(hostname, "seed-one", FIRST);
+	as_config_add_host(&config, hostname, port);
+
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	uint32_t x_accepts = fnode_get(&x, &x.accepts);
+
+	if (r.client) {
+		nodes_close(r.client);
+	}
+
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_int_eq(r.lookups, 1);
+	assert_int_eq(x_accepts, 1);
+
+	// A single hung address takes the connect timeout, with the error of a plain connect.
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	assert_hung(&silent, SECOND, port);
+
+	for (int literal = 0; literal <= 1; literal++) {
+		seeds_config(&config);
+		config.conn_timeout_ms = 600;
+
+		if (literal) {
+			as_config_add_host(&config, SECOND, port);
+		}
+		else {
+			stagger_hostname(hostname, "seed-one-hung", SECOND);
+			as_config_add_host(&config, hostname, port);
+		}
+
+		seed_connect(&config, hostname, &r);
+		info("%d %s", r.status, r.err.message);
+
+		assert_int_ne(r.status, AEROSPIKE_OK);
+		assert_that(r.elapsed_ms >= 600 - 50 && r.elapsed_ms < 600 + STAGGER_MARGIN,
+			"connect took %llu ms", (unsigned long long)r.elapsed_ms);
+		assert_that(!strstr(r.err.message, "addresses with connect timeout"), "%s",
+			r.err.message);
+	}
+}
+
+TEST(nodes_seed_stagger_every_address_hung,
+	"U-17 a seed whose addresses all hang gives each the full connect timeout, with no tend interval cap")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, hung1, fnode_stop);
+	DISCOVERY_SCOPED(fnode, hung2, fnode_stop);
+	assert_hung(&hung1, SECOND, port);
+	assert_hung(&hung2, THIRD, port);
+
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = 1000;
+	config.tender_interval = 300;
+	char hostname[64];
+	stagger_hostname(hostname, "seed-dead", SECOND, THIRD);
+	as_config_add_host(&config, hostname, port);
+
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	info("%d %s", r.status, r.err.message);
+
+	// The second address starts at 250 ms and ends at 1250 ms. The old loop took 2000 ms and a
+	// cap by the tend interval 300 ms.
+	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
+	assert_that(r.elapsed_ms >= 250 + 1000 - 50 && r.elapsed_ms < 250 + 1000 + STAGGER_MARGIN,
+		"connect took %llu ms", (unsigned long long)r.elapsed_ms);
+	assert_that(strstr(r.err.message, "completed for 2 addresses with connect timeout 1000ms"),
+		"%s", r.err.message);
+	assert_that(!strstr(r.err.message, "tend interval"), "%s", r.err.message);
+}
+
+TEST(nodes_seed_stagger_validation_error_reported,
+	"U-17 a seed whose connected address is rejected reports that error, not that no address connected")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	assert_true(start_named(&x, "X", FIRST, port));
+	fnode_set_empty_alt(&x, true);
+	assert_hung(&silent, SECOND, port);
+
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = 500;
+	config.use_services_alternate = true;
+	char hostname[64];
+	stagger_hostname(hostname, "seed-reject", FIRST, SECOND);
+	as_config_add_host(&config, hostname, port);
+
+	char rejected[128];
+	snprintf(rejected, sizeof(rejected), "Seed %s %u failed:", hostname, port);
+	uint32_t counts[LOG_COUNT_MAX];
+	log_count_start_many(rejected, "Failed to connect to seed", NULL);
+
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	log_count_stop_many(counts);
+	info("%d %s", r.status, r.err.message);
+
+	// The hung address is tried after the rejection and ends at its connect timeout.
+	assert_int_eq(r.status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"connect took %llu ms", (unsigned long long)r.elapsed_ms);
+	assert_that(strstr(r.err.message, "no alternate-access-address"), "%s", r.err.message);
+	assert_that(!strstr(r.err.message, "addresses with connect timeout"), "%s", r.err.message);
+	assert_int_eq(counts[0], 1);
+	assert_int_eq(counts[1], 0);
+}
+
+TEST(nodes_seed_stagger_orphan_then_remaining,
+	"U-17 a seed address without peers is dropped when the next address has some")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, orphan, fnode_stop);
+	DISCOVERY_SCOPED(fnode, y, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	assert_true(start_named(&orphan, "X", FIRST, port));
+	assert_true(seed_with_peer(&y, &b, "Y", SECOND, port));
+
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = 1000;
+	char hostname[64];
+	stagger_hostname(hostname, "seed-orphan", FIRST, SECOND);
+	as_config_add_host(&config, hostname, port);
+
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	uint32_t size = r.status == AEROSPIKE_OK ? node_count(r.client->cluster) : 0;
+	as_node* x_node = r.status == AEROSPIKE_OK ? get_node(r.client->cluster, "X") : NULL;
+	as_node* y_node = r.status == AEROSPIKE_OK ? get_node(r.client->cluster, "Y") : NULL;
+	bool at_y = node_at(y_node, &y);
+	bool has_x = x_node != NULL;
+
+	if (x_node) {
+		as_node_release(x_node);
+	}
+
+	if (y_node) {
+		as_node_release(y_node);
+	}
+
+	if (r.client) {
+		nodes_close(r.client);
+	}
+
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_int_eq(size, 2);
+	assert_false(has_x);
+	assert_true(at_y);
+}
+
+TEST(nodes_seed_stagger_force_single_node,
+	"U-17 force_single_node staggers the addresses of the first seed")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	assert_hung(&silent, SECOND, port);
+	assert_true(start_named(&x, "X", FIRST, port));
+	fnode_set_partitions(&x, true);
+
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = 3000;
+	config.force_single_node = true;
+	char hostname[64];
+	stagger_hostname(hostname, "seed-single", SECOND, FIRST);
+	as_config_add_host(&config, hostname, port);
+
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	int64_t started = r.status == AEROSPIKE_OK ?
+		((int64_t)fnode_first_accept_us(&x) - (int64_t)r.begin_us) / 1000 : -1;
+	info("%d %s", r.status, r.err.message);
+	as_node* node = r.status == AEROSPIKE_OK ? get_node(r.client->cluster, "X") : NULL;
+	bool at_x = node_at(node, &x);
+
+	if (node) {
+		as_node_release(node);
+	}
+
+	if (r.client) {
+		nodes_close(r.client);
+	}
+
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_that(started >= STAGGER_DELAY && started < STAGGER_DELAY + STAGGER_MARGIN,
+		"second address started at %lld ms", (long long)started);
+	assert_that(r.elapsed_ms < STAGGER_DELAY + STAGGER_MARGIN, "connect took %llu ms",
+		(unsigned long long)r.elapsed_ms);
+	assert_true(at_x);
+}
+
+TEST(nodes_seed_stagger_force_single_node_first_error,
+	"U-17 force_single_node whose seed addresses are all rejected reports the first rejection")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	DISCOVERY_SCOPED(fnode, y, fnode_stop);
+	assert_true(start_named(&x, "X", FIRST, port));
+	assert_true(start_named(&y, "Y", SECOND, port));
+	fnode_set_empty_alt(&x, true);
+	fnode_set_empty_alt(&y, true);
+
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = 1000;
+	config.force_single_node = true;
+	config.use_services_alternate = true;
+	char hostname[64];
+	stagger_hostname(hostname, "seed-single-reject", FIRST, SECOND);
+	as_config_add_host(&config, hostname, port);
+
+	uint32_t y_requests = fnode_get(&y, &y.requests);
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	info("%d %s", r.status, r.err.message);
+
+	assert_int_eq(r.status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
+	assert_that(fnode_get(&y, &y.requests) > y_requests, "Y was not tried");
+	assert_that(strstr(r.err.message, "Node X "), "%s", r.err.message);
+	assert_that(!strstr(r.err.message, "Node Y "), "%s", r.err.message);
+}
+
 #endif // __linux__
 
 #else
@@ -4950,6 +5373,15 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 	suite_add(nodes_seeds_failed_alternate_missing);
 	suite_add(nodes_seeds_failed_lookup_listed);
 	suite_add(nodes_seeds_strict_miss_per_host);
+	suite_add(nodes_seed_stagger_hung_first_address);
+	suite_add(nodes_seed_stagger_refused_first_address);
+	suite_add(nodes_seed_stagger_answering_first_one_connect);
+	suite_add(nodes_seed_stagger_single_address_as_before);
+	suite_add(nodes_seed_stagger_every_address_hung);
+	suite_add(nodes_seed_stagger_validation_error_reported);
+	suite_add(nodes_seed_stagger_orphan_then_remaining);
+	suite_add(nodes_seed_stagger_force_single_node);
+	suite_add(nodes_seed_stagger_force_single_node_first_error);
 #endif
 #else
 	suite_add(nodes_fake_servers_skipped);

@@ -712,16 +712,15 @@ as_cluster_seed_node(
 			continue;
 		}
 
-		struct sockaddr* addr;
 		bool found_node = false;
 		bool listed = false;
 		bool rejected = false;
 		as_error rejection;
 		bool alternate_missing;
+		as_lookup_seed* addresses = as_lookup_seed_start(cluster, &host, &iter);
 
-		while (as_lookup_next(&iter, &addr)) {
-			status = as_lookup_node(cluster, &error_local, &host, addr, true, &node_info,
-				&alternate_missing);
+		while (as_lookup_seed_next(addresses, &error_local, &status, &node_info,
+			&alternate_missing)) {
 			
 			if (status == AEROSPIKE_OK) {
 				node = as_node_create(cluster, &node_info);
@@ -799,6 +798,7 @@ as_cluster_seed_node(
 				}
 			}
 		}
+		as_lookup_seed_end(addresses);
 		as_lookup_end(&iter);
 
 		if (! found_node) {
@@ -1712,24 +1712,34 @@ as_cluster_force_single_node(as_cluster* cluster, as_error* err)
 	}
 
 	as_node_info node_info;
-	struct sockaddr* addr;
 	as_node* node = NULL;
+	as_error first;
+	as_status first_status = AEROSPIKE_OK;
+	as_lookup_seed* addresses = as_lookup_seed_start(cluster, host, &iter);
 
-	while (as_lookup_next(&iter, &addr)) {
-		as_error_reset(err);
-		status = as_lookup_node(cluster, err, host, addr, true, &node_info, NULL);
+	as_error_reset(err);
 
+	while (as_lookup_seed_next(addresses, err, &status, &node_info, NULL)) {
 		if (status == AEROSPIKE_OK) {
 			node = as_node_create(cluster, &node_info);
 			break;
 		}
+
+		if (first_status == AEROSPIKE_OK) {
+			as_error_copy(&first, err);
+			first_status = status;
+		}
 	}
+	as_lookup_seed_end(addresses);
 	as_lookup_end(&iter);
 	as_seed_snapshot_release(seeds);
 
 	if (! node) {
-		// Return last error.
-		return status;
+		// Return first error.
+		if (first_status != AEROSPIKE_OK) {
+			as_error_copy(err, &first);
+		}
+		return first_status;
 	}
 
 	cluster->n_partitions = 4096;

@@ -547,6 +547,17 @@ When no connect completes, the error is
 `No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms within tend interval <ti>ms`,
 followed by `; first failure: <address> <port> <reason>` when a connect or TLS handshake failed.
 
+A seed whose hostname resolves to several addresses is connected the same way, in the order the
+resolver returned the addresses, with no preferred address. The connects of a seed are not bounded
+by the tend interval: each has the full `conn_timeout_ms`, so a seed whose `n` addresses are all
+silent fails after `(n - 1) x 250 ms + conn_timeout_ms`. The first address that connects is
+validated as a seed. When that address is rejected, its peers refresh fails, or it has no peers,
+the remaining addresses are tried the same way. When no address connects, the error is
+`No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms`, and
+when an address did connect but failed validation, that first validation error is reported
+instead. `force_single_node` connects its seed the same way. A seed with one address, or an IP
+literal, is connected as before.
+
 A node reached through a hostname, such as a load balancer name with one address per zone, moves
 to another address of that hostname when its own address stops answering. This needs no
 discovery or translation setting.

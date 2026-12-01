@@ -282,6 +282,30 @@ SWITCH_DONE:
 	return status;
 }
 
+// Translate the addresses a seed advertises. Under strict, a seed whose every address misses has
+// no usable address and is rejected with the first miss.
+static as_status
+as_lookup_translate_seed(
+	as_cluster* cluster, as_error* err, char* response, const char* node_name, const char* tls_name,
+	as_vector* hosts
+	)
+{
+	as_error first_error;
+	bool has_error = false;
+	as_status status = as_lookup_translate_services(cluster, err, response, node_name, tls_name,
+		hosts, &first_error, &has_error);
+
+	if (status != AEROSPIKE_OK) {
+		return status;
+	}
+
+	if (hosts->size == 0 && has_error && cluster->translation_on_miss == AS_TRANSLATION_STRICT) {
+		*err = first_error;
+		return err->code;
+	}
+	return AEROSPIKE_OK;
+}
+
 static as_status
 as_set_node_address(as_cluster* cluster, as_error* err, char* response, char* tls_name, as_node_info* node_info)
 {
@@ -298,10 +322,8 @@ as_set_node_address(as_cluster* cluster, as_error* err, char* response, char* tl
 	as_vector hosts;
 	as_vector_inita(&hosts, sizeof(as_host), 4);
 
-	as_error first_error;
-	bool has_error = false;
-	as_status status = as_lookup_translate_services(cluster, err, response, node_info->name,
-		tls_name, &hosts, &first_error, &has_error);
+	as_status status = as_lookup_translate_seed(cluster, err, response, node_info->name, tls_name,
+		&hosts);
 
 	if (status != AEROSPIKE_OK) {
 		as_vector_destroy(&hosts);
@@ -735,6 +757,10 @@ as_lookup_node_validate(
 	}
 
 	bool alt_validated = false;
+
+	// A strict seed must also have a translation for its own advertised addresses, even when load
+	// balancer detection is off for a local address.
+	bool strict_seed = detect_load_balancer && cluster->translation_on_miss == AS_TRANSLATION_STRICT;
 	as_status status;
 
 	node_info->host = *host;
@@ -767,8 +793,10 @@ as_lookup_node_validate(
 			}
 
 			// Disable load balancer detection since non-TLS address has already
-			// been retrieved via service info command.
+			// been retrieved via service info command. That list was already translated and
+			// as_switch_to_clear_socket() fails when every address misses.
 			detect_load_balancer = false;
+			strict_seed = false;
 
 			// The clear service address list was already required to be non-empty.
 			alt_validated = true;
@@ -791,8 +819,9 @@ as_lookup_node_validate(
 	}
 
 	// The alternate address list must contain the node itself, even when load balancer detection
-	// is not needed.
-	bool service = detect_load_balancer || (cluster->use_services_alternate && ! alt_validated);
+	// is not needed. A strict seed needs its advertised addresses to translate them.
+	bool service = detect_load_balancer || strict_seed ||
+		(cluster->use_services_alternate && ! alt_validated);
 
 	if (service) {
 		// Seed may be load balancer with changing address. Determine real address.
@@ -939,6 +968,20 @@ as_lookup_node_validate(
 
 		if (detect_load_balancer && service_value) {
 			status = as_set_node_address(cluster, err, service_value, host->tls_name, node_info);
+
+			if (status != AEROSPIKE_OK) {
+				cf_free(response);
+				as_node_info_destroy(node_info);
+				return status;
+			}
+		}
+		else if (strict_seed && service_value && *service_value) {
+			// Only a local seed gets here; any other seed took the load balancer branch.
+			as_vector hosts;
+			as_vector_inita(&hosts, sizeof(as_host), 4);
+			status = as_lookup_translate_seed(cluster, err, service_value, node_info->name,
+				host->tls_name, &hosts);
+			as_lookup_destroy_hosts(&hosts);
 
 			if (status != AEROSPIKE_OK) {
 				cf_free(response);

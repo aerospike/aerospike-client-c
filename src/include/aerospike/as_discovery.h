@@ -169,10 +169,20 @@ typedef enum as_translation_miss_policy_e {
 	 * endpoints. A peer that cannot be added is not created: the miss is logged
 	 * at warning level as an AEROSPIKE_ERR_TRANSLATION_MISS message naming the
 	 * translator, the node, the advertised host:port and the source list, and
-	 * the peer is retried on every tend. A miss alone does not fail
-	 * aerospike_connect(). When initialization fails for another reason, such
-	 * as no reachable seed, a recorded translation error is returned instead of
-	 * the generic connection error.
+	 * the peer is retried on every tend. A miss on a peer address alone does not
+	 * fail aerospike_connect(). When initialization fails for another reason,
+	 * such as no reachable seed, a recorded translation error is returned
+	 * instead of the generic connection error.
+	 *
+	 * A seed whose own advertised addresses all miss is not used, also when the
+	 * seed is a local address: the miss is logged at warning level as
+	 * "Seed <host> <port> failed: <message>" on every seed attempt and the next
+	 * seed is tried. aerospike_connect() fails with
+	 * AEROSPIKE_ERR_TRANSLATION_MISS only when no seed is left and
+	 * fail_if_not_connected is true; force_single_node returns it directly. A
+	 * seed with at least one translated address keeps working, a server that
+	 * returns no service address is kept, and AS_TRANSLATION_PASS_THROUGH never
+	 * rejects a seed.
 	 */
 	AS_TRANSLATION_STRICT
 } as_translation_miss_policy;
@@ -1490,7 +1500,8 @@ as_aws_credentials_set(as_aws_credentials* credentials, const char* access_key_i
  * mapped is false it is a miss: AS_TRANSLATION_PASS_THROUGH uses the advertised
  * host and port, AS_TRANSLATION_STRICT returns AEROSPIKE_ERR_TRANSLATION_MISS
  * naming translator_name, the node, the advertised host:port and the source
- * list.
+ * list. The cluster rejects a seed under strict when every address it
+ * advertises misses.
  *
  * On AEROSPIKE_OK, out receives a copy of the effective host and port with a
  * copy of endpoint->tls_name; the caller destroys it with as_host_destroy().

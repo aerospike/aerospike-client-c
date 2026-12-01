@@ -244,7 +244,15 @@ false (no mapping) for an advertised endpoint:
 - `AS_TRANSLATION_STRICT` (`strict`): the endpoint is dropped. A peer left without an endpoint is
   not added; the miss is logged at warning level as an `AEROSPIKE_ERR_TRANSLATION_MISS` message naming
   the translator, the node, the advertised `host:port` and the source list, and the peer is retried
-  on every tend. A miss alone does not fail `aerospike_connect()`.
+  on every tend. A miss on a peer address alone does not fail `aerospike_connect()`. A seed whose
+  own advertised addresses all miss, a local seed included, is not used: the miss is logged at
+  warning level as `Seed <host> <port> failed: <message>` on every seed attempt and the next seed is
+  tried. `aerospike_connect()` fails with `AEROSPIKE_ERR_TRANSLATION_MISS` only when no seed is left
+  and `fail_if_not_connected` is true, and `force_single_node` returns it directly. As with any
+  seed that fails, a rejected seed counts as an unreachable host, so with `fail_if_not_connected`
+  initialization still fails when the seed that connects finds no other node. A seed with at least
+  one translated address keeps working, a server that returns no service address is kept, and
+  `pass_through` never rejects a seed.
 
 Any other `on_miss` value fails `aerospike_connect()` with `AEROSPIKE_ERR_PARAM`.
 
@@ -487,7 +495,7 @@ rows through them.
 
 | Code | Name | Returned by |
 | --- | --- | --- |
-| -25 | `AEROSPIKE_ERR_TRANSLATION_MISS` | A strict miss: logged for a peer that cannot be added, returned by the conformance entry points, and returned by `aerospike_connect()` instead of the generic connection error when initialization fails for another reason after a miss was recorded. |
+| -25 | `AEROSPIKE_ERR_TRANSLATION_MISS` | A strict miss: logged for a peer that cannot be added, returned by the conformance entry points, and returned by `aerospike_connect()` instead of the generic connection error when initialization fails for another reason after a miss was recorded. Also a seed whose advertised addresses all miss: logged as `Seed <host> <port> failed: ...` on every seed attempt, and returned by `aerospike_connect()` only when no seed is left and `fail_if_not_connected` is true. |
 | -26 | `AEROSPIKE_ERR_TRANSLATION_COLLISION` | A peer with no address of its own, or a peer that stopped at another node's socket: logged for each such peer, and returned in the same way as -25. The message names the translator, `static-map` when none is registered, the peer, each address it skipped with the node that has it, in address order up to and including the one it stopped at (the first three, then how many more), and, after a socket collision, every address not tried, for example `Address translator static-map left node B with no address of its own: 10.0.0.1:3000 is used by A, lb.example.com:3000 is used by C. Not tried: 10.0.0.9:3000. Give each node its own reachable address or mapping`. A message longer than the error buffer cuts its lists with `...` and keeps the advice. See [Reading a collision message](#reading-a-collision-message). |
 | -27 | `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED` | `aerospike_connect()`, when the initial refresh fails or times out and no configured seed is left to fall back on. |
 

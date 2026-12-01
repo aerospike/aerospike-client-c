@@ -754,6 +754,8 @@ typedef struct fake_node_s {
 	char service_alt[256];
 	uint32_t peers_std_requests;
 	uint32_t peers_alt_requests;
+	uint32_t service_std_requests;
+	uint32_t service_alt_requests;
 	uint32_t accepts;
 } fake_node;
 
@@ -790,9 +792,11 @@ fake_node_reply(fake_node* n, char* body, char* out, size_t cap)
 		}
 		else if (strcmp(line, "service-clear-std") == 0) {
 			value = n->service_std;
+			n->service_std_requests++;
 		}
 		else if (strcmp(line, "service-clear-alt") == 0) {
 			value = n->service_alt;
+			n->service_alt_requests++;
 		}
 		else if (strcmp(line, "rebalance-generation") == 0) {
 			value = "0";
@@ -1484,21 +1488,25 @@ TEST(translation_alt_translated_peer, "N-2 alternate peers are translated and co
 	assert_true(fake_node_start(&s, "S"));
 	assert_true(fake_node_start(&b, "B"));
 
-	char std[128], alt[128], key[64], value[64];
+	char std[128], alt[128], key[64], value[64], skey[64];
 	format(std, sizeof(std), "[[B,,[127.0.0.1:%u]]]", b.port);
 	format(alt, sizeof(alt), "[[B,,[10.255.0.1:3000]]]");
 	fake_node_set_peers(&s, 1, std, alt);
 
+	// A strict seed must have a mapping for its own alternate address.
+	format(skey, sizeof(skey), "127.0.0.1:%u", s.port);
+	fake_node_set_service(&s, NULL, skey);
+
 	format(key, sizeof(key), "10.255.0.1:3000");
 	format(value, sizeof(value), "127.0.0.1:%u", b.port);
-	as_addr_map entries[] = {{key, value}};
+	as_addr_map entries[] = {{key, value}, {skey, skey}};
 
 	as_config config;
 	fake_client c;
 	fake_config(&config, &s, true);
 	config.translation.on_miss = AS_TRANSLATION_STRICT;
 	as_error err;
-	assert_int_eq(as_config_set_port_map_translator(&config, entries, 1, &err), AEROSPIKE_OK);
+	assert_int_eq(as_config_set_port_map_translator(&config, entries, 2, &err), AEROSPIKE_OK);
 
 	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
 	assert_int_eq(node_count(c.as), 2);
@@ -1559,22 +1567,26 @@ TEST(translation_wrong_list_miss, "U-13 a mapping for the standard address misse
 	assert_true(fake_node_start(&s, "S"));
 	assert_true(fake_node_start(&b, "B"));
 
-	char std[128], alt[128], key[64], value[64];
+	char std[128], alt[128], key[64], value[64], skey[64];
 	format(std, sizeof(std), "[[B,,[10.0.0.1:3000]]]");
 	format(alt, sizeof(alt), "[[B,,[10.255.0.1:3000]]]");
 	fake_node_set_peers(&s, 1, std, alt);
 
+	// A strict seed must have a mapping for its own alternate address.
+	format(skey, sizeof(skey), "127.0.0.1:%u", s.port);
+	fake_node_set_service(&s, NULL, skey);
+
 	// Only the standard address is mapped, but the client reads the alternate list.
 	format(key, sizeof(key), "10.0.0.1:3000");
 	format(value, sizeof(value), "127.0.0.1:%u", b.port);
-	as_addr_map entries[] = {{key, value}};
+	as_addr_map entries[] = {{key, value}, {skey, skey}};
 
 	as_config config;
 	fake_client c;
 	as_error err;
 	fake_config(&config, &s, true);
 	config.translation.on_miss = AS_TRANSLATION_STRICT;
-	assert_int_eq(as_config_set_port_map_translator(&config, entries, 1, &err), AEROSPIKE_OK);
+	assert_int_eq(as_config_set_port_map_translator(&config, entries, 2, &err), AEROSPIKE_OK);
 
 	// A strict miss alone does not fail init. The miss is logged and retried on later tends.
 	log_capture_start();
@@ -1600,21 +1612,25 @@ TEST(translation_miss_then_mapped, "N-6 a strict miss on one address is skipped 
 	assert_true(fake_node_start(&s, "S"));
 	assert_true(fake_node_start(&b, "B"));
 
-	char std[128], alt[160], key[64], value[64];
+	char std[128], alt[160], key[64], value[64], skey[64];
 	format(std, sizeof(std), "[[B,,[127.0.0.1:%u]]]", b.port);
 	format(alt, sizeof(alt), "[[B,,[10.255.0.9:3000,10.255.0.1:3000]]]");
 	fake_node_set_peers(&s, 1, std, alt);
 
+	// A strict seed must have a mapping for its own alternate address.
+	format(skey, sizeof(skey), "127.0.0.1:%u", s.port);
+	fake_node_set_service(&s, NULL, skey);
+
 	format(key, sizeof(key), "10.255.0.1:3000");
 	format(value, sizeof(value), "127.0.0.1:%u", b.port);
-	as_addr_map entries[] = {{key, value}};
+	as_addr_map entries[] = {{key, value}, {skey, skey}};
 
 	as_config config;
 	fake_client c;
 	as_error err;
 	fake_config(&config, &s, true);
 	config.translation.on_miss = AS_TRANSLATION_STRICT;
-	assert_int_eq(as_config_set_port_map_translator(&config, entries, 1, &err), AEROSPIKE_OK);
+	assert_int_eq(as_config_set_port_map_translator(&config, entries, 2, &err), AEROSPIKE_OK);
 
 	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
 	assert_int_eq(node_count(c.as), 2);
@@ -3425,7 +3441,7 @@ TEST(translation_service_translated, "N-8 translated service address replaces a 
 	fake_node_stop(&seed);
 }
 
-TEST(translation_service_strict_miss, "N-8 strict service misses are skipped, and the seed is kept when all miss")
+TEST(translation_service_strict_miss, "N-8 strict service misses are skipped; a seed whose addresses all miss is rejected with -25")
 {
 	DISCOVERY_SCOPED(fake_node, seed, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, real, fake_node_stop);
@@ -3456,15 +3472,22 @@ TEST(translation_service_strict_miss, "N-8 strict service misses are skipped, an
 	config.translation.on_miss = AS_TRANSLATION_STRICT;
 	assert_int_eq(as_config_set_port_map_translator(&config, entries, 1, &err), AEROSPIKE_OK);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	// A partial miss keeps the seed logic: the mapped address is used and no seed is rejected.
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+	uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, "Seed ", "failed:", NULL);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(rejected, 0);
 	as_nodes* nodes = as_nodes_reserve(c.as->cluster);
 	as_address* address = as_node_get_address(nodes->array[0]);
 	assert_int_eq(as_address_port((struct sockaddr*)&address->addr), real.port);
 	as_nodes_release(nodes);
 	fake_client_close(&c);
 
-	// Every advertised address misses: the misses are skipped, as if access-address were not
-	// configured, and the seed keeps its configured address.
+	// Every advertised address misses: the seed is not used and is rejected once, with the
+	// first miss.
 	fake_node_set_service(&seed, "10.9.9.9:1,10.9.9.8:1", NULL);
 	as_config_init(&config);
 	as_config_add_host(&config, seed_host, seed.port);
@@ -3473,23 +3496,348 @@ TEST(translation_service_strict_miss, "N-8 strict service misses are skipped, an
 	config.translation.on_miss = AS_TRANSLATION_STRICT;
 	assert_int_eq(as_config_set_port_map_translator(&config, entries, 1, &err), AEROSPIKE_OK);
 
+	char seed_needle[96];
+	format(seed_needle, sizeof(seed_needle), "Seed %s %u failed:", seed_host, seed.port);
+
 	log_capture_start();
-	as_status status = fake_client_connect(&c, &config);
+	status = fake_client_connect(&c, &config);
 	log_capture_stop();
+	rejected = log_capture_count(AS_LOG_LEVEL_WARN, seed_needle, "10.9.9.9:1", "port-map", NULL);
+	uint32_t per_address = log_capture_count(AS_LOG_LEVEL_WARN, "Failed to connect to seed", NULL);
 	uint32_t infos = log_capture_count(AS_LOG_LEVEL_INFO, "access-address is probably not configured",
 		NULL);
 
-	assert_int_eq(status, AEROSPIKE_OK);
-	assert_true(infos > 0);
-	assert_int_eq(node_count(c.as), 1);
-	nodes = as_nodes_reserve(c.as->cluster);
-	address = as_node_get_address(nodes->array[0]);
-	assert_int_eq(as_address_port((struct sockaddr*)&address->addr), seed.port);
-	as_nodes_release(nodes);
+	assert_int_eq(status, AEROSPIKE_ERR_TRANSLATION_MISS);
+	assert_not_null(strstr(c.err.message, "port-map"));
+	assert_not_null(strstr(c.err.message, "node N"));
+	assert_not_null(strstr(c.err.message, "10.9.9.9:1"));
+	assert_not_null(strstr(c.err.message, "standard"));
+	assert_int_eq(rejected, 1);
+	assert_int_eq(per_address, 0);
+	assert_int_eq(infos, 0);
 	fake_client_close(&c);
 
 	fake_node_stop(&real);
 	fake_node_stop(&seed);
+}
+
+//---------------------------------
+// Tests: seed rejected by a strict translation miss
+//---------------------------------
+
+// A strict config for fake seeds on loopback. second may be NULL.
+static as_status
+strict_seeds_config(as_config* config, const fake_node* first, const fake_node* second,
+	bool alternate, const as_addr_map* entries, uint32_t size)
+{
+	as_error err;
+	fake_config(config, first, alternate);
+
+	if (second) {
+		as_config_add_host(config, "127.0.0.1", second->port);
+	}
+	config->translation.on_miss = AS_TRANSLATION_STRICT;
+	return as_config_set_port_map_translator(config, entries, size, &err);
+}
+
+static void
+seed_failed_needle(char* buf, size_t size, const fake_node* n)
+{
+	format(buf, size, "Seed 127.0.0.1 %u failed:", n->port);
+}
+
+// Wait until the captured WARN messages that contain needle reach count.
+static bool
+wait_for_warn_count(const char* needle, uint32_t count, uint32_t timeout_ms)
+{
+	uint64_t end = cf_getms() + timeout_ms;
+
+	while (log_capture_count(AS_LOG_LEVEL_WARN, needle, NULL) < count) {
+		if (cf_getms() >= end) {
+			return false;
+		}
+		as_sleep(20);
+	}
+	return true;
+}
+
+TEST(translation_seed_strict_all_miss, "FR-44 a loopback seed whose advertised addresses all miss is rejected with -25 and one warning")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	fake_node_set_service(&s, "10.9.9.9:1,10.9.9.8:1", NULL);
+
+	as_addr_map entries[] = {{"10.1.1.1:1", "127.0.0.1:1"}};
+	as_config config;
+	fake_client c;
+	assert_int_eq(strict_seeds_config(&config, &s, NULL, false, entries, 1), AEROSPIKE_OK);
+
+	char needle[64];
+	seed_failed_needle(needle, sizeof(needle), &s);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, needle, "no mapping for node S",
+		"10.9.9.9:1", "port-map", NULL);
+	uint32_t per_address = log_capture_count(AS_LOG_LEVEL_WARN, "Failed to connect to seed", NULL);
+
+	assert_int_eq(status, AEROSPIKE_ERR_TRANSLATION_MISS);
+	assert_not_null(strstr(c.err.message, "port-map"));
+	assert_not_null(strstr(c.err.message, "node S"));
+	assert_not_null(strstr(c.err.message, "10.9.9.9:1"));
+	assert_not_null(strstr(c.err.message, "standard"));
+	assert_not_null(strstr(c.err.message, "pass_through"));
+	assert_int_eq(rejected, 1);
+	assert_int_eq(per_address, 0);
+	assert_true(fake_node_requests(&s, &s.service_std_requests) >= 1);
+	assert_null(c.as->cluster);
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
+}
+
+TEST(translation_seed_strict_next_seed, "FR-44 a rejected seed is skipped and the next seed connects")
+{
+	DISCOVERY_SCOPED(fake_node, a, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, c_node, fake_node_stop);
+	assert_true(fake_node_start(&a, "A"));
+	assert_true(fake_node_start(&b, "B"));
+	assert_true(fake_node_start(&c_node, "C"));
+
+	char key_b[64], key_c[64], list[128];
+	format(key_b, sizeof(key_b), "127.0.0.1:%u", b.port);
+	format(key_c, sizeof(key_c), "127.0.0.1:%u", c_node.port);
+	fake_node_set_service(&a, "10.9.9.9:1", NULL);
+	fake_node_set_service(&b, key_b, NULL);
+
+	// Each of B and C lists the other, so neither is dropped as unreferenced.
+	format(list, sizeof(list), "[[C,,[%s]]]", key_c);
+	fake_node_set_peers(&b, 1, list, NULL);
+	format(list, sizeof(list), "[[B,,[%s]]]", key_b);
+	fake_node_set_peers(&c_node, 1, list, NULL);
+
+	as_addr_map entries[] = {{key_b, key_b}, {key_c, key_c}};
+	as_config config;
+	fake_client c;
+	assert_int_eq(strict_seeds_config(&config, &a, &b, false, entries, 2), AEROSPIKE_OK);
+
+	char needle_a[64], needle_b[64];
+	seed_failed_needle(needle_a, sizeof(needle_a), &a);
+	seed_failed_needle(needle_b, sizeof(needle_b), &b);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	uint32_t rejected_a = log_capture_count(AS_LOG_LEVEL_WARN, needle_a, NULL);
+	uint32_t rejected_b = log_capture_count(AS_LOG_LEVEL_WARN, needle_b, NULL);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 2);
+	assert_true(has_node(c.as, "B"));
+	assert_true(has_node(c.as, "C"));
+	assert_false(has_node(c.as, "A"));
+	assert_int_eq(rejected_a, 1);
+	assert_int_eq(rejected_b, 0);
+	fake_client_close(&c);
+
+	fake_node_stop(&c_node);
+	fake_node_stop(&b);
+	fake_node_stop(&a);
+}
+
+TEST(translation_seed_strict_fallback, "FR-44 a fallback seed wins over a rejected seed")
+{
+	// With fail_if_not_connected one node would be left with a rejected host, which fails init
+	// as for any failed seed, so the fallback is checked without it.
+	for (int rejected_first = 0; rejected_first <= 1; rejected_first++) {
+		DISCOVERY_SCOPED(fake_node, a, fake_node_stop);
+		DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+		assert_true(fake_node_start(&a, "A"));
+		assert_true(fake_node_start(&b, "B"));
+
+		char key_b[64];
+		format(key_b, sizeof(key_b), "127.0.0.1:%u", b.port);
+		fake_node_set_service(&a, "10.9.9.9:1", NULL);
+		fake_node_set_service(&b, key_b, NULL);
+
+		as_addr_map entries[] = {{key_b, key_b}};
+		as_config config;
+		fake_client c;
+		const fake_node* first = rejected_first ? &a : &b;
+		const fake_node* second = rejected_first ? &b : &a;
+		assert_int_eq(strict_seeds_config(&config, first, second, false, entries, 1),
+			AEROSPIKE_OK);
+		config.fail_if_not_connected = false;
+
+		char needle[64];
+		seed_failed_needle(needle, sizeof(needle), &a);
+
+		log_capture_start();
+		as_status status = fake_client_connect(&c, &config);
+		log_capture_stop();
+		uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, needle, NULL);
+
+		assert_int_eq(status, AEROSPIKE_OK);
+		assert_int_eq(node_count(c.as), 1);
+		assert_true(has_node(c.as, "B"));
+		assert_int_eq(rejected, 1);
+		fake_client_close(&c);
+
+		fake_node_stop(&b);
+		fake_node_stop(&a);
+	}
+}
+
+TEST(translation_seed_strict_partial_and_empty, "FR-44 a seed with one mapped address, or an empty service reply, keeps the seed")
+{
+	for (int empty = 0; empty <= 1; empty++) {
+		DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+		assert_true(fake_node_start(&s, "S"));
+
+		char key[64], adv[128];
+		format(key, sizeof(key), "127.0.0.1:%u", s.port);
+
+		if (empty) {
+			fake_node_set_service(&s, NULL, NULL);
+		}
+		else {
+			format(adv, sizeof(adv), "10.9.9.9:1,%s", key);
+			fake_node_set_service(&s, adv, NULL);
+		}
+
+		as_addr_map entries[] = {{key, key}};
+		as_addr_map miss_entries[] = {{"10.1.1.1:1", "127.0.0.1:1"}};
+		as_config config;
+		fake_client c;
+		assert_int_eq(strict_seeds_config(&config, &s, NULL, false,
+			empty ? miss_entries : entries, 1), AEROSPIKE_OK);
+
+		log_capture_start();
+		as_status status = fake_client_connect(&c, &config);
+		log_capture_stop();
+		uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, "Seed ", "failed:", NULL);
+
+		assert_int_eq(status, AEROSPIKE_OK);
+		assert_int_eq(node_count(c.as), 1);
+		assert_int_eq(rejected, 0);
+		assert_true(fake_node_requests(&s, &s.service_std_requests) >= 1);
+		fake_client_close(&c);
+
+		fake_node_stop(&s);
+	}
+}
+
+TEST(translation_seed_pass_through_no_service, "FR-44 a pass-through loopback seed sends no service request")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	fake_node_set_service(&s, "10.9.9.9:1", "0.0.0.0:1");
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, false);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+	uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, "Seed ", "failed:", NULL);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 1);
+	assert_int_eq(fake_node_requests(&s, &s.service_std_requests), 0);
+	assert_int_eq(fake_node_requests(&s, &s.service_alt_requests), 0);
+	assert_int_eq(rejected, 0);
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
+}
+
+TEST(translation_seed_strict_reseed_warns, "FR-44 with fail_if_not_connected false the rejected seed is logged at init and on every re-seed")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	fake_node_set_service(&s, "10.9.9.9:1", NULL);
+
+	as_addr_map entries[] = {{"10.1.1.1:1", "127.0.0.1:1"}};
+	as_config config;
+	fake_client c;
+	assert_int_eq(strict_seeds_config(&config, &s, NULL, false, entries, 1), AEROSPIKE_OK);
+	config.fail_if_not_connected = false;
+
+	char needle[64];
+	seed_failed_needle(needle, sizeof(needle), &s);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+
+	// The init attempt logs one warning and the tend thread logs one more for each re-seed.
+	bool reseeded = status == AEROSPIKE_OK && wait_for_warn_count(needle, 2, 3000);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 0);
+	assert_true(reseeded);
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
+}
+
+TEST(translation_seed_strict_force_single_node, "FR-44 force_single_node with a strict all-miss seed returns -25")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	fake_node_set_service(&s, "10.9.9.9:1", NULL);
+
+	as_addr_map entries[] = {{"10.1.1.1:1", "127.0.0.1:1"}};
+	as_config config;
+	fake_client c;
+	assert_int_eq(strict_seeds_config(&config, &s, NULL, false, entries, 1), AEROSPIKE_OK);
+	config.force_single_node = true;
+
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_TRANSLATION_MISS);
+	assert_not_null(strstr(c.err.message, "node S"));
+	assert_not_null(strstr(c.err.message, "10.9.9.9:1"));
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
+}
+
+TEST(translation_alt_strict_seed_miss, "FR-44 an alternate-mode strict seed whose alternate address misses is rejected")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+
+	char skey[64];
+	format(skey, sizeof(skey), "127.0.0.1:%u", s.port);
+	fake_node_set_service(&s, NULL, skey);
+
+	// The alternate list is not empty, but its only address has no mapping.
+	as_addr_map entries[] = {{"10.1.1.1:1", "127.0.0.1:1"}};
+	as_config config;
+	fake_client c;
+	assert_int_eq(strict_seeds_config(&config, &s, NULL, true, entries, 1), AEROSPIKE_OK);
+
+	char needle[64];
+	seed_failed_needle(needle, sizeof(needle), &s);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+	uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, needle, NULL);
+
+	assert_int_eq(status, AEROSPIKE_ERR_TRANSLATION_MISS);
+	assert_not_null(strstr(c.err.message, "alternate"));
+	assert_not_null(strstr(c.err.message, "port-map"));
+	assert_not_null(strstr(c.err.message, "node S"));
+	assert_int_eq(rejected, 1);
+	assert_true(fake_node_requests(&s, &s.service_alt_requests) >= 1);
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
 }
 
 //---------------------------------
@@ -3866,6 +4214,14 @@ SUITE(discovery_translation, "pluggable discovery translation, topology and TLS 
 	suite_add(translation_peers_parser_inputs);
 	suite_add(translation_service_translated);
 	suite_add(translation_service_strict_miss);
+	suite_add(translation_seed_strict_all_miss);
+	suite_add(translation_seed_strict_next_seed);
+	suite_add(translation_seed_strict_fallback);
+	suite_add(translation_seed_strict_partial_and_empty);
+	suite_add(translation_seed_pass_through_no_service);
+	suite_add(translation_seed_strict_reseed_warns);
+	suite_add(translation_seed_strict_force_single_node);
+	suite_add(translation_alt_strict_seed_miss);
 	suite_add(translation_view_notifications);
 	suite_add(translation_view_not_tracked);
 	suite_add(translation_ip_map_ignored);

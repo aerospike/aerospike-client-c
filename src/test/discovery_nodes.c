@@ -3837,6 +3837,64 @@ TEST(nodes_seeds_failed_lookup_listed,
 	assert_that(strstr(err.message, second), "%s", err.message);
 }
 
+TEST(nodes_seeds_strict_miss_per_host,
+	"FR-44 a strict seed host whose addresses all miss is logged once, and one with a mapped address is used with no warning")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	DISCOVERY_SCOPED(fnode, y, fnode_stop);
+	assert_true(start_named(&x, "X", FIRST, port));
+	assert_true(start_named(&y, "Y", SECOND, port));
+	fnode_set_service_std(&x, "10.9.9.9:1");
+	fnode_set_service_std(&y, "10.9.9.8:1");
+
+	char y_addr[64];
+	fnode_addr(&y, y_addr, sizeof(y_addr));
+	as_addr_map entries[] = {{y_addr, y_addr}};
+
+	for (int mapped = 0; mapped <= 1; mapped++) {
+		if (mapped) {
+			fnode_set_service_std(&y, y_addr);
+		}
+
+		as_config config;
+		seeds_config(&config);
+		char hostname[64];
+		stagger_hostname(hostname, "strict", FIRST, SECOND);
+		as_config_add_host(&config, hostname, port);
+		config.translation.on_miss = AS_TRANSLATION_STRICT;
+		as_error err;
+		assert_int_eq(as_config_set_port_map_translator(&config, entries, 1, &err), AEROSPIKE_OK);
+
+		char rejected[128];
+		snprintf(rejected, sizeof(rejected), "Seed %s %u failed:", hostname, port);
+		uint32_t x_requests = fnode_get(&x, &x.requests);
+		uint32_t y_requests = fnode_get(&y, &y.requests);
+		uint32_t counts[LOG_COUNT_MAX];
+		log_count_start_many(rejected, "Failed to connect to seed", NULL);
+		as_status status = connect_error(&config, &err);
+		log_count_stop_many(counts);
+		resolver_remove();
+		info("%d %s", status, err.message);
+
+		assert_that(fnode_get(&x, &x.requests) > x_requests, "X was not tried");
+		assert_that(fnode_get(&y, &y.requests) > y_requests, "Y was not tried");
+		assert_int_eq(counts[1], 0);
+
+		if (mapped) {
+			assert_int_eq(status, AEROSPIKE_OK);
+			assert_int_eq(counts[0], 0);
+		}
+		else {
+			assert_int_eq(status, AEROSPIKE_ERR_TRANSLATION_MISS);
+			assert_that(strstr(err.message, "node X") && strstr(err.message, "10.9.9.9:1"), "%s",
+				err.message);
+			assert_int_eq(counts[0], 1);
+		}
+	}
+}
+
 #endif // __linux__
 
 #else
@@ -3914,6 +3972,7 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 	suite_add(nodes_seeds_failed_cut_to_fit);
 	suite_add(nodes_seeds_failed_alternate_missing);
 	suite_add(nodes_seeds_failed_lookup_listed);
+	suite_add(nodes_seeds_strict_miss_per_host);
 #endif
 #else
 	suite_add(nodes_fake_servers_skipped);

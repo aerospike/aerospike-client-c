@@ -650,6 +650,14 @@ as_seed_failures_end(as_seed_failures* f)
 	return f->message;
 }
 
+// A seed is rejected, not unreachable, when it answers but its own advertised addresses cannot be
+// used: a strict translation miss.
+static bool
+as_cluster_is_seed_rejected(as_status status)
+{
+	return status == AEROSPIKE_ERR_TRANSLATION_MISS;
+}
+
 static as_status
 as_cluster_seed_node(
 	as_cluster* cluster, as_error* err, as_peers* peers, as_seed_snapshot* seeds,
@@ -706,6 +714,8 @@ as_cluster_seed_node(
 		struct sockaddr* addr;
 		bool found_node = false;
 		bool listed = false;
+		bool rejected = false;
+		as_error rejection;
 		bool alternate_missing;
 
 		while (as_lookup_next(&iter, &addr)) {
@@ -764,10 +774,17 @@ as_cluster_seed_node(
 				break;
 			}
 			else {
-				if (enable_warnings) {
+				bool is_rejection = as_cluster_is_seed_rejected(status);
+
+				if (enable_warnings && ! is_rejection) {
 					as_log_warn("Failed to connect to seed %s %d. %s %s", host.name, host.port, as_error_string(status), error_local.message);
 				}
 				conn_status = status;
+
+				if (is_rejection && ! rejected) {
+					rejection = error_local;
+					rejected = true;
+				}
 
 				if (! has_topology_error &&
 					(alternate_missing || as_peers_is_topology_error(status))) {
@@ -785,6 +802,10 @@ as_cluster_seed_node(
 
 		if (! found_node) {
 			as_peers_add_invalid_host(peers, &host);
+
+			if (rejected) {
+				as_log_warn("Seed %s %d failed: %s", host.name, host.port, rejection.message);
+			}
 
 			if (! listed) {
 				as_seed_failures_add(&failures, &host, NULL);

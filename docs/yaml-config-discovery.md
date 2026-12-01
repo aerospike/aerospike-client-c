@@ -223,7 +223,7 @@ balancer; see [Deployment limits](discovery-plugin-guide.md#deployment-limits-aw
 | Value | Behaviour |
 | --- | --- |
 | `pass_through` (default) | Connect to the advertised endpoint unchanged. |
-| `strict` | Drop the endpoint. A peer left without an endpoint is not added: the miss is logged at warning level as an `AEROSPIKE_ERR_TRANSLATION_MISS` (-25) message and the peer is retried on every tend. |
+| `strict` | Drop the endpoint. A peer left without an endpoint is not added: the miss is logged at warning level as an `AEROSPIKE_ERR_TRANSLATION_MISS` (-25) message and the peer is retried on every tend. A seed whose own advertised addresses all miss is not used: the miss is logged at warning level as `Seed <host> <port> failed: ...` and the next seed is tried; `aerospike_connect()` fails with -25 only when no seed is left and `fail_if_not_connected` is true. |
 
 `port_map` keys and values: an IPv6 host is written in brackets, and a bracketed key must be
 quoted, because `[` starts a YAML flow sequence: `"[2001:db8::1]:3000": "lb.example.com:30001"`.

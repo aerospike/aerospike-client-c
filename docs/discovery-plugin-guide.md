@@ -131,8 +131,10 @@ provider is refreshed:
 - `AS_DISCOVERY_EXECUTION_TEND` (`tend`): the initial refresh runs on the connecting thread and later
   refreshes on the tend thread, every `refresh_interval_ms / tender_interval` tends, within
   `tend_refresh_deadline_ms` (default 100). The deadline is measured, not enforced: a late refresh
-  delays that tend and its result is discarded, and after three consecutive overruns the provider is
-  no longer refreshed and the initialization seeds are restored until the client is recreated.
+  delays that tend. A late call that succeeded is still published, a warning is logged and the
+  overrun is counted; a late call that returns an error keeps the previous seeds. After three
+  consecutive overruns the provider is no longer refreshed and the initialization seeds are
+  restored until the client is recreated.
 
 Nothing preempts a `tend` refresh: the tend thread waits for it to return. So a custom provider
 that declares `supports_deadline` and then overruns blocks the tend thread for the whole call, up
@@ -158,7 +160,8 @@ called once, on the connecting thread, in either mode, and no thread starts.
 
 `aws-tags` is thread-only because of latency: a cold EC2 call takes several hundred milliseconds,
 and on real AWS about 10% of warm calls took longer than 80 ms and about 3% longer than the 100 ms
-tend deadline. In `tend` mode such a provider would keep overrunning and be switched off.
+tend deadline. In `tend` mode such a provider would keep overrunning, be warned about, and be
+switched off after three consecutive overruns.
 
 `aerospike_connect()` checks the refresh settings of a periodic provider and fails with
 `AEROSPIKE_ERR_PARAM` when `refresh_interval_ms` is below the tend interval, when
@@ -211,10 +214,11 @@ occurrence.
 For every policy:
 
 - A failed refresh after initialization keeps the previous seeds. A successful refresh is published
-  even when its merged list is empty. While the list is empty and the cluster has no node, every
-  tend fails with `No seed host to connect to`, and the client reconnects only after a refresh
-  returns a seed: at most `refresh_interval_ms` (default 30 s) after the provider starts returning
-  hosts again, plus any delay of the provider's own, such as EC2's eventual consistency.
+  even when its merged list is empty or when it overran `tend_refresh_deadline_ms` or
+  `refresh_timeout_ms`. While the list is empty and the cluster has no node, every tend fails with
+  `No seed host to connect to`, and the client reconnects only after a refresh returns a seed: at
+  most `refresh_interval_ms` (default 30 s) after the provider starts returning hosts again, plus
+  any delay of the provider's own, such as EC2's eventual consistency.
 - The built-in providers reach an empty list differently. `aws-tags` returns an empty result when
   no running instance matches its filters, so `replace`, and `merge` or `discovery_only` without
   configured seeds, publish an empty list. `dns` reports a failure when no name resolves, so the

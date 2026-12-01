@@ -894,10 +894,7 @@ TEST(seed_snapshot_atomic, "M-6 concurrent reads and refresh publications never 
 
 	// One publication per tend. Keep publishing until the readers have seen many swaps, also
 	// when the scheduler runs the threads one at a time.
-	// A call stalled past the deadline by the scheduler is discarded, which is counted.
 	uint32_t tends = 0;
-	uint32_t discarded = 0;
-	uint32_t overruns = 0;
 
 	while (tends < STRESS_MAX_TENDS &&
 		(tends < STRESS_TENDS || as_load_uint32(&st.generations) < STRESS_GENERATIONS)) {
@@ -905,13 +902,6 @@ TEST(seed_snapshot_atomic, "M-6 concurrent reads and refresh publications never 
 
 		as_seed_manager_tend(m);
 		tends++;
-
-		uint32_t current = stats_of(m).overruns;
-
-		if (current == overruns + 1) {
-			discarded++;
-		}
-		overruns = current;
 
 		// A scheduler that runs one thread at a time, such as valgrind's, can keep running one
 		// side of the test. Past the stress phase, idle readers and this thread sleep, and each
@@ -940,7 +930,7 @@ TEST(seed_snapshot_atomic, "M-6 concurrent reads and refresh publications never 
 	assert_int_eq(st.bad, 0);
 	assert_true(st.generations >= STRESS_GENERATIONS);
 	assert_false(stats.tripped);
-	assert_int_eq(stats.publications + discarded, tends + 1);
+	assert_int_eq(stats.publications, tends + 1);
 }
 
 //---------------------------------
@@ -1499,7 +1489,7 @@ TEST(seed_tend_errors, "M-3/U-1 tend-mode provider errors keep the last seeds an
 
 typedef struct overrun_script_s {
 	uint32_t delay_ms;
-	const char* plan; // One char per call: 'o' overrun, 'e' on-time error, 'k' on-time ok.
+	const char* plan; // One char per call: 'o' late ok, 'l' late error, 'e' on-time error, 'k' on-time ok.
 } overrun_script;
 
 static as_status
@@ -1515,13 +1505,18 @@ overrun_step(fake_provider* fp, uint32_t call, as_error* err, as_seed_candidates
 		return fp_append(err, out, host);
 	}
 
+	if (kind == 'l') {
+		as_sleep(script->delay_ms);
+		return as_error_set_message(err, AEROSPIKE_ERR_CLIENT, "scripted late error");
+	}
+
 	if (kind == 'e') {
 		return as_error_set_message(err, AEROSPIKE_ERR_CLIENT, "scripted error");
 	}
 	return fp_append(err, out, host);
 }
 
-TEST(seed_tend_overrun, "M-4 an overrun blocks tend for its full duration, is discarded and counted")
+TEST(seed_tend_overrun, "M-4 an overrun blocks tend for its full duration; a late success is published, warned about and counted")
 {
 	as_config config;
 	as_error err;
@@ -1538,6 +1533,7 @@ TEST(seed_tend_overrun, "M-4 an overrun blocks tend for its full duration, is di
 	config.discovery.tend_refresh_deadline_ms = 20;
 	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
 	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c1:1");
+	uint32_t publications = stats_of(m).publications;
 
 	log_capture_start();
 	uint64_t begin = cf_getms();
@@ -1545,19 +1541,70 @@ TEST(seed_tend_overrun, "M-4 an overrun blocks tend for its full duration, is di
 	uint64_t elapsed = cf_getms() - begin;
 	log_capture_stop();
 	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Seed provider fake",
-		"exceeding tend_refresh_deadline_ms 20", "Result discarded", NULL), 1);
+		"exceeding tend_refresh_deadline_ms 20", "Consecutive overruns: 1", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Result discarded", NULL), 0);
 
-	// Measured, not preempted: tend waited for the whole call, then dropped its result.
+	// Measured, not preempted: tend waited for the whole call, then published its result.
 	assert_true(elapsed >= script.delay_ms);
 	assert_int_eq(fp.finished, 2);
-	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c1:1");
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c2:2");
+	assert_int_eq(stats_of(m).publications, publications + 1);
 	assert_int_eq(stats_of(m).overruns, 1);
 	assert_int_eq(stats_of(m).failures, 0);
+	assert_false(stats_of(m).tripped);
 
 	// An on-time call publishes and resets the count.
 	as_seed_manager_tend(m);
 	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c3:3");
 	assert_int_eq(stats_of(m).overruns, 0);
+	assert_int_eq(stats_of(m).failures, 0);
+	mgr_close(m, &config);
+	fp_settle(&fp);
+	fp_free(&fp);
+}
+
+TEST(seed_tend_overrun_error, "M-4/U-1 a late provider error keeps the previous snapshot and counts both the failure and the overrun")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	fake_provider fp;
+	char buf[256];
+	overrun_script script = {.delay_ms = 60, .plan = "klk"};
+
+	fp_init(&fp, true, true, NULL);
+	fp.step = overrun_step;
+	fp.arg = &script;
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	config.discovery.merge_policy = AS_SEED_REPLACE;
+	config.discovery.tend_refresh_deadline_ms = 20;
+	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c1:1");
+	uint32_t publications = stats_of(m).publications;
+
+	log_capture_start();
+	uint64_t begin = cf_getms();
+	as_seed_manager_tend(m);
+	uint64_t elapsed = cf_getms() - begin;
+	log_capture_stop();
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Seed provider fake", "refresh failed",
+		"scripted late error", "Keeping the previous seeds", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Seed provider fake",
+		"exceeding tend_refresh_deadline_ms 20", "Consecutive overruns: 1", NULL), 1);
+
+	assert_true(elapsed >= script.delay_ms);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c1:1");
+	assert_int_eq(stats_of(m).publications, publications);
+	assert_int_eq(stats_of(m).failures, 1);
+	assert_int_eq(stats_of(m).overruns, 1);
+	assert_false(stats_of(m).tripped);
+
+	// An on-time call publishes and resets the overrun count; the failure count is cumulative.
+	as_seed_manager_tend(m);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c3:3");
+	assert_int_eq(stats_of(m).publications, publications + 1);
+	assert_int_eq(stats_of(m).overruns, 0);
+	assert_int_eq(stats_of(m).failures, 1);
 	mgr_close(m, &config);
 	fp_settle(&fp);
 	fp_free(&fp);
@@ -1590,14 +1637,17 @@ TEST(seed_tend_breaker, "M-8 three consecutive overruns stop tend refreshes and 
 	as_seed_manager_add_hosts(m, add);
 	hosts_free(add);
 
+	// Late successes are published; the on-time error (call 4) keeps the previous snapshot.
 	uint32_t expect_overruns[] = {1, 2, 0, 1, 2, 0, 1, 2};
+	const char* expect_snap[] = {"c2:2", "c3:3", "c3:3", "c5:5", "c6:6", "c7:7", "c8:8", "c9:9"};
 
 	for (uint32_t i = 0; i < 8; i++) {
 		as_seed_manager_tend(m);
 		assert_int_eq(stats_of(m).overruns, expect_overruns[i]);
+		assert_string_eq(snap_str(m, buf, sizeof(buf)), expect_snap[i]);
 		assert_false(stats_of(m).tripped);
 	}
-	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c7:7");
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c9:9");
 	assert_int_eq(stats_of(m).failures, 1);
 
 	// Third consecutive overrun trips the breaker.
@@ -3639,6 +3689,7 @@ SUITE(discovery_seed_manager, "pluggable discovery seed manager and execution mo
 	suite_add(seed_tend_cadence);
 	suite_add(seed_tend_errors);
 	suite_add(seed_tend_overrun);
+	suite_add(seed_tend_overrun_error);
 	suite_add(seed_tend_breaker);
 	suite_add(seed_tend_breaker_thread_mode);
 	suite_add(seed_thread_context);

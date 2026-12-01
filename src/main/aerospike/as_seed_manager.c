@@ -1145,39 +1145,37 @@ as_seed_manager_tend(as_seed_manager* m)
 	uint64_t elapsed = (cf_getns() - begin) / (1000 * 1000);
 	count_refresh(m);
 
+	complete_refresh(m, status, &provider_err, &candidates, false);
+	as_seed_candidates_destroy(&candidates);
+
 	// Whole milliseconds, as in the Java client, so a DNS timeout_ms equal to the deadline holds.
-	if (elapsed > m->tend_refresh_deadline_ms) {
-		as_seed_candidates_destroy(&candidates);
-
+	if (elapsed <= m->tend_refresh_deadline_ms) {
 		pthread_mutex_lock(&m->lock);
-		uint32_t overruns = ++m->overruns;
+		m->overruns = 0;
 		pthread_mutex_unlock(&m->lock);
-
-		as_log_warn("Seed provider %s refresh took %" PRIu64 " ms, exceeding "
-			"tend_refresh_deadline_ms %u. Result discarded. Consecutive overruns: %u",
-			m->provider.name, elapsed, m->tend_refresh_deadline_ms, overruns);
-
-		if (overruns >= AS_SEED_MAX_OVERRUNS) {
-			pthread_mutex_lock(&m->lock);
-			m->tripped = true;
-			pthread_mutex_unlock(&m->lock);
-
-			snapshot_reserve(m->init);
-			publish_locked(m, m->init);
-
-			as_log_error("Seed provider %s exceeded tend_refresh_deadline_ms %u %u consecutive "
-				"times. It is no longer refreshed and the initial seeds are restored until the "
-				"client is restarted", m->provider.name, m->tend_refresh_deadline_ms, overruns);
-		}
 		return;
 	}
 
 	pthread_mutex_lock(&m->lock);
-	m->overruns = 0;
+	uint32_t overruns = ++m->overruns;
 	pthread_mutex_unlock(&m->lock);
 
-	complete_refresh(m, status, &provider_err, &candidates, false);
-	as_seed_candidates_destroy(&candidates);
+	as_log_warn("Seed provider %s refresh took %" PRIu64 " ms, exceeding "
+		"tend_refresh_deadline_ms %u. Consecutive overruns: %u",
+		m->provider.name, elapsed, m->tend_refresh_deadline_ms, overruns);
+
+	if (overruns >= AS_SEED_MAX_OVERRUNS) {
+		pthread_mutex_lock(&m->lock);
+		m->tripped = true;
+		pthread_mutex_unlock(&m->lock);
+
+		snapshot_reserve(m->init);
+		publish_locked(m, m->init);
+
+		as_log_error("Seed provider %s exceeded tend_refresh_deadline_ms %u %u consecutive "
+			"times. It is no longer refreshed and the initial seeds are restored until the "
+			"client is restarted", m->provider.name, m->tend_refresh_deadline_ms, overruns);
+	}
 }
 
 void

@@ -3045,7 +3045,7 @@ TEST(dns_tend_silent_resolver, "timeout_ms equal to tend_refresh_deadline_ms wit
 		if (v < 2) {
 			assert_int_eq(stats.overruns, 0);
 
-			// The overrun path does not count a failure.
+			// Each on-time silent refresh fails and is counted.
 			assert_int_eq(stats.failures, failures + 5);
 		}
 

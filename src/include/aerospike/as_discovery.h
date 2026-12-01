@@ -215,12 +215,14 @@ typedef enum as_discovery_execution_mode_e {
 	 * tends, after that tend's reseed attempt. Only providers whose
 	 * supports_deadline returns true are eligible. The deadline is measured, not
 	 * enforced: a refresh that takes longer than tend_refresh_deadline_ms, counted
-	 * in whole milliseconds, delays that tend and its result is discarded. After
-	 * three consecutive overruns the provider is no longer refreshed and the
-	 * initialization seeds are restored until the client is recreated. An on-time
-	 * refresh resets the count. Allowed for the DNS provider, whose timeout_ms must
-	 * then not exceed tend_refresh_deadline_ms, and for custom providers whose
-	 * supports_deadline returns true.
+	 * in whole milliseconds, delays that tend. A late call that succeeded is still
+	 * published, a warning is logged and the overrun is counted; a late call that
+	 * returns an error keeps the previous seeds. After three consecutive overruns
+	 * the provider is no longer refreshed and the initialization seeds are
+	 * restored until the client is recreated. An on-time refresh resets the
+	 * count; a late one does not. Allowed for the DNS provider, whose timeout_ms
+	 * must then not exceed tend_refresh_deadline_ms, and for custom providers
+	 * whose supports_deadline returns true.
 	 */
 	AS_DISCOVERY_EXECUTION_TEND
 } as_discovery_execution_mode;

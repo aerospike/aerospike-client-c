@@ -107,8 +107,8 @@ struct as_seed_manager_s {
 
 	as_seed_snapshot* current;
 
-	// Merged initialization seeds, before node addresses are appended. Restored by the tend-mode
-	// overrun breaker.
+	// Merged initialization seeds, before node addresses are appended. Non-NULL once
+	// initialization has published; the tend-mode refresh checks it.
 	as_seed_snapshot* init;
 
 	as_vector* /* <as_host> */ configured;
@@ -1169,11 +1169,8 @@ as_seed_manager_tend(as_seed_manager* m)
 		m->tripped = true;
 		pthread_mutex_unlock(&m->lock);
 
-		snapshot_reserve(m->init);
-		publish_locked(m, m->init);
-
 		as_log_error("Seed provider %s exceeded tend_refresh_deadline_ms %u %u consecutive "
-			"times. It is no longer refreshed and the initial seeds are restored until the "
+			"times. It is no longer refreshed and the last published seeds are kept until the "
 			"client is restarted", m->provider.name, m->tend_refresh_deadline_ms, overruns);
 	}
 }

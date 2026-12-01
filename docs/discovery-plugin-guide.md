@@ -133,8 +133,8 @@ provider is refreshed:
   `tend_refresh_deadline_ms` (default 100). The deadline is measured, not enforced: a late refresh
   delays that tend. A late call that succeeded is still published, a warning is logged and the
   overrun is counted; a late call that returns an error keeps the previous seeds. After three
-  consecutive overruns the provider is no longer refreshed and the initialization seeds are
-  restored until the client is recreated.
+  consecutive overruns the provider is no longer refreshed and the last published seeds are
+  kept until the client is recreated.
 
 Nothing preempts a `tend` refresh: the tend thread waits for it to return. So a custom provider
 that declares `supports_deadline` and then overruns blocks the tend thread for the whole call, up

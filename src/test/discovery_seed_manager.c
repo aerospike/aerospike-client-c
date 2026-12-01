@@ -1610,7 +1610,7 @@ TEST(seed_tend_overrun_error, "M-4/U-1 a late provider error keeps the previous 
 	fp_free(&fp);
 }
 
-TEST(seed_tend_breaker, "M-8 three consecutive overruns stop tend refreshes and restore the init snapshot")
+TEST(seed_tend_breaker, "M-8 three consecutive overruns stop tend refreshes and keep the last published snapshot")
 {
 	as_config config;
 	as_error err;
@@ -1631,7 +1631,7 @@ TEST(seed_tend_breaker, "M-8 three consecutive overruns stop tend refreshes and 
 	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
 	assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:9,c1:1");
 
-	// Node addresses appended after initialization are not part of the init snapshot.
+	// A node address appended after initialization is dropped by the next publication.
 	as_vector* add = as_vector_create(sizeof(as_host), 1);
 	hosts_add(add, "node", NULL, 7);
 	as_seed_manager_add_hosts(m, add);
@@ -1650,27 +1650,79 @@ TEST(seed_tend_breaker, "M-8 three consecutive overruns stop tend refreshes and 
 	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c9:9");
 	assert_int_eq(stats_of(m).failures, 1);
 
-	// Third consecutive overrun trips the breaker.
+	// Third consecutive overrun trips the breaker. Its own late result is published, nothing else.
+	uint32_t publications = stats_of(m).publications;
 	log_capture_start();
 	as_seed_manager_tend(m);
 	log_capture_stop();
 	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "Seed provider fake",
-		"no longer refreshed", NULL), 1);
+		"no longer refreshed", "last published seeds are kept", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "restored", NULL), 0);
 	assert_true(stats_of(m).tripped);
 	assert_int_eq(stats_of(m).overruns, 3);
-	assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:9,c1:1");
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c10:10");
+	assert_int_eq(stats_of(m).publications, publications + 1);
 	assert_int_eq(fp.calls, 10);
 
 	tend_n(m, 20);
 	assert_int_eq(fp.calls, 10);
-	assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:9,c1:1");
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c10:10");
+	assert_int_eq(stats_of(m).publications, publications + 1);
 
-	// The restored snapshot is still copy-on-write.
+	// The kept snapshot is still copy-on-write.
 	as_cluster cluster;
 	memset(&cluster, 0, sizeof(cluster));
 	cluster.seed_manager = m;
 	as_cluster_add_seed(&cluster, "late", NULL, 8);
-	assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:9,c1:1,late:8");
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c10:10,late:8");
+	mgr_close(m, &config);
+	fp_settle(&fp);
+	fp_free(&fp);
+}
+
+TEST(seed_tend_breaker_late_error, "M-8 a tripping late error keeps the last published snapshot, not the init one")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	fake_provider fp;
+	char buf[256];
+
+	// Call 1 is init, calls 2-3 overrun with a result, call 4 overruns with an error.
+	overrun_script script = {.delay_ms = 40, .plan = "kool"};
+
+	fp_init(&fp, true, true, NULL);
+	fp.step = overrun_step;
+	fp.arg = &script;
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	config.discovery.merge_policy = AS_SEED_REPLACE;
+	config.discovery.tend_refresh_deadline_ms = 20;
+	as_config_add_host(&config, "s", 9);
+	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:9,c1:1");
+	uint32_t publications = stats_of(m).publications;
+
+	tend_n(m, 2);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c3:3");
+	assert_int_eq(stats_of(m).overruns, 2);
+	assert_false(stats_of(m).tripped);
+
+	log_capture_start();
+	as_seed_manager_tend(m);
+	log_capture_stop();
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "Seed provider fake",
+		"no longer refreshed", "last published seeds are kept", NULL), 1);
+	assert_true(stats_of(m).tripped);
+	assert_int_eq(stats_of(m).overruns, 3);
+	assert_int_eq(stats_of(m).failures, 1);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c3:3");
+	assert_int_eq(stats_of(m).publications, publications + 2);
+	assert_int_eq(fp.calls, 4);
+
+	tend_n(m, 20);
+	assert_int_eq(fp.calls, 4);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c3:3");
+	assert_int_eq(stats_of(m).publications, publications + 2);
 	mgr_close(m, &config);
 	fp_settle(&fp);
 	fp_free(&fp);
@@ -3691,6 +3743,7 @@ SUITE(discovery_seed_manager, "pluggable discovery seed manager and execution mo
 	suite_add(seed_tend_overrun);
 	suite_add(seed_tend_overrun_error);
 	suite_add(seed_tend_breaker);
+	suite_add(seed_tend_breaker_late_error);
 	suite_add(seed_tend_breaker_thread_mode);
 	suite_add(seed_thread_context);
 	suite_add(seed_thread_initial_wait);

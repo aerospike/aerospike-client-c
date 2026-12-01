@@ -135,8 +135,8 @@ typedef struct as_seed_manager_stats_s {
 	bool in_refresh;
 
 	/**
-	 * True when three consecutive tend-mode overruns stopped refreshes and restored the
-	 * initialization seeds.
+	 * True when three consecutive tend-mode overruns stopped refreshes and the last
+	 * published seeds were kept.
 	 */
 	bool tripped;
 } as_seed_manager_stats;

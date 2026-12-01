@@ -543,10 +543,13 @@ discovery or translation setting.
 - The node moves only when its refresh failed in 3 tends in a row, and only when its address is
   one of the addresses its hostname resolved to: a seed whose address load balancer detection
   replaced, or a node matched to a hostname only through a loopback address, never moves. A
-  hostname with a single address never moves its node either.
-- Each tend tries one address, the one after the address tried last, skipping the node's own.
-  Connect, login and info requests end together within half the tend interval, or
-  `conn_timeout_ms` when that is set and smaller.
+  hostname that now resolves to one address other than the node's own, for example after the
+  address was changed, supplies that address as the candidate; a hostname whose only address is
+  the node's own supplies none.
+- Each tend tries one address, the one after the address tried last, skipping the node's own and
+  wrapping around, so a single other address is tried again in every tend. Connect, login and
+  info requests end together within half the tend interval, or `conn_timeout_ms` when that is set
+  and smaller.
 - The candidate must answer with the node's name. A candidate that is another node is skipped. A
   candidate that is also a healthy node, or a node moved in the same tend, is skipped with the
   warning `Address <host:port> of <hostname> is also node <other>, so node <name> does not move to it`.

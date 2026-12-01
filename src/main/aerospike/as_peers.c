@@ -1486,30 +1486,27 @@ as_peers_next_address(as_node* node, as_address_iterator* iter, struct sockaddr_
 	}
 
 	bool found = false;
+	uint32_t start = 0;
 
-	if (list.size > 1) {
-		uint32_t start = 0;
-
-		if (node->has_move_address) {
-			for (uint32_t i = 0; i < list.size; i++) {
-				if (as_address_equals(as_vector_get(&list, i),
-					(struct sockaddr*)&node->move_address)) {
-					start = i + 1;
-					break;
-				}
-			}
-		}
-
-		struct sockaddr* current = (struct sockaddr*)&as_node_get_address(node)->addr;
-
+	if (node->has_move_address) {
 		for (uint32_t i = 0; i < list.size; i++) {
-			struct sockaddr_storage* candidate = as_vector_get(&list, (start + i) % list.size);
-
-			if (! as_address_equals((struct sockaddr*)candidate, current)) {
-				memcpy(out, candidate, sizeof(struct sockaddr_storage));
-				found = true;
+			if (as_address_equals(as_vector_get(&list, i),
+				(struct sockaddr*)&node->move_address)) {
+				start = i + 1;
 				break;
 			}
+		}
+	}
+
+	struct sockaddr* current = (struct sockaddr*)&as_node_get_address(node)->addr;
+
+	for (uint32_t i = 0; i < list.size; i++) {
+		struct sockaddr_storage* candidate = as_vector_get(&list, (start + i) % list.size);
+
+		if (! as_address_equals((struct sockaddr*)candidate, current)) {
+			memcpy(out, candidate, sizeof(struct sockaddr_storage));
+			found = true;
+			break;
 		}
 	}
 	as_vector_destroy(&list);

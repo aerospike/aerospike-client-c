@@ -77,12 +77,12 @@ jobs:
           build aws-real-probe
           build conformance
 
-      # Conformance main of 2026-11-26
+      # Conformance main of 2026-11-30
       - name: Checkout conformance fixtures
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           repository: aerospike/aerospike-client-conformance
-          ref: ad070c54237112d8cbab2df0b40144a2df43e5fc
+          ref: db95780c309795df61bd9b2b1fb70d32088d98e1
           path: conformance
 
       # The collect action and the schema step pip-install into whatever python3 is on PATH, so
@@ -125,7 +125,7 @@ jobs:
 
       - name: Collect conformance report
         if: ${{ !cancelled() && steps.l1.outcome != 'skipped' }}
-        uses: aerospike/aerospike-client-conformance/.github/actions/collect-conformance-report@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+        uses: aerospike/aerospike-client-conformance/.github/actions/collect-conformance-report@db95780c309795df61bd9b2b1fb70d32088d98e1 # main
         with:
           reports-directory: target/conformance
           fixtures-directory: conformance

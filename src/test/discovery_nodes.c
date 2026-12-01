@@ -1808,7 +1808,7 @@ TEST(nodes_stagger_alternate_missing,
 	validate_opts opts = {.alternate = true};
 	stagger_result r;
 	validate_with(env.client->cluster, hostname, port, &opts, &r);
-	assert_int_eq(r.status, AEROSPIKE_ERR_INVALID_NODE);
+	assert_int_eq(r.status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
 	assert_true(r.alternate_missing);
 	assert_that(strstr(r.err.message, "no alternate-access-address"), "%s", r.err.message);
 }
@@ -1950,7 +1950,7 @@ TEST(nodes_peer_wrong_node_then_alternate_missing,
 	uint32_t counts[LOG_COUNT_MAX];
 	log_count_stop_many(counts);
 
-	assert_int_eq(status, AEROSPIKE_ERR_INVALID_NODE);
+	assert_int_eq(status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
 	assert_that(strstr(err.message, "Node X ") && strstr(err.message, "no alternate-access-address"),
 		"%s", err.message);
 	assert_int_eq(counts[0], 1);
@@ -3800,11 +3800,20 @@ TEST(nodes_seeds_failed_alternate_missing,
 	as_config_add_host(&config, FIRST, port);
 	as_config_add_host(&config, SECOND, port);
 	as_error err;
+	char rejected[128];
+	snprintf(rejected, sizeof(rejected), "Seed %s %u failed:", SECOND, port);
+	uint32_t counts[LOG_COUNT_MAX];
+	char skipped[128];
+	snprintf(skipped, sizeof(skipped), "Failed to connect to seed %s %u", SECOND, port);
+	log_count_start_many(rejected, skipped, NULL);
 	as_status status = connect_error(&config, &err);
+	log_count_stop_many(counts);
 	resolver_remove();
 	info("%d %s", status, err.message);
 
-	assert_int_eq(status, AEROSPIKE_ERR_INVALID_NODE);
+	assert_int_eq(status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
+	assert_int_eq(counts[0], 1);
+	assert_int_eq(counts[1], 0);
 	assert_that(strstr(err.message, "Node X ") && strstr(err.message, "no alternate-access-address") &&
 		strstr(err.message, "use_services_alternate (useServicesAlternate) is true"), "%s", err.message);
 	assert_that(! strstr(err.message, "Failed to connect to ["), "%s", err.message);

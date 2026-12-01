@@ -1285,7 +1285,7 @@ TEST(translation_alt_peer_only_in_standard, "N-14 peer present only in the stand
 	fake_client c;
 	fake_config(&config, &s, true);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_INVALID_NODE);
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
 	assert_not_null(strstr(c.err.message, "Node B"));
 	assert_not_null(strstr(c.err.message, "alternate-access-address"));
 	assert_not_null(strstr(c.err.message, "use_services_alternate"));
@@ -1313,7 +1313,7 @@ TEST(translation_alt_empty_host_list, "N-14 empty alternate host list fails alte
 	fake_client c;
 	fake_config(&config, &s, true);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_INVALID_NODE);
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
 	assert_not_null(strstr(c.err.message, "Node B"));
 	assert_not_null(strstr(c.err.message, "use_services_alternate"));
 	fake_client_close(&c);
@@ -1332,10 +1332,17 @@ TEST(translation_alt_empty_service, "N-14 empty service-clear-alt fails alternat
 	fake_client c;
 	fake_config(&config, &s, true);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_INVALID_NODE);
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
 	assert_not_null(strstr(c.err.message, "alternate-access-address"));
 	assert_not_null(strstr(c.err.message, "use_services_alternate"));
 	assert_not_null(strstr(c.err.message, "S"));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Seed 127.0.0.1", "use_services_alternate",
+		NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
 	fake_client_close(&c);
 
 	fake_node_stop(&s);
@@ -1356,15 +1363,21 @@ TEST(translation_alt_empty_service_no_fail, "N-14 without fail_if_not_connected 
 	as_status status = fake_client_connect(&c, &config);
 	log_capture_stop();
 
+	char failed[64];
+	format(failed, sizeof(failed), "Seed 127.0.0.1 %u failed:", s.port);
+
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_int_eq(node_count(c.as), 0);
-	assert_true(log_capture_count(AS_LOG_LEVEL_WARN, "use_services_alternate", NULL) > 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, failed, "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Cluster seed(s) failed", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
 	fake_client_close(&c);
 
 	fake_node_stop(&s);
 }
 
-TEST(translation_alt_missing_after_init, "N-14 without fail_if_not_connected a peer missing from the alternate list is logged on every tend")
+TEST(translation_alt_missing_after_init, "N-14 without fail_if_not_connected a peer missing from the alternate list is warned on every tend")
 {
 	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
@@ -1387,20 +1400,107 @@ TEST(translation_alt_missing_after_init, "N-14 without fail_if_not_connected a p
 
 	// The peers generation is not advanced, so every tend reports B again.
 	uint64_t end = cf_getms() + 3000;
-	uint32_t errors = 0;
+	uint32_t warnings = 0;
 
-	while ((errors = log_capture_count(AS_LOG_LEVEL_ERROR, "Node B", "use_services_alternate",
+	while ((warnings = log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate",
 		NULL)) < 2 && cf_getms() < end) {
 		as_sleep(20);
 	}
 	log_capture_stop();
 
-	assert_true(errors >= 2);
+	assert_true(warnings >= 2);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
 	assert_false(has_node(c.as, "B"));
 	fake_client_close(&c);
 
 	fake_node_stop(&b);
 	fake_node_stop(&s);
+}
+
+TEST(translation_alt_peer_missing_others_healthy, "N-14 a peer missing from the alternate list is warned on every tend while healthy nodes connect")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	assert_true(fake_node_start(&b, "B"));
+	assert_true(fake_node_start(&d, "D"));
+
+	char std[256], alt[128];
+	format(std, sizeof(std), "[[B,,[127.0.0.1:%u]],[D,,[127.0.0.1:%u]]]", b.port, d.port);
+	format(alt, sizeof(alt), "[[D,,[127.0.0.1:%u]]]", d.port);
+	fake_node_set_peers(&s, 1, std, alt);
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, true);
+
+	log_capture_start();
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 2);
+	assert_true(has_node(c.as, "S"));
+	assert_true(has_node(c.as, "D"));
+
+	// The peers generation is not advanced, so every tend reports B again.
+	uint64_t end = cf_getms() + 3000;
+	uint32_t warnings = 0;
+
+	while ((warnings = log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate",
+		NULL)) < 2 && cf_getms() < end) {
+		as_sleep(20);
+	}
+	log_capture_stop();
+
+	assert_true(warnings >= 2);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
+	assert_false(has_node(c.as, "B"));
+	fake_client_close(&c);
+
+	fake_node_stop(&d);
+	fake_node_stop(&b);
+	fake_node_stop(&s);
+}
+
+TEST(translation_alt_seed_missing_skipped, "N-14 a seed without an alternate address is warned once and the next seed is used")
+{
+	DISCOVERY_SCOPED(fake_node, a, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	assert_true(fake_node_start(&a, "A"));
+	assert_true(fake_node_start(&s, "S"));
+	assert_true(fake_node_start(&b, "B"));
+	fake_node_set_service(&a, "127.0.0.1:1", "");
+
+	char list[128];
+	format(list, sizeof(list), "[[B,,[127.0.0.1:%u]]]", b.port);
+	fake_node_set_peers(&s, 1, list, list);
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &a, true);
+	as_config_add_host(&config, "127.0.0.1", s.port);
+
+	char failed[64], skipped[64];
+	format(failed, sizeof(failed), "Seed 127.0.0.1 %u failed:", a.port);
+	format(skipped, sizeof(skipped), "Failed to connect to seed 127.0.0.1 %u", a.port);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 2);
+	assert_true(has_node(c.as, "S"));
+	assert_true(has_node(c.as, "B"));
+	assert_false(has_node(c.as, "A"));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, failed, "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, skipped, NULL), 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
+	fake_client_close(&c);
+
+	fake_node_stop(&b);
+	fake_node_stop(&s);
+	fake_node_stop(&a);
 }
 
 TEST(translation_standard_mode_compat, "standard mode keeps the single-command peers path")
@@ -1472,9 +1572,16 @@ TEST(translation_alt_peer_empty_service, "N-14 a peer without alternate service 
 	fake_client c;
 	fake_config(&config, &s, true);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_INVALID_NODE);
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
 	assert_not_null(strstr(c.err.message, "Node B"));
 	assert_not_null(strstr(c.err.message, "use_services_alternate"));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Failed to connect to peer",
+		"AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING", "Node B", "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
 	fake_client_close(&c);
 
 	fake_node_stop(&b);
@@ -3774,13 +3881,50 @@ TEST(translation_seed_strict_reseed_warns, "FR-44 with fail_if_not_connected fal
 	log_capture_start();
 	as_status status = fake_client_connect(&c, &config);
 
-	// The init attempt logs one warning and the tend thread logs one more for each re-seed.
-	bool reseeded = status == AEROSPIKE_OK && wait_for_warn_count(needle, 2, 3000);
+	// The init attempt logs one warning and the tend thread logs one more for each re-seed. The
+	// third warning is logged only after the tend of the first re-seed has ended.
+	bool reseeded = status == AEROSPIKE_OK && wait_for_warn_count(needle, 3, 5000);
 	log_capture_stop();
 
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_int_eq(node_count(c.as), 0);
 	assert_true(reseeded);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Tend error", NULL), 0);
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
+}
+
+TEST(translation_alt_seed_reseed_warns_once, "N-14 with fail_if_not_connected false a seed without an alternate address is logged once on init and on every re-seed")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	fake_node_set_service(&s, "127.0.0.1:1", "");
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, true);
+	config.fail_if_not_connected = false;
+
+	char needle[64];
+	seed_failed_needle(needle, sizeof(needle), &s);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	bool reseeded = status == AEROSPIKE_OK && wait_for_warn_count(needle, 3, 5000);
+	log_capture_stop();
+
+	uint32_t seed_warnings = log_capture_count(AS_LOG_LEVEL_WARN, needle, "use_services_alternate",
+		NULL);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 0);
+	assert_true(reseeded);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "use_services_alternate", NULL),
+		seed_warnings);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Tend error", NULL), 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Cluster seed(s) failed", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
 	fake_client_close(&c);
 
 	fake_node_stop(&s);
@@ -4181,6 +4325,8 @@ SUITE(discovery_translation, "pluggable discovery translation, topology and TLS 
 	suite_add(translation_alt_empty_service);
 	suite_add(translation_alt_empty_service_no_fail);
 	suite_add(translation_alt_missing_after_init);
+	suite_add(translation_alt_peer_missing_others_healthy);
+	suite_add(translation_alt_seed_missing_skipped);
 	suite_add(translation_standard_mode_compat);
 	suite_add(translation_peers_default_port);
 	suite_add(translation_alt_peer_empty_service);
@@ -4220,6 +4366,7 @@ SUITE(discovery_translation, "pluggable discovery translation, topology and TLS 
 	suite_add(translation_seed_strict_partial_and_empty);
 	suite_add(translation_seed_pass_through_no_service);
 	suite_add(translation_seed_strict_reseed_warns);
+	suite_add(translation_alt_seed_reseed_warns_once);
 	suite_add(translation_seed_strict_force_single_node);
 	suite_add(translation_alt_strict_seed_miss);
 	suite_add(translation_view_notifications);

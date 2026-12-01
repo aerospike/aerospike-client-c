@@ -130,9 +130,9 @@ as_lookup_node_until(
  * race at once.
  *
  * When no node is accepted, the first validation error is returned with its alternate_missing
- * flag. A missing alternate address is AEROSPIKE_ERR_INVALID_NODE too, so callers tell the cases
- * apart by the flag and their accept udata. Without a validation error, AEROSPIKE_ERR_INVALID_NODE
- * is returned after AS_LOOKUP_STOP, or when every validated node got AS_LOOKUP_NEXT, and otherwise
+ * flag. A missing alternate address is AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING, also flagged by
+ * alternate_missing. Without a validation error, AEROSPIKE_ERR_INVALID_NODE is returned after
+ * AS_LOOKUP_STOP, or when every validated node got AS_LOOKUP_NEXT, and otherwise
  * AEROSPIKE_ERR_CONNECTION, naming the first connect or TLS failure. An accepted address of a host
  * with several addresses is recorded as the last accepted one of host. Tend thread only.
  */

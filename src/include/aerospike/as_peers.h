@@ -92,14 +92,15 @@ void
 as_peers_move_node(as_peers* peers, struct as_cluster_s* cluster, struct as_node_s* node);
 
 /**
- * Return true if the status is a translation or collision error that initialization should
- * report instead of a generic connection failure. A missing alternate address is reported too,
- * but it is recognized by the alternate_missing flag of as_lookup_node(), not by its status.
+ * Return true if the status is a translation, collision or missing alternate address error that
+ * initialization should report instead of a generic connection failure.
  */
 static inline bool
 as_peers_is_topology_error(as_status status)
 {
-	return status == AEROSPIKE_ERR_TRANSLATION_MISS || status == AEROSPIKE_ERR_TRANSLATION_COLLISION;
+	return status == AEROSPIKE_ERR_TRANSLATION_MISS ||
+		status == AEROSPIKE_ERR_TRANSLATION_COLLISION ||
+		status == AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING;
 }
 
 bool

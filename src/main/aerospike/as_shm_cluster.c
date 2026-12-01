@@ -57,6 +57,9 @@ as_cluster_add_seeds(as_cluster* cluster);
 as_status
 as_cluster_tend(as_cluster* cluster, as_error* err, bool is_init);
 
+bool
+as_cluster_is_seed_rejected(as_status status);
+
 as_status
 as_node_ensure_login_shm(as_error* err, as_node* node);
 
@@ -805,7 +808,8 @@ as_shm_tender(void* userdata)
 			status = as_cluster_tend(cluster, &err, false);
 			as_store_uint64(&cluster_shm->timestamp, cf_getms());
 			
-			if (status != AEROSPIKE_OK) {
+			// A rejected seed was already logged in full by as_cluster_seed_node().
+			if (status != AEROSPIKE_OK && ! as_cluster_is_seed_rejected(status)) {
 				as_log_warn("Tend error: %s %s", as_error_string(status), err.message);
 			}
 		}

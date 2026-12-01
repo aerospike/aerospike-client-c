@@ -943,12 +943,12 @@ static void
 as_peers_alt_missing_error(as_peers* peers, as_cluster* cluster, const char* name)
 {
 	as_error err;
-	as_error_update(&err, AEROSPIKE_ERR_INVALID_NODE,
+	as_error_update(&err, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING,
 		"Node %s has no alternate-access-address and use_services_alternate "
 		"(useServicesAlternate) is true. "
 		"Configure alternate-access-address on the server or set use_services_alternate to false",
 		name);
-	as_log_error("%s", err.message);
+	as_log_warn("%s", err.message);
 	as_peers_record_error(peers, &err, true);
 }
 

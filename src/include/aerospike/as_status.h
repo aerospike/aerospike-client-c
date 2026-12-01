@@ -49,6 +49,11 @@ typedef enum as_status_e {
 	AEROSPIKE_ERR_SEED_DISCOVERY_FAILED = -27,
 
 	/**
+	 * use_services_alternate is true and a node has no alternate access address.
+	 */
+	AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING = -28,
+
+	/**
 	 * There is a conflict between metrics enable/disable and dynamic configuration metrics.
 	 */
 	AEROSPIKE_METRICS_CONFLICT = -20,

@@ -113,7 +113,7 @@ as_lookup_alternate_missing(
 		*alternate_missing = true;
 	}
 
-	return as_error_update(err, AEROSPIKE_ERR_INVALID_NODE,
+	return as_error_update(err, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING,
 		"Node %s%s%s has no alternate-access-address and use_services_alternate "
 		"(useServicesAlternate) is true. "
 		"Configure alternate-access-address on the server or set use_services_alternate to false",

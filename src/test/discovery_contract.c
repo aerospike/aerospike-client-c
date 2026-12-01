@@ -379,6 +379,7 @@ TEST(discovery_status_codes, "U-1 discovery status values and strings are fixed"
 	assert_int_eq(AEROSPIKE_ERR_TRANSLATION_MISS, -25);
 	assert_int_eq(AEROSPIKE_ERR_TRANSLATION_COLLISION, -26);
 	assert_int_eq(AEROSPIKE_ERR_SEED_DISCOVERY_FAILED, -27);
+	assert_int_eq(AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING, -28);
 	assert_int_eq(AEROSPIKE_METRICS_CONFLICT, -20);
 	assert_string_eq(as_error_string(AEROSPIKE_ERR_TRANSLATION_MISS),
 		"AEROSPIKE_ERR_TRANSLATION_MISS");
@@ -386,6 +387,8 @@ TEST(discovery_status_codes, "U-1 discovery status values and strings are fixed"
 		"AEROSPIKE_ERR_TRANSLATION_COLLISION");
 	assert_string_eq(as_error_string(AEROSPIKE_ERR_SEED_DISCOVERY_FAILED),
 		"AEROSPIKE_ERR_SEED_DISCOVERY_FAILED");
+	assert_string_eq(as_error_string(AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING),
+		"AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING");
 }
 
 TEST(discovery_topology_neutral_names, "U-11 public discovery surface has no topology-specific names")
@@ -2295,7 +2298,7 @@ TEST(discovery_on_miss_range, "U-2 FR-44 an on_miss other than pass-through or s
 	if (! advertised) {
 		if (as->config.use_services_alternate) {
 			// An empty alternate list is the alternate-address failure, not a miss.
-			assert_int_eq(status, AEROSPIKE_ERR_INVALID_NODE);
+			assert_int_eq(status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
 			assert_false(connected);
 		}
 		else {

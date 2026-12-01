@@ -651,11 +651,12 @@ as_seed_failures_end(as_seed_failures* f)
 }
 
 // A seed is rejected, not unreachable, when it answers but its own advertised addresses cannot be
-// used: a strict translation miss.
-static bool
+// used: a strict translation miss, or a missing alternate address.
+bool
 as_cluster_is_seed_rejected(as_status status)
 {
-	return status == AEROSPIKE_ERR_TRANSLATION_MISS;
+	return status == AEROSPIKE_ERR_TRANSLATION_MISS ||
+		status == AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING;
 }
 
 static as_status
@@ -1441,11 +1442,12 @@ as_cluster_tender(void* data)
 
 	while (cluster->valid) {
 		status = as_cluster_tend(cluster, &err, false);
-		
-		if (status != AEROSPIKE_OK) {
+
+		// A rejected seed was already logged in full by as_cluster_seed_node().
+		if (status != AEROSPIKE_OK && ! as_cluster_is_seed_rejected(status)) {
 			as_log_warn("Tend error: %s %s", as_error_string(status), err.message);
 		}
-		
+
 		// Convert tend interval into absolute timeout.
 		cf_clock_current_add(&delta, &abstime);
 		
@@ -1529,7 +1531,13 @@ as_cluster_init(as_cluster* cluster, as_error* err)
 			return status;
 		}
 		else {
-			as_log_warn(err->message);
+			if (as_cluster_is_seed_rejected(status)) {
+				// The rejected seed was already logged in full by as_cluster_seed_node().
+				as_log_warn("Cluster seed(s) failed");
+			}
+			else {
+				as_log_warn("%s", err->message);
+			}
 			as_error_reset(err);
 		}
 	}

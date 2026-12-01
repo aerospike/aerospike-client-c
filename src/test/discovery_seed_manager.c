@@ -1258,24 +1258,182 @@ TEST(seed_init_failure, "U-1 an init failure falls back to configured seeds, or 
 			assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
 			assert_int_eq(err.code, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
 			assert_not_null(strstr(err.message, "Seed provider fake"));
+			assert_not_null(strstr(err.message, " failed and no seed host is left: "));
+			assert_not_null(strstr(err.message, ". Merge policy: merge, configured seeds: 0"));
 
 			if (i == 0) {
-				assert_not_null(strstr(err.message, "cloud API unreachable"));
+				assert_string_eq(err.message, "Seed provider fake failed and no seed host is left: "
+					"cloud API unreachable. Merge policy: merge, configured seeds: 0");
 			}
 			mgr_close(m, &config);
 			fp_settle(&fp);
 			fp_free(&fp);
 		}
 	}
+}
 
-	// A successful empty answer is not a provider failure.
-	fp_init(&fp, false, false, "");
-	mgr_config(&config, AS_DISCOVERY_EXECUTION_THREAD, 1000);
-	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
+#define EMPTY_RESULT_MESSAGE "Seed provider fake returned no hosts and no seed host is left. " \
+	"Merge policy: %s, configured seeds: 0"
+
+TEST(seed_init_empty_result, "CM-02 an empty successful init result with no seed left returns -27 naming provider, merge policy and seed count")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	fake_provider fp;
+	char buf[256];
+	char expected[256];
+
+	as_seed_merge_policy policies[] = {AS_SEED_MERGE, AS_SEED_REPLACE, AS_SEED_DISCOVERY_ONLY};
+	const char* names[] = {"merge", "replace", "discovery_only"};
+
+	for (uint32_t i = 0; i < 3; i++) {
+		for (int mode = 0; mode < 2; mode++) {
+			fp_init(&fp, true, true, "");
+			mgr_config(&config, (as_discovery_execution_mode)mode, 1000);
+			config.discovery.merge_policy = policies[i];
+			assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+			assert_int_eq(err.code, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+			snprintf(expected, sizeof(expected), EMPTY_RESULT_MESSAGE, names[i]);
+			assert_string_eq(err.message, expected);
+			mgr_close(m, &config);
+			fp_settle(&fp);
+			fp_free(&fp);
+
+			// A configured seed is left by every policy, so there is nothing to fail.
+			fp_init(&fp, true, true, "");
+			mgr_config(&config, (as_discovery_execution_mode)mode, 1000);
+			config.discovery.merge_policy = policies[i];
+			as_config_add_host(&config, "s", 3000);
+			assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
+			assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:3000");
+			mgr_close(m, &config);
+			fp_settle(&fp);
+			fp_free(&fp);
+
+			fp_init(&fp, true, true, NULL);
+			fp.step = fail_step;
+			mgr_config(&config, (as_discovery_execution_mode)mode, 1000);
+			config.discovery.merge_policy = policies[i];
+			as_config_add_host(&config, "s", 3000);
+			assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
+			assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:3000");
+			mgr_close(m, &config);
+			fp_settle(&fp);
+			fp_free(&fp);
+		}
+	}
+}
+
+static as_status
+named_static_refresh(as_error* err, const as_seed_candidate_context* context,
+	as_seed_candidates* candidates, void* udata)
+{
+	(void)err;
+	(void)context;
+	(void)candidates;
+	(void)udata;
+	return AEROSPIKE_OK;
+}
+
+static as_status
+failing_static_refresh(as_error* err, const as_seed_candidate_context* context,
+	as_seed_candidates* candidates, void* udata)
+{
+	(void)context;
+	(void)candidates;
+	(void)udata;
+	return as_error_set_message(err, AEROSPIKE_ERR_TIMEOUT, "static failed");
+}
+
+TEST(seed_init_empty_static, "CM-02 the built-in static provider is exempt from -27 for an empty answer, a provider only named static is not")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	char buf[256];
+	as_seed_provider provider;
+
+	// The built-in table registered explicitly, with no configured host.
+	as_discovery_static_seed_provider(&provider);
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	assert_int_eq(as_config_set_seed_provider(&config, &provider, &err), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_create(&err, &config, &m), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_OK);
 	assert_string_eq(snap_str(m, buf, sizeof(buf)), "");
 	mgr_close(m, &config);
-	fp_settle(&fp);
-	fp_free(&fp);
+
+	// A provider that carries only the name is a normal provider.
+	as_discovery_static_seed_provider(&provider);
+	provider.refresh = named_static_refresh;
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	assert_int_eq(as_config_set_seed_provider(&config, &provider, &err), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_create(&err, &config, &m), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+	assert_string_eq(err.message, "Seed provider static returned no hosts and no seed host is left. "
+		"Merge policy: merge, configured seeds: 0");
+	mgr_close(m, &config);
+
+	// An error from a static-named provider is -27 as well.
+	as_discovery_static_seed_provider(&provider);
+	provider.refresh = failing_static_refresh;
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	assert_int_eq(as_config_set_seed_provider(&config, &provider, &err), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_create(&err, &config, &m), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+	assert_string_eq(err.message, "Seed provider static failed and no seed host is left: "
+		"static failed. Merge policy: merge, configured seeds: 0");
+	mgr_close(m, &config);
+}
+
+static as_status
+long_message_refresh(as_error* err, const as_seed_candidate_context* context,
+	as_seed_candidates* candidates, void* udata)
+{
+	(void)context;
+	(void)candidates;
+	(void)udata;
+	char message[AS_ERROR_MESSAGE_MAX_SIZE];
+	size_t len = 0;
+
+	// Two-byte UTF-8 characters up to the full error buffer.
+	while (len + 2 < sizeof(message)) {
+		message[len++] = (char)0xC3;
+		message[len++] = (char)0xA9;
+	}
+	message[len] = 0;
+	return as_error_set_message(err, AEROSPIKE_ERR_CLIENT, message);
+}
+
+TEST(seed_init_failure_long_message, "CE-02 a provider message that fills the error buffer is cut so that -27 keeps the merge policy and seed count")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	as_seed_provider provider;
+	const char* head = "Seed provider lengthy failed and no seed host is left: ";
+	const char* tail = ".... Merge policy: discovery_only, configured seeds: 0";
+
+	// The odd name length makes the cut fall inside a two-byte character.
+	as_discovery_static_seed_provider(&provider);
+	provider.name = "lengthy";
+	provider.refresh = long_message_refresh;
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	config.discovery.merge_policy = AS_SEED_DISCOVERY_ONLY;
+	assert_int_eq(as_config_set_seed_provider(&config, &provider, &err), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_create(&err, &config, &m), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+
+	size_t len = strlen(err.message);
+	size_t head_len = strlen(head);
+	size_t tail_len = strlen(tail);
+	assert_true(len < AS_ERROR_MESSAGE_MAX_LEN);
+	assert_true(len + 2 >= AS_ERROR_MESSAGE_MAX_LEN);
+	assert_int_eq(strncmp(err.message, head, head_len), 0);
+	assert_string_eq(err.message + len - tail_len, tail);
+	assert_int_eq((len - head_len - tail_len) % 2, 0);
+	assert_int_eq((unsigned char)err.message[len - tail_len - 1], 0xA9);
+	mgr_close(m, &config);
 }
 
 TEST(seed_configured_port_zero, "U-1 a configured seed returned as given is not range checked")
@@ -1874,8 +2032,9 @@ TEST(seed_thread_initial_wait, "the initial thread-mode wait is bounded by refre
 	mgr_config(&config, AS_DISCOVERY_EXECUTION_THREAD, AS_TEND_INTERVAL_MIN);
 	config.discovery.refresh_timeout_ms = 200;
 	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
-	assert_not_null(strstr(err.message, "Seed provider fake"));
-	assert_not_null(strstr(err.message, "refresh_timeout_ms 200"));
+	assert_string_eq(err.message, "Seed provider fake failed and no seed host is left: Initial "
+		"refresh did not complete within refresh_timeout_ms 200. Merge policy: merge, "
+		"configured seeds: 0");
 
 	begin = cf_getms();
 	mgr_close(m, &config);
@@ -2829,8 +2988,8 @@ TEST(seed_connect_init_failure, "connect falls back to configured seeds on a pro
 		config.discovery.execution_mode = (as_discovery_execution_mode)mode;
 		assert_int_eq(fp_register(&config, &fp, &err), AEROSPIKE_OK);
 		assert_int_eq(client_connect(&c, &config), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
-		assert_not_null(strstr(c.err.message, "Seed provider fake"));
-		assert_not_null(strstr(c.err.message, "cloud API unreachable"));
+		assert_string_eq(c.err.message, "Seed provider fake failed and no seed host is left: "
+			"cloud API unreachable. Merge policy: merge, configured seeds: 0");
 		assert_null(c.as->cluster);
 		assert_false(c.as->config.discovery.registration_locked);
 		client_close(&c);
@@ -2840,14 +2999,19 @@ TEST(seed_connect_init_failure, "connect falls back to configured seeds on a pro
 		fp_free(&fp);
 	}
 
-	// An empty successful answer is not a discovery failure: bootstrap reports the seed failure.
+	// An empty successful answer with no seed left is a discovery failure too.
 	fp_init(&fp, false, false, "");
 	client_config(&config);
 	assert_int_eq(fp_register(&config, &fp, &err), AEROSPIKE_OK);
-	assert_int_eq(client_connect(&c, &config), AEROSPIKE_ERR_CLIENT);
-	assert_string_eq(c.err.message, "No seed host to connect to");
+	assert_int_eq(client_connect(&c, &config), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+	assert_string_eq(c.err.message, "Seed provider fake returned no hosts and no seed host is left. "
+		"Merge policy: merge, configured seeds: 0");
+	assert_null(c.as->cluster);
+	assert_false(c.as->config.discovery.registration_locked);
 	client_close(&c);
 	fp_settle(&fp);
+	assert_int_eq(fp.destroyed, 1);
+	assert_int_eq(fp.active_at_destroy, 0);
 	fp_free(&fp);
 	fnode_stop(&a);
 }
@@ -3494,12 +3658,12 @@ TEST(seed_force_single, "force_single_node bootstraps from the provider snapshot
 	assert_int_eq(fp.destroyed, 1);
 	fp_free(&fp);
 
-	// An empty provider result cannot force a node.
+	// An empty provider result fails initialization before a node can be forced.
 	fp_init(&fp, false, false, "");
 	client_config(&config);
 	config.force_single_node = true;
 	assert_int_eq(fp_register(&config, &fp, &err), AEROSPIKE_OK);
-	assert_int_eq(client_connect(&c, &config), AEROSPIKE_ERR_CLIENT);
+	assert_int_eq(client_connect(&c, &config), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
 	client_close(&c);
 	fp_settle(&fp);
 	fp_free(&fp);
@@ -3736,6 +3900,9 @@ SUITE(discovery_seed_manager, "pluggable discovery seed manager and execution mo
 	suite_add(seed_merge_publication);
 	suite_add(seed_tls_defaults);
 	suite_add(seed_init_failure);
+	suite_add(seed_init_empty_result);
+	suite_add(seed_init_empty_static);
+	suite_add(seed_init_failure_long_message);
 	suite_add(seed_configured_port_zero);
 	suite_add(seed_validation);
 	suite_add(seed_tend_cadence);

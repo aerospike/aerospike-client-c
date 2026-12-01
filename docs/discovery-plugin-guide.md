@@ -221,13 +221,19 @@ For every policy:
   any delay of the provider's own, such as EC2's eventual consistency.
 - The built-in providers reach an empty list differently. `aws-tags` returns an empty result when
   no running instance matches its filters, so `replace`, and `merge` or `discovery_only` without
-  configured seeds, publish an empty list. `dns` reports a failure when no name resolves, so the
-  previous seeds are kept. To keep a fallback endpoint while discovery returns nothing, use `merge`
-  or `discovery_only` with configured seeds.
-- At initialization a failed refresh counts as an empty result. When the merged list is then empty,
-  `aerospike_connect()` fails with `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED`. A successful empty result
-  is not a discovery failure: with no configured seeds, `aerospike_connect()` fails with
-  `AEROSPIKE_ERR_CLIENT` and `No seed host to connect to`.
+  configured seeds, publish an empty list (at initialization with no configured seed,
+  `aerospike_connect()` fails with `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED`). `dns` reports a failure
+  when no name resolves, so the previous seeds are kept. To keep a fallback endpoint while
+  discovery returns nothing, use `merge` or `discovery_only` with configured seeds.
+- At initialization a failed refresh and an empty successful result are handled alike. When the
+  merged list is empty, `aerospike_connect()` fails with `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED`, and
+  the message names the provider, its error or `returned no hosts`, the merge policy and the number
+  of configured seeds. Every policy keeps the configured seeds at initialization, so the list is
+  empty only when none are configured and the count is 0. The built-in static provider is excluded:
+  without hosts and without a registered provider `aerospike_connect()` fails with
+  `AEROSPIKE_ERR_PARAM` and `No hosts provided`. After initialization, an empty list is published
+  and a tend that has no node fails with `AEROSPIKE_ERR_CLIENT` and `No seed host to connect to`,
+  which only reaches the log.
 - **Late initial refresh** (`thread` mode): when the initial refresh does not return within
   `refresh_timeout_ms`, `aerospike_connect()` continues with the configured seeds alone (every policy
   gives them, because there is no discovered host yet) and fails with
@@ -438,7 +444,8 @@ connect works on the same `aerospike` object:
   must not.
 - Error contract: return hosts copied with `as_seed_candidates_append()` and `AEROSPIKE_OK`, or a
   non-OK status with `err` set; the client then keeps the previous seeds, and at initialization
-  falls back to the configured seeds. A result with an empty host name, a host name over 255
+  falls back to the configured seeds; an empty result with no configured seed fails initialization
+  the same way. A result with an empty host name, a host name over 255
   bytes or port 0 fails the same way, except for a configured seed returned as given.
 - The thread that calls `aerospike_connect()`, `aerospike_close()` or `aerospike_destroy()` must not
   hold anything the callback needs. Node.js calls `aerospike_connect()` from a worker thread; close
@@ -501,7 +508,7 @@ rows through them.
 | --- | --- | --- |
 | -25 | `AEROSPIKE_ERR_TRANSLATION_MISS` | A strict miss: logged for a peer that cannot be added, returned by the conformance entry points, and returned by `aerospike_connect()` instead of the generic connection error when initialization fails for another reason after a miss was recorded. Also a seed whose advertised addresses all miss: logged as `Seed <host> <port> failed: ...` on every seed attempt, and returned by `aerospike_connect()` only when no seed is left and `fail_if_not_connected` is true. |
 | -26 | `AEROSPIKE_ERR_TRANSLATION_COLLISION` | A peer with no address of its own, or a peer that stopped at another node's socket: logged for each such peer, and returned in the same way as -25. The message names the translator, `static-map` when none is registered, the peer, each address it skipped with the node that has it, in address order up to and including the one it stopped at (the first three, then how many more), and, after a socket collision, every address not tried, for example `Address translator static-map left node B with no address of its own: 10.0.0.1:3000 is used by A, lb.example.com:3000 is used by C. Not tried: 10.0.0.9:3000. Give each node its own reachable address or mapping`. A message longer than the error buffer cuts its lists with `...` and keeps the advice. See [Reading a collision message](#reading-a-collision-message). |
-| -27 | `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED` | `aerospike_connect()`, when the initial refresh fails or times out and no configured seed is left to fall back on. |
+| -27 | `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED` | `aerospike_connect()`, when the initial refresh fails, times out or returns no hosts and no configured seed is left to fall back on. Not raised for an empty answer from the built-in static provider, nor after initialization. |
 | -28 | `AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING` | `use_services_alternate` is true and a node has no alternate access address. Logged at warning level, never at error level: for a peer that is missing from the alternate list, listed there with no address, or has no alternate service address (on every tend, the peer is not added), and as `Seed <host> <port> failed: ...` on every seed attempt for a seed that cannot be used. Returned by `aerospike_connect()`, when `fail_if_not_connected` is true, instead of the generic connection error when it is why no usable node is left: no seed is usable, or only the seed node was found. The message names the node and tells you to configure `alternate-access-address` on the server or set `use_services_alternate` to false. |
 
 The `dns` and `aws-tags` providers fail a refresh with `AEROSPIKE_ERR_CLIENT` (-1). After

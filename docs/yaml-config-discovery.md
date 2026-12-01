@@ -182,6 +182,9 @@ region; it does not discover Aerospike Cloud clusters. The keys map onto
 | `init_timeout_ms` | int | at least 1. Validated, logged at info and ignored: the first refresh is bounded by `refresh_timeout_ms` | ignored |
 | `endpoint` | string | EC2 endpoint URL, `http` or `https`, such as a VPC interface endpoint | `https://ec2.<region>.amazonaws.com` (`.com.cn` for `cn-*` regions) |
 
+With no configured seed, an empty result at initialization (no running instance matches the
+filters) fails `aerospike_connect()` with `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED`.
+
 `aws-tags` runs in `thread` mode only. With `execution_mode: tend`, `aerospike_connect()` fails
 before any request is sent (see above). `timeout_ms` must not exceed `refresh_timeout_ms`.
 

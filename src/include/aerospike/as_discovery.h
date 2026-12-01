@@ -121,6 +121,11 @@ typedef enum as_endpoint_source_e {
  * How configured (static) seeds and discovered seeds are combined. Duplicate
  * hosts (same name and port) are removed, keeping the first occurrence.
  *
+ * For every policy an empty merged list at initialization is a discovery
+ * failure (AEROSPIKE_ERR_SEED_DISCOVERY_FAILED), whether the provider failed
+ * or returned no hosts, except for an empty answer from the built-in static
+ * provider.
+ *
  * Default: AS_SEED_MERGE
  *
  * @ingroup discovery_api
@@ -696,7 +701,9 @@ typedef struct as_seed_provider_s {
 	 * for a configured seed returned as given. An error at
 	 * initialization falls back to the configured seeds;
 	 * aerospike_connect() fails with AEROSPIKE_ERR_SEED_DISCOVERY_FAILED only
-	 * when none are configured. Later errors are logged and never stop tend.
+	 * when none are configured. An empty result at initialization with no
+	 * configured seed fails the same way, except for the built-in static
+	 * provider. Later errors are logged and never stop tend.
 	 *
 	 * Context: a non-binding provider whose needs_periodic_refresh returns false
 	 * runs once, at initialization, on the application thread that connects.
@@ -1347,9 +1354,10 @@ as_aws_seed_provider_config_init(as_aws_seed_provider_config* config);
  * pagination. It returns one host per instance with a non-empty address_field, with port and
  * tls_name, sorted by address and deduplicated. Instances without that field, or whose value is
  * longer than 255 bytes or contains whitespace or control characters, are skipped and counted
- * at debug level. An empty result is a success. Any failed page, HTTP error, timeout, response
- * whose root element is not DescribeInstancesResponse or allocation failure fails the refresh
- * with AEROSPIKE_ERR_CLIENT and a message that starts with
+ * at debug level. An empty result is a success; at initialization with no configured seed,
+ * aerospike_connect() then fails with AEROSPIKE_ERR_SEED_DISCOVERY_FAILED. Any failed page, HTTP
+ * error, timeout, response whose root element is not DescribeInstancesResponse or allocation
+ * failure fails the refresh with AEROSPIKE_ERR_CLIENT and a message that starts with
  * "AWS EC2 seed provider: " and includes the AWS error code and request id when EC2 returns
  * them; the client then keeps its previous seeds. Seeds returned by a seed provider are used as
  * returned, unless one equals a configured seed by name and port, so rewriting provider seeds

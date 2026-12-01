@@ -284,6 +284,70 @@ error_message(const as_error* err)
 	return err->message[0] ? err->message : "no message";
 }
 
+static const char*
+merge_policy_name(as_seed_merge_policy policy)
+{
+	switch (policy) {
+	case AS_SEED_REPLACE:
+		return "replace";
+	case AS_SEED_DISCOVERY_ONLY:
+		return "discovery_only";
+	default:
+		return "merge";
+	}
+}
+
+// Identified by its refresh function: a provider that only carries the name "static" is not the
+// built-in one.
+static bool
+provider_is_static(const as_seed_provider* provider)
+{
+	as_seed_provider builtin;
+	as_discovery_static_seed_provider(&builtin);
+	return provider->refresh == builtin.refresh;
+}
+
+// A provider message can fill the error buffer by itself. It is cut, without splitting a UTF-8
+// sequence, so that the merge policy and the configured seed count always fit. as_error_update()
+// keeps at most AS_ERROR_MESSAGE_MAX_LEN - 1 bytes.
+static as_status
+init_discovery_failed(
+	as_seed_manager* m, as_error* err, as_status status, const as_error* provider_err
+	)
+{
+	const char* policy = merge_policy_name(m->merge_policy);
+	uint32_t seeds = m->configured->size;
+
+	if (status == AEROSPIKE_OK) {
+		return as_error_update(err, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED,
+			"Seed provider %s returned no hosts and no seed host is left. Merge policy: %s, "
+			"configured seeds: %u", m->provider.name, policy, seeds);
+	}
+
+	static const char head[] = "Seed provider  failed and no seed host is left: ";
+	static const char cut[] = "...";
+	char tail[80];
+	int tail_len = snprintf(tail, sizeof(tail), ". Merge policy: %s, configured seeds: %u",
+		policy, seeds);
+	size_t fixed = sizeof(head) - 1 + strlen(m->provider.name) + (size_t)tail_len;
+	size_t room = fixed < AS_ERROR_MESSAGE_MAX_LEN - 1 ? AS_ERROR_MESSAGE_MAX_LEN - 1 - fixed : 0;
+	const char* message = error_message(provider_err);
+	size_t len = strlen(message);
+	const char* more = "";
+
+	if (len > room) {
+		len = room > sizeof(cut) - 1 ? room - (sizeof(cut) - 1) : 0;
+
+		while (len > 0 && ((unsigned char)message[len] & 0xC0) == 0x80) {
+			len--;
+		}
+		more = cut;
+	}
+	return as_error_update(err, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED,
+		"Seed provider %s failed and no seed host is left: %.*s%s%s", m->provider.name, (int)len,
+		message, more, tail);
+}
+
 // Call the provider once. candidates is always left destroyable. On AEROSPIKE_OK it holds the
 // copied hosts.
 static as_status
@@ -395,7 +459,8 @@ build_snapshot(
 	return AEROSPIKE_OK;
 }
 
-// Publish the initialization seeds. A provider error falls back to the configured seeds.
+// Publish the initialization seeds. A provider error falls back to the configured seeds. An empty
+// merged list is a discovery failure, except for an empty answer from the built-in static provider.
 static as_status
 complete_init(
 	as_seed_manager* m, as_error* err, as_status status, const as_error* provider_err,
@@ -419,11 +484,10 @@ complete_init(
 		return rv;
 	}
 
-	if (status != AEROSPIKE_OK && snapshot->hosts->size == 0) {
+	if (snapshot->hosts->size == 0 &&
+		(status != AEROSPIKE_OK || !provider_is_static(&m->provider))) {
 		as_seed_snapshot_release(snapshot);
-		return as_error_update(err, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED,
-			"Seed provider %s failed and no seed host is left: %s", m->provider.name,
-			error_message(provider_err));
+		return init_discovery_failed(m, err, status, provider_err);
 	}
 
 	pthread_mutex_lock(&m->publish_lock);

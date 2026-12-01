@@ -3766,6 +3766,555 @@ TEST(nodes_move_load_balancer_seed_no_move,
 	assert_int_eq(moves, 0);
 }
 
+// X on hostname at port and B, a live node that X lists and that owns every partition. B lists X
+// while the client connects, because the client takes the partitions of a node only when it
+// lists a peer, and lists nobody afterwards. Once X fails, no live node lists it and B is kept.
+static bool
+move_unlisted_connect(
+	move_env* env, fnode* x1, fnode* x2, fnode* b, const char* hostname, uint16_t port
+	)
+{
+	uint16_t port_b = free_port();
+
+	if (port_b == 0 || !start_named(b, MOVE_OTHER, FIRST, port_b)) {
+		return false;
+	}
+	set_peers(x1, "[[%s,,[%s:%u]]]", MOVE_OTHER, FIRST, port_b);
+	set_peers(x2, "[[%s,,[%s:%u]]]", MOVE_OTHER, FIRST, port_b);
+	set_peers(b, "[[%s,,[%s:%u]]]", MOVE_NODE, hostname, port);
+	fnode_set_partitions(b, true);
+
+	if (!move_connect(env, hostname, port, 1000)) {
+		return false;
+	}
+	set_peers(b, "[]");
+	fnode_bump_peers_generation(b);
+	return true;
+}
+
+TEST(nodes_move_unlisted_kept_then_moves,
+	"U-16 unlistedNodeMovesBeforeRemoval: an unlisted failing node with another address is kept until its third failed tend, then moves")
+{
+	move_setup(env, port);
+	DISCOVERY_SCOPED(fnode, x1, fnode_stop);
+	DISCOVERY_SCOPED(fnode, x2, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	assert_true(move_pair(&x1, &x2, MOVE_NODE, MOVE_NODE, port));
+	char hostname[64];
+	stagger_hostname(hostname, "unlisted", FIRST, SECOND);
+	assert_true(move_unlisted_connect(&env, &x1, &x2, &b, hostname, port));
+
+	as_cluster* cluster = env.client->cluster;
+	assert_int_eq(node_count(cluster), 2);
+	as_node* node = get_node(cluster, MOVE_NODE);
+	as_node* bn = get_node(cluster, MOVE_OTHER);
+	assert_true(node_at(node, &x1));
+	assert_true(node_at(bn, &b));
+	assert_true(node->hostname && node->hostname_resolved);
+
+	fail_node(&x1);
+	uint32_t x2_accepts = fnode_get(&x2, &x2.accepts);
+	bool kept[AS_NODE_MOVE_FAILED_TENDS - 1];
+	bool b_kept[AS_NODE_MOVE_FAILED_TENDS - 1];
+	uint32_t sizes[AS_NODE_MOVE_FAILED_TENDS - 1];
+	uint32_t moves[AS_NODE_MOVE_FAILED_TENDS - 1];
+	uint32_t x2_tried[AS_NODE_MOVE_FAILED_TENDS - 1];
+
+	for (int i = 0; i < AS_NODE_MOVE_FAILED_TENDS - 1; i++) {
+		log_count_start("Move node");
+		kept[i] = tends_keep(cluster, node, 1);
+		moves[i] = log_count_stop();
+		sizes[i] = node_count(cluster);
+		b_kept[i] = holds_name(cluster, bn) && as_node_is_active(bn);
+		x2_tried[i] = fnode_get(&x2, &x2.accepts) - x2_accepts;
+	}
+
+	char expected[256];
+	move_message(expected, sizeof(expected), hostname, &x1, &x2);
+	log_count_start(expected);
+	as_status status = tend(cluster);
+	uint32_t third_moves = log_count_stop();
+
+	as_node* moved = get_node(cluster, MOVE_NODE);
+	bool at_x2 = node_at(moved, &x2);
+	bool old_active = as_node_is_active(node);
+	bool b_same = holds_name(cluster, bn) && as_node_is_active(bn);
+	uint32_t size = node_count(cluster);
+
+	if (moved) {
+		as_node_release(moved);
+	}
+	as_node_release(bn);
+	as_node_release(node);
+
+	for (int i = 0; i < AS_NODE_MOVE_FAILED_TENDS - 1; i++) {
+		assert_that(kept[i], "tend %d removed or replaced node X", i + 1);
+		assert_that(b_kept[i], "tend %d removed node B", i + 1);
+		assert_that(sizes[i] == 2, "tend %d left %u nodes", i + 1, sizes[i]);
+		assert_that(moves[i] == 0, "tend %d moved a node", i + 1);
+		assert_that(x2_tried[i] == 0, "tend %d connected to the other address", i + 1);
+	}
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(third_moves, 1);
+	assert_true(at_x2);
+	assert_false(old_active);
+	assert_true(b_same);
+	assert_int_eq(size, 2);
+	assert_one_node_per_name(cluster);
+}
+
+TEST(nodes_move_unlisted_removed_when_candidates_exhausted,
+	"U-16 unlistedNodeRemovedOnceCandidatesExhausted: an unlisted failing node whose every other address fails is removed once it has tried them all")
+{
+	move_setup(env, port);
+	DISCOVERY_SCOPED(fnode, x1, fnode_stop);
+	DISCOVERY_SCOPED(fnode, x2, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	assert_true(move_pair(&x1, &x2, MOVE_NODE, MOVE_NODE, port));
+	fnode_set_reject(&x2, true);
+
+	// Nothing listens on the third address. The third tend tries it, the fourth tries the
+	// second address.
+	char hostname[64];
+	stagger_hostname(hostname, "exhaust", FIRST, THIRD, SECOND);
+	assert_true(move_unlisted_connect(&env, &x1, &x2, &b, hostname, port));
+
+	as_cluster* cluster = env.client->cluster;
+	assert_int_eq(node_count(cluster), 2);
+	as_node* node = get_node(cluster, MOVE_NODE);
+	as_node* bn = get_node(cluster, MOVE_OTHER);
+	assert_true(node_at(node, &x1));
+	assert_true(node_at(bn, &b));
+
+	fail_node(&x1);
+	bool kept[AS_NODE_MOVE_FAILED_TENDS];
+	uint32_t sizes[AS_NODE_MOVE_FAILED_TENDS];
+	uint32_t tries[AS_NODE_MOVE_FAILED_TENDS];
+
+	log_count_start("Move node");
+
+	for (int i = 0; i < AS_NODE_MOVE_FAILED_TENDS; i++) {
+		kept[i] = tends_keep(cluster, node, 1);
+		sizes[i] = node_count(cluster);
+		tries[i] = node->move_tries;
+	}
+	uint32_t moves_kept = log_count_stop();
+	uint32_t rejects_kept = fnode_get(&x2, &x2.rejects);
+
+	as_status status = tend(cluster);
+	uint32_t tries_removed = node->move_tries;
+	as_node* gone = get_node(cluster, MOVE_NODE);
+	bool x_gone = gone == NULL;
+	bool x_old_active = as_node_is_active(node);
+	bool b_kept = holds_name(cluster, bn) && as_node_is_active(bn);
+	uint32_t size = node_count(cluster);
+	uint32_t rejects = fnode_get(&x2, &x2.rejects);
+
+	if (gone) {
+		as_node_release(gone);
+	}
+	log_count_start("Move node");
+	as_status after_status = tend(cluster);
+	uint32_t moves_after = log_count_stop();
+	uint32_t size_after = node_count(cluster);
+	as_node_release(bn);
+	as_node_release(node);
+
+	for (int i = 0; i < AS_NODE_MOVE_FAILED_TENDS; i++) {
+		uint32_t expected = i + 1 < AS_NODE_MOVE_FAILED_TENDS ? 0 : 1;
+		assert_that(kept[i], "tend %d removed or replaced node X", i + 1);
+		assert_that(sizes[i] == 2, "tend %d left %u nodes", i + 1, sizes[i]);
+		assert_that(tries[i] == expected, "tend %d left %u move tries", i + 1, tries[i]);
+	}
+	assert_int_eq(moves_kept, 0);
+	assert_int_eq(rejects_kept, 0);
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(tries_removed, 2);
+	assert_true(x_gone);
+	assert_false(x_old_active);
+	assert_true(b_kept);
+	assert_int_eq(size, 1);
+	assert_that(rejects >= 1, "the fourth tend did not try the second address");
+	assert_int_eq(after_status, AEROSPIKE_OK);
+	assert_int_eq(moves_after, 0);
+	assert_int_eq(size_after, 1);
+}
+
+TEST(nodes_move_unlisted_unresolved_removed,
+	"U-16 unresolvedUnlistedNodeRemoved: an unlisted failing node whose address is not one of its hostname's addresses is removed in the first tend that no node lists it")
+{
+	char local[32];
+
+	if (!local_address(local, sizeof(local))) {
+		info("skipped: no non-loopback IPv4 address");
+		return;
+	}
+
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, a1, fnode_stop);
+	DISCOVERY_SCOPED(fnode, a2, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	assert_true(move_pair_on(&a1, &a2, MOVE_NODE, local, SECOND));
+
+	// Without the hostname_resolved check the hostname would have two other addresses.
+	char hostname[64];
+	stagger_hostname(hostname, "unresolved", SECOND, THIRD);
+	assert_true(move_peer_listed(&env, &a1, &a2, &b, local, hostname));
+
+	as_cluster* cluster = env.client->cluster;
+	assert_int_eq(node_count(cluster), 2);
+	as_node* node = get_node(cluster, MOVE_NODE);
+	assert_true(node_at(node, &a1));
+
+	// B still lists X, so X is kept, and the peer path names it with an unresolved hostname.
+	fail_node(&a1);
+	fnode_bump_peers_generation(&b);
+	log_count_start("Move node");
+	bool kept = tends_keep(cluster, node, 1);
+	bool named = node->hostname && strcmp(node->hostname, hostname) == 0;
+	bool resolved = node->hostname_resolved;
+	uint32_t lookups = resolver_lookups(hostname);
+
+	set_peers(&b, "[]");
+	fnode_bump_peers_generation(&b);
+	as_status status = tend(cluster);
+	uint32_t moves = log_count_stop();
+	as_node* gone = get_node(cluster, MOVE_NODE);
+	bool x_gone = gone == NULL;
+	uint32_t size = node_count(cluster);
+	uint32_t lookups_after = resolver_lookups(hostname);
+
+	if (gone) {
+		as_node_release(gone);
+	}
+	as_node_release(node);
+
+	assert_true(kept);
+	assert_that(named, "the peer path did not set the hostname");
+	assert_false(resolved);
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_true(x_gone);
+	assert_int_eq(size, 1);
+	assert_int_eq(moves, 0);
+	assert_int_eq(lookups_after, lookups);
+	assert_int_eq(fnode_get(&a2, &a2.accepts), 0);
+}
+
+TEST(nodes_move_unlisted_ip_literal_removed,
+	"U-16 ipLiteralUnlistedNodeRemoved: an unlisted failing node seeded by an IP literal is removed in one tend, with no lookup")
+{
+	move_setup(env, port);
+	DISCOVERY_SCOPED(fnode, x1, fnode_stop);
+	DISCOVERY_SCOPED(fnode, x2, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	assert_true(move_pair(&x1, &x2, MOVE_NODE, MOVE_NODE, port));
+	assert_true(move_unlisted_connect(&env, &x1, &x2, &b, FIRST, port));
+
+	as_cluster* cluster = env.client->cluster;
+	assert_int_eq(node_count(cluster), 2);
+	as_node* node = get_node(cluster, MOVE_NODE);
+	as_node* bn = get_node(cluster, MOVE_OTHER);
+	assert_true(node_at(node, &x1));
+	assert_null(node->hostname);
+	uint32_t lookups = resolver_dns_lookups();
+
+	fail_node(&x1);
+	log_count_start("Move node");
+	as_status status = tend(cluster);
+	uint32_t moves = log_count_stop();
+	as_node* gone = get_node(cluster, MOVE_NODE);
+	bool x_gone = gone == NULL;
+	bool b_kept = holds_name(cluster, bn) && as_node_is_active(bn);
+	uint32_t size = node_count(cluster);
+
+	if (gone) {
+		as_node_release(gone);
+	}
+	as_node_release(bn);
+	as_node_release(node);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_true(x_gone);
+	assert_true(b_kept);
+	assert_int_eq(size, 1);
+	assert_int_eq(moves, 0);
+	assert_int_eq(resolver_dns_lookups(), lookups);
+	assert_int_eq(fnode_get(&x2, &x2.accepts), 0);
+}
+
+TEST(nodes_move_unlisted_peers_failure_removed,
+	"U-16 peersFailureUnlistedNodeRemoved: an unlisted node that answers its refresh but fails its peers refresh is removed in that tend, with no lookup")
+{
+	move_setup(env, port);
+	DISCOVERY_SCOPED(fnode, x1, fnode_stop);
+	DISCOVERY_SCOPED(fnode, x2, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	assert_true(move_pair(&x1, &x2, MOVE_NODE, MOVE_NODE, port));
+	char hostname[64];
+	stagger_hostname(hostname, "peers-fail", FIRST, SECOND);
+	assert_true(move_unlisted_connect(&env, &x1, &x2, &b, hostname, port));
+
+	as_cluster* cluster = env.client->cluster;
+	assert_int_eq(node_count(cluster), 2);
+	as_node* node = get_node(cluster, MOVE_NODE);
+	as_node* bn = get_node(cluster, MOVE_OTHER);
+	assert_true(node_at(node, &x1));
+	assert_true(node->hostname && node->hostname_resolved);
+
+	// X answers its refresh, so its tries are reset every tend, but its peers reply cannot be
+	// parsed.
+	fnode_set_peers(&x1, "x");
+	fnode_bump_peers_generation(&x1);
+	uint32_t lookups = resolver_lookups(hostname);
+	uint32_t counts[LOG_COUNT_MAX];
+	log_count_start_many("peers refresh failed", "Move node", NULL);
+	as_status status = tend(cluster);
+	log_count_stop_many(counts);
+	as_node* gone = get_node(cluster, MOVE_NODE);
+	bool x_gone = gone == NULL;
+	bool b_kept = holds_name(cluster, bn) && as_node_is_active(bn);
+	uint32_t size = node_count(cluster);
+	uint32_t failed_tends = node->failed_tends;
+
+	if (gone) {
+		as_node_release(gone);
+	}
+	as_node_release(bn);
+	as_node_release(node);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_that(counts[0] >= 1, "the peers refresh of X did not fail");
+	assert_int_eq(failed_tends, 0);
+	assert_true(x_gone);
+	assert_true(b_kept);
+	assert_int_eq(size, 1);
+	assert_int_eq(counts[1], 0);
+	assert_int_eq(resolver_lookups(hostname), lookups);
+	assert_int_eq(fnode_get(&x2, &x2.accepts), 0);
+}
+
+// Three nodes of one hostname on two servers each, listing each other. Only C owns partitions.
+// The hostname resolves to the first address, an address where nothing listens and the second
+// address.
+static bool
+move_cut_connect(
+	move_env* env, fnode* first, fnode* second, uint16_t* ports, const char* hostname
+	)
+{
+	const char* names[3] = {MOVE_NODE, MOVE_OTHER, "C"};
+
+	for (int i = 0; i < 3; i++) {
+		ports[i] = free_port();
+
+		if (ports[i] == 0 || !move_pair(&first[i], &second[i], names[i], names[i], ports[i])) {
+			return false;
+		}
+	}
+
+	for (int i = 0; i < 3; i++) {
+		int j = (i + 1) % 3;
+		int k = (i + 2) % 3;
+		char peers[240];
+		snprintf(peers, sizeof(peers), "1,3000,[[%s,,[%s:%u]],[%s,,[%s:%u]]]", names[j],
+			hostname, ports[j], names[k], hostname, ports[k]);
+		fnode_set_peers(&first[i], peers);
+		fnode_set_peers(&second[i], peers);
+	}
+	fnode_set_partitions(&first[2], true);
+	fnode_set_partitions(&second[2], true);
+	return move_connect(env, hostname, ports[0], 1000);
+}
+
+// Cut the first servers of X and B, and the second servers too when exhausted. C lists nobody
+// from now on, so no live node lists X and B.
+static void
+move_cut(fnode* first, fnode* second, bool exhausted)
+{
+	if (exhausted) {
+		fnode_set_reject(&second[0], true);
+		fnode_set_reject(&second[1], true);
+	}
+	fail_node(&first[0]);
+	fail_node(&first[1]);
+	set_peers(&first[2], "[]");
+	fnode_bump_peers_generation(&first[2]);
+}
+
+TEST(nodes_move_zone_cut_unlisted_move_before_removal,
+	"U-16 zoneCutUnlistedNodesMove: nodes that C stops listing and whose first address is cut move to their second address in the fourth tend")
+{
+	move_setup_env(env);
+	fnode first[3] __attribute__((cleanup(fnode_stop_three))) = {{0}};
+	fnode second[3] __attribute__((cleanup(fnode_stop_three))) = {{0}};
+	uint16_t ports[3];
+	char hostname[64];
+	stagger_hostname(hostname, "cut", FIRST, THIRD, SECOND);
+	assert_true(move_cut_connect(&env, first, second, ports, hostname));
+
+	as_cluster* cluster = env.client->cluster;
+	const char* names[3] = {MOVE_NODE, MOVE_OTHER, "C"};
+	as_node* nodes[3];
+	assert_int_eq(node_count(cluster), 3);
+
+	for (int i = 0; i < 3; i++) {
+		nodes[i] = get_node(cluster, names[i]);
+		assert_that(node_at(nodes[i], &first[i]), "node %s is not on its first address", names[i]);
+	}
+	move_cut(first, second, false);
+
+	bool kept[AS_NODE_MOVE_FAILED_TENDS];
+	uint32_t sizes[AS_NODE_MOVE_FAILED_TENDS];
+	uint32_t moves[AS_NODE_MOVE_FAILED_TENDS];
+
+	for (int i = 0; i < AS_NODE_MOVE_FAILED_TENDS; i++) {
+		log_count_start("Move node");
+		kept[i] = tend(cluster) == AEROSPIKE_OK && holds_name(cluster, nodes[0]) &&
+			holds_name(cluster, nodes[1]) && holds_name(cluster, nodes[2]);
+		moves[i] = log_count_stop();
+		sizes[i] = node_count(cluster);
+	}
+
+	log_count_start("Move node");
+	as_status status = tend(cluster);
+	uint32_t fourth_moves = log_count_stop();
+	uint32_t size = node_count(cluster);
+	bool moved[3];
+	bool same[3];
+	bool at_second[3];
+	bool old_active[3];
+
+	for (int i = 0; i < 3; i++) {
+		as_node* now = get_node(cluster, names[i]);
+		same[i] = now == nodes[i];
+		moved[i] = now && now != nodes[i];
+		at_second[i] = node_at(now, &second[i]);
+		old_active[i] = as_node_is_active(nodes[i]);
+
+		if (now) {
+			as_node_release(now);
+		}
+	}
+
+	bool later_ok = true;
+	uint32_t later_size = 0;
+
+	for (int i = 0; i < 3; i++) {
+		later_ok = tend(cluster) == AEROSPIKE_OK && later_ok;
+		later_size = node_count(cluster);
+		later_ok = later_size == 3 && later_ok;
+	}
+	bool settled[3];
+
+	for (int i = 0; i < 2; i++) {
+		as_node* now = get_node(cluster, names[i]);
+		settled[i] = node_at(now, &second[i]) && now != nodes[i];
+
+		if (now) {
+			as_node_release(now);
+		}
+	}
+
+	for (int i = 0; i < 3; i++) {
+		as_node_release(nodes[i]);
+	}
+
+	for (int i = 0; i < AS_NODE_MOVE_FAILED_TENDS; i++) {
+		assert_that(kept[i], "tend %d removed or replaced a node", i + 1);
+		assert_that(sizes[i] == 3, "tend %d left %u nodes", i + 1, sizes[i]);
+		assert_that(moves[i] == 0, "tend %d moved a node", i + 1);
+	}
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(fourth_moves, 2);
+	assert_int_eq(size, 3);
+
+	for (int i = 0; i < 2; i++) {
+		assert_that(moved[i] && at_second[i], "node %s did not move to its second address", names[i]);
+		assert_false(old_active[i]);
+		assert_that(settled[i], "node %s did not stay on its second address", names[i]);
+	}
+	assert_true(same[2]);
+	assert_false(at_second[2]);
+	assert_true(old_active[2]);
+	assert_true(later_ok);
+	assert_one_node_per_name(cluster);
+}
+
+TEST(nodes_move_zone_cut_removed_when_exhausted,
+	"U-16 zoneCutUnlistedNodesRemovedWhenExhausted: nodes that C stops listing and whose every address is cut are removed in the fourth tend")
+{
+	move_setup_env(env);
+	fnode first[3] __attribute__((cleanup(fnode_stop_three))) = {{0}};
+	fnode second[3] __attribute__((cleanup(fnode_stop_three))) = {{0}};
+	uint16_t ports[3];
+	char hostname[64];
+	stagger_hostname(hostname, "cut-all", FIRST, THIRD, SECOND);
+	assert_true(move_cut_connect(&env, first, second, ports, hostname));
+
+	as_cluster* cluster = env.client->cluster;
+	const char* names[3] = {MOVE_NODE, MOVE_OTHER, "C"};
+	as_node* nodes[3];
+	assert_int_eq(node_count(cluster), 3);
+
+	for (int i = 0; i < 3; i++) {
+		nodes[i] = get_node(cluster, names[i]);
+		assert_that(node_at(nodes[i], &first[i]), "node %s is not on its first address", names[i]);
+	}
+	move_cut(first, second, true);
+
+	bool kept[AS_NODE_MOVE_FAILED_TENDS];
+	uint32_t sizes[AS_NODE_MOVE_FAILED_TENDS];
+
+	log_count_start("Move node");
+
+	for (int i = 0; i < AS_NODE_MOVE_FAILED_TENDS; i++) {
+		kept[i] = tend(cluster) == AEROSPIKE_OK && holds_name(cluster, nodes[0]) &&
+			holds_name(cluster, nodes[1]) && holds_name(cluster, nodes[2]);
+		sizes[i] = node_count(cluster);
+	}
+	uint32_t moves_kept = log_count_stop();
+
+	log_count_start("Move node");
+	as_status status = tend(cluster);
+	uint32_t fourth_moves = log_count_stop();
+	uint32_t size = node_count(cluster);
+	bool gone[2];
+
+	for (int i = 0; i < 2; i++) {
+		as_node* now = get_node(cluster, names[i]);
+		gone[i] = now == NULL;
+
+		if (now) {
+			as_node_release(now);
+		}
+	}
+	bool c_kept = holds_name(cluster, nodes[2]) && as_node_is_active(nodes[2]);
+	bool later_ok = true;
+	uint32_t later_size = 0;
+
+	for (int i = 0; i < 2; i++) {
+		later_ok = tend(cluster) == AEROSPIKE_OK && later_ok;
+		later_size = node_count(cluster);
+		later_ok = later_size == 1 && later_ok;
+	}
+
+	for (int i = 0; i < 3; i++) {
+		as_node_release(nodes[i]);
+	}
+
+	for (int i = 0; i < AS_NODE_MOVE_FAILED_TENDS; i++) {
+		assert_that(kept[i], "tend %d removed or replaced a node", i + 1);
+		assert_that(sizes[i] == 3, "tend %d left %u nodes", i + 1, sizes[i]);
+	}
+	assert_int_eq(moves_kept, 0);
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_true(gone[0]);
+	assert_true(gone[1]);
+	assert_true(c_kept);
+	assert_int_eq(size, 1);
+	assert_int_eq(fourth_moves, 0);
+	assert_true(later_ok);
+}
+
 //---------------------------------
 // Tests: init error when no seed connects
 //---------------------------------
@@ -4071,6 +4620,13 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 	suite_add(nodes_move_loopback_peer_match_no_move);
 	suite_add(nodes_move_loopback_before_address_moves);
 	suite_add(nodes_move_load_balancer_seed_no_move);
+	suite_add(nodes_move_unlisted_kept_then_moves);
+	suite_add(nodes_move_unlisted_removed_when_candidates_exhausted);
+	suite_add(nodes_move_unlisted_unresolved_removed);
+	suite_add(nodes_move_unlisted_ip_literal_removed);
+	suite_add(nodes_move_unlisted_peers_failure_removed);
+	suite_add(nodes_move_zone_cut_unlisted_move_before_removal);
+	suite_add(nodes_move_zone_cut_removed_when_exhausted);
 	suite_add(nodes_seeds_failed_lists_each);
 	suite_add(nodes_seeds_failed_cut_to_fit);
 	suite_add(nodes_seeds_failed_alternate_missing);

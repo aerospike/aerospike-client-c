@@ -893,8 +893,9 @@ as_cluster_find_nodes_to_remove(as_cluster* cluster, as_peers* peers)
 					as_peers_append_unique_node(&peers->nodes_to_remove, node);
 				}
 			}
-			else {
-				// Node not responding. Remove it.
+			else if (! as_peers_has_move_candidate(node)) {
+				// Node not responding and has no other address of its hostname to move to.
+				// Remove it.
 				as_peers_append_unique_node(&peers->nodes_to_remove, node);
 			}
 		}

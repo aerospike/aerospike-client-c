@@ -213,6 +213,7 @@ as_node_create(as_cluster* cluster, as_node_info* node_info)
 	node->conn_latency = NULL;
 	node->conn_iter = 0;
 	node->failed_tends = 0;
+	node->move_tries = 0;
 	memset(&node->move_address, 0, sizeof(node->move_address));
 	node->has_move_address = false;
 	node->hostname_resolved = false;
@@ -1283,6 +1284,7 @@ as_node_refresh(as_cluster* cluster, as_error* err, as_node* node, as_peers* pee
 		}
 		node->failures = 0;
 		node->failed_tends = 0;
+		node->move_tries = 0;
 		node->has_move_address = false;
 	}
 	return status;

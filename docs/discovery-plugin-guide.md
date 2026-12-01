@@ -555,9 +555,15 @@ discovery or translation setting.
   and it takes over the partitions in the same tend. The move is logged at info level as
   `Move node <name> <hostname> from <host:port> to <host:port>`, and the new address becomes the
   preferred address of the hostname and port for later connects.
+- A node that fails its refresh and that no live node lists is removed from the cluster only after
+  it has tried every address of its hostname other than its own, one per tend from the third
+  failed tend on. A node that cannot move (no hostname, an address that is not one of its
+  hostname's addresses, a hostname with no other address, or a failed lookup) is removed in the
+  first tend in which no live node lists it.
 
 The hostname lookup has no time bound and runs on the tend thread, one failing node after
-another, so each failing node can delay the tend by one bound plus its lookup.
+another, so each failing node can delay the tend by one bound plus its lookup. Each unlisted
+failing node also looks up its hostname once per tend until it moves or is removed.
 
 ## Connection idle behind load balancers
 

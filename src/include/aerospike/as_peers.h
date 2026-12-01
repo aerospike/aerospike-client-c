@@ -92,6 +92,16 @@ void
 as_peers_move_node(as_peers* peers, struct as_cluster_s* cluster, struct as_node_s* node);
 
 /**
+ * Return true if the node could still move to another address of its hostname: its last refresh
+ * failed, it meets the other conditions of as_peers_move_node(), and the number of addresses of
+ * its hostname other than the node's own is greater than the number of addresses it has tried
+ * since its last successful refresh (each as_peers_move_node() try counts). A failed lookup
+ * returns false. The lookup runs on the tend thread, like the move's.
+ */
+bool
+as_peers_has_move_candidate(struct as_node_s* node);
+
+/**
  * Return true if the status is a translation, collision or missing alternate address error that
  * initialization should report instead of a generic connection failure.
  */

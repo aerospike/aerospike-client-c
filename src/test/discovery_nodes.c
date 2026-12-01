@@ -1005,7 +1005,7 @@ discovery_nodes_resolver_install(void)
 
 #define STAGGER_NODE "BB9D000000000001"
 #define STAGGER_OTHER "BB9D000000000002"
-#define STAGGER_DELAY 100
+#define STAGGER_DELAY 250
 #define STAGGER_MARGIN 400
 
 // Start a test with no registered names and zeroed counters. The resolver itself stays
@@ -1391,9 +1391,9 @@ TEST(nodes_stagger_first_address_one_connect,
 }
 
 TEST(nodes_stagger_hung_address_delays_next,
-	"U-17 hungAddressDelaysNextByStagger: a hung first address starts the next one after the stagger delay")
+	"U-17 hungAddressDelaysNextByStagger: a hung first address starts the next one after the 250 ms stagger delay")
 {
-	stagger_setup(env, 3000, 250, port);
+	stagger_setup(env, 3000, 1000, port);
 	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
 	DISCOVERY_SCOPED(fnode, live, fnode_stop);
 	assert_hung(&silent, SECOND, port);
@@ -1408,16 +1408,16 @@ TEST(nodes_stagger_hung_address_delays_next,
 	assert_int_eq(r.status, AEROSPIKE_OK);
 	assert_that(started >= STAGGER_DELAY && started < STAGGER_DELAY + STAGGER_MARGIN,
 		"second address started at %lld ms", (long long)started);
-	assert_that(r.elapsed_ms < 250 + STAGGER_MARGIN, "validation took %llu ms",
+	assert_that(r.elapsed_ms < STAGGER_DELAY + STAGGER_MARGIN, "validation took %llu ms",
 		(unsigned long long)r.elapsed_ms);
 	assert_string_eq(r.info.name, STAGGER_NODE);
 	assert_true(validated_at(&r, FIRST));
 }
 
-TEST(nodes_stagger_every_address_starts_within_bound,
-	"U-17 everyAddressStartsWithinBound: the delay shrinks so the last address starts within the bound")
+TEST(nodes_stagger_delay_not_divided,
+	"U-17 delayIsNotDividedBetweenAddresses: the delay stays 250 ms however many addresses there are")
 {
-	stagger_setup(env, 200, 1000, port);
+	stagger_setup(env, 3000, 1000, port);
 	DISCOVERY_SCOPED(fnode, hung1, fnode_stop);
 	DISCOVERY_SCOPED(fnode, hung2, fnode_stop);
 	DISCOVERY_SCOPED(fnode, live, fnode_stop);
@@ -1431,10 +1431,10 @@ TEST(nodes_stagger_every_address_starts_within_bound,
 	validate(env.client->cluster, hostname, port, &r);
 	int64_t started = started_ms(&live, &r);
 
-	// The delay is 200 / 3 ms, so the third address starts after two delays and before the bound.
+	// The third address starts after two delays, before the tend interval ends at 1000 ms.
 	assert_int_eq(r.status, AEROSPIKE_OK);
-	assert_that(started >= 2 * (200 / 3) && started < 200, "third address started at %lld ms",
-		(long long)started);
+	assert_that(started >= 2 * STAGGER_DELAY && started < 2 * STAGGER_DELAY + STAGGER_MARGIN,
+		"third address started at %lld ms", (long long)started);
 	assert_true(validated_at(&r, FIRST));
 }
 
@@ -1458,9 +1458,9 @@ TEST(nodes_stagger_refused_address_starts_next,
 }
 
 TEST(nodes_stagger_every_address_hung_fails,
-	"U-17 everyAddressHungFailsWithinBound: hung addresses fail within the bound, naming the host, count and bound")
+	"U-17 everyAddressHungFailsAtTendInterval: hung addresses fail at the tend interval, naming the host, count, connect timeout and tend interval")
 {
-	stagger_setup(env, 3000, 250, port);
+	stagger_setup(env, 3000, 500, port);
 	DISCOVERY_SCOPED(fnode, hung1, fnode_stop);
 	DISCOVERY_SCOPED(fnode, hung2, fnode_stop);
 	assert_hung(&hung1, FIRST, port);
@@ -1474,11 +1474,37 @@ TEST(nodes_stagger_every_address_hung_fails,
 	char host_port[80];
 	snprintf(host_port, sizeof(host_port), "%s %u", hostname, port);
 	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
-	assert_that(r.elapsed_ms < 250 + STAGGER_MARGIN, "validation took %llu ms",
-		(unsigned long long)r.elapsed_ms);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
 	assert_that(strstr(r.err.message, host_port), "%s", r.err.message);
 	assert_that(strstr(r.err.message, "2 addresses"), "%s", r.err.message);
-	assert_that(strstr(r.err.message, "250ms"), "%s", r.err.message);
+	assert_that(strstr(r.err.message, "with connect timeout 3000ms within tend interval 500ms"),
+		"%s", r.err.message);
+}
+
+TEST(nodes_stagger_no_start_after_tend_interval,
+	"U-17 connectsEndByTheTendInterval: running connects end with the tend interval and no address starts after it")
+{
+	stagger_setup(env, 3000, 400, port);
+	DISCOVERY_SCOPED(fnode, hung1, fnode_stop);
+	DISCOVERY_SCOPED(fnode, hung2, fnode_stop);
+	DISCOVERY_SCOPED(fnode, live, fnode_stop);
+	assert_hung(&hung1, SECOND, port);
+	assert_hung(&hung2, THIRD, port);
+	assert_true(serve(&live, FIRST, port));
+	char hostname[64];
+	stagger_hostname(hostname, "late", SECOND, THIRD, FIRST);
+
+	stagger_result r;
+	validate(env.client->cluster, hostname, port, &r);
+
+	// The third address would start at 500 ms, after the tend interval ends at 400 ms.
+	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
+	assert_that(r.elapsed_ms >= 400 - 50 && r.elapsed_ms < 400 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
+	assert_int_eq(fnode_get(&live, &live.accepts), 0);
+	assert_that(strstr(r.err.message,
+		"3 addresses with connect timeout 3000ms within tend interval 400ms"), "%s", r.err.message);
 }
 
 TEST(nodes_stagger_last_valid_preferred,
@@ -1565,7 +1591,7 @@ TEST(nodes_stagger_ip_literal_as_before,
 }
 
 TEST(nodes_stagger_timeout_below_tend_interval,
-	"U-17 timeoutBelowTendIntervalBoundsWait: a connect timeout below the tend interval bounds the wait")
+	"U-17 connectTimeoutIsNotSplitBetweenAddresses: a connect timeout below the tend interval is the time each address gets, not split between them")
 {
 	stagger_setup(env, 400, 1000, port);
 	DISCOVERY_SCOPED(fnode, hung1, fnode_stop);
@@ -1579,9 +1605,35 @@ TEST(nodes_stagger_timeout_below_tend_interval,
 	validate(env.client->cluster, hostname, port, &r);
 
 	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
-	assert_that(r.elapsed_ms >= 400 - 50 && r.elapsed_ms < 400 + STAGGER_MARGIN,
+
+	// The second address starts at 250 ms and has its own 400 ms, so the call ends at 650 ms.
+	assert_that(r.elapsed_ms >= STAGGER_DELAY + 400 - 50 &&
+		r.elapsed_ms < STAGGER_DELAY + 400 + STAGGER_MARGIN,
 		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
-	assert_that(strstr(r.err.message, "400ms"), "%s", r.err.message);
+	assert_that(strstr(r.err.message, "with connect timeout 400ms within tend interval 1000ms"),
+		"%s", r.err.message);
+}
+
+TEST(nodes_stagger_short_timeout_starts_next_on_expiry,
+	"U-17 a connect timeout below the stagger delay starts the next address when the first expires")
+{
+	stagger_setup(env, 100, 1000, port);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	DISCOVERY_SCOPED(fnode, live, fnode_stop);
+	assert_hung(&silent, SECOND, port);
+	assert_true(serve(&live, FIRST, port));
+	char hostname[64];
+	stagger_hostname(hostname, "expiry", SECOND, FIRST);
+
+	stagger_result r;
+	validate(env.client->cluster, hostname, port, &r);
+	int64_t started = started_ms(&live, &r);
+
+	// A start after the stagger delay could not be earlier than 250 ms.
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_true(validated_at(&r, FIRST));
+	assert_that(started >= 100 && started < STAGGER_DELAY,
+		"second address started at %lld ms", (long long)started);
 }
 
 TEST(nodes_stagger_wrong_node_tries_next,
@@ -1627,7 +1679,7 @@ TEST(nodes_stagger_wrong_node_tries_next,
 TEST(nodes_stagger_login_skips_hung_address,
 	"U-17 loginSkipsHungAddress: with a user, a hung address neither delays nor fails the login at the next")
 {
-	stagger_setup_user(env, 3000, 250, "user", port);
+	stagger_setup_user(env, 3000, 500, "user", port);
 	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
 	DISCOVERY_SCOPED(fnode, live, fnode_stop);
 	assert_hung(&silent, SECOND, port);
@@ -1643,7 +1695,7 @@ TEST(nodes_stagger_login_skips_hung_address,
 		(unsigned long long)r.elapsed_ms);
 	assert_that(fnode_get(&live, &live.logins) >= 1, "no login reached the live address");
 
-	// Hung addresses fail within the bound, not the login timeout.
+	// Hung addresses fail at the tend interval, not the login timeout.
 	uint16_t dead_port = free_port();
 	assert_int_ne(dead_port, 0);
 	DISCOVERY_SCOPED(fnode, hung1, fnode_stop);
@@ -1655,8 +1707,8 @@ TEST(nodes_stagger_login_skips_hung_address,
 
 	validate(env.client->cluster, dead, dead_port, &r);
 	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
-	assert_that(r.elapsed_ms < 250 + STAGGER_MARGIN, "validation took %llu ms",
-		(unsigned long long)r.elapsed_ms);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
 }
 
 // Wait up to two seconds for the descriptor count to return to expected, and return it.
@@ -1675,7 +1727,7 @@ settle_fds(int expected)
 TEST(nodes_stagger_no_descriptor_leak,
 	"U-17 staggered validations that succeed, fail or reject every node leave no descriptor open")
 {
-	stagger_setup(env, 300, 250, port);
+	stagger_setup(env, 300, 500, port);
 	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
 	DISCOVERY_SCOPED(fnode, live, fnode_stop);
 	assert_hung(&silent, SECOND, port);
@@ -1728,7 +1780,7 @@ tls_context(as_tls_context* ctx)
 }
 
 TEST(nodes_stagger_tls_failure_bounded,
-	"U-17 tlsHandshakeWithinBound: a failed or silent TLS handshake goes on to the next address within the bound")
+	"U-17 tlsHandshakeWithinConnectTimeout: a failed or silent TLS handshake ends after the connect timeout and goes on to the next address")
 {
 	stagger_setup(env, 400, 1000, port);
 	as_tls_context tls;
@@ -1750,7 +1802,7 @@ TEST(nodes_stagger_tls_failure_bounded,
 	stagger_result r1;
 	validate_with(env.client->cluster, first, port, &opts, &r1);
 
-	// The silent address holds the handshake until the bound, so the next is never started.
+	// The silent address holds the handshake for the connect timeout, then the next is tried.
 	char second[64];
 	stagger_hostname(second, "tls-silent", SECOND, FIRST);
 	uint32_t plain_accepts = fnode_get(&plain, &plain.accepts);
@@ -1765,13 +1817,50 @@ TEST(nodes_stagger_tls_failure_bounded,
 	assert_that(strstr(r1.err.message, detail), "%s", r1.err.message);
 	assert_that(r1.elapsed_ms >= 400 - 50 && r1.elapsed_ms < 400 + STAGGER_MARGIN,
 		"validation took %llu ms", (unsigned long long)r1.elapsed_ms);
+	assert_that(strstr(r1.err.message, "with connect timeout 400ms within tend interval 1000ms"),
+		"%s", r1.err.message);
 
 	snprintf(detail, sizeof(detail), "; first failure: %s %u TLS handshake failed", SECOND, port);
 	assert_int_eq(r2.status, AEROSPIKE_ERR_CONNECTION);
 	assert_that(strstr(r2.err.message, detail), "%s", r2.err.message);
 	assert_that(r2.elapsed_ms >= 400 - 50 && r2.elapsed_ms < 400 + STAGGER_MARGIN,
 		"validation took %llu ms", (unsigned long long)r2.elapsed_ms);
-	assert_int_eq(plain_after, plain_accepts);
+	assert_that(strstr(r2.err.message, "with connect timeout 400ms within tend interval 1000ms"),
+		"%s", r2.err.message);
+	assert_int_eq(plain_after, plain_accepts + 1);
+}
+
+TEST(nodes_stagger_tls_handshake_ends_with_tend_interval,
+	"U-17 a silent TLS handshake ends with the tend interval when the connect timeout is longer, and no address starts after it")
+{
+	stagger_setup(env, 3000, 500, port);
+	as_tls_context tls;
+
+	if (!tls_context(&tls)) {
+		return;
+	}
+
+	DISCOVERY_SCOPED(fnode, plain, fnode_stop);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	assert_true(serve(&plain, FIRST, port));
+	assert_true(serve(&silent, SECOND, port));
+	fnode_set_mute(&silent, true);
+	char hostname[64];
+	stagger_hostname(hostname, "tls-tend", SECOND, FIRST);
+	validate_opts opts = {.tls = &tls};
+	stagger_result r;
+	validate_with(env.client->cluster, hostname, port, &opts, &r);
+	as_tls_context_destroy(&tls);
+
+	char detail[160];
+	snprintf(detail, sizeof(detail),
+		"with connect timeout 3000ms within tend interval 500ms; first failure: %s %u TLS handshake failed",
+		SECOND, port);
+	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
+	assert_that(strstr(r.err.message, detail), "%s", r.err.message);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
+	assert_int_eq(fnode_get(&plain, &plain.accepts), 0);
 }
 
 TEST(nodes_stagger_refused_names_first_failure,
@@ -1784,11 +1873,13 @@ TEST(nodes_stagger_refused_names_first_failure,
 	stagger_result r;
 	validate(env.client->cluster, hostname, port, &r);
 
-	char detail[96];
-	snprintf(detail, sizeof(detail), "; first failure: %s %u connect error", FIRST, port);
+	char detail[160];
+	snprintf(detail, sizeof(detail),
+		"with connect timeout 1000ms within tend interval 250ms; first failure: %s %u connect error",
+		FIRST, port);
 	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
 	assert_that(strstr(r.err.message, detail), "%s", r.err.message);
-	assert_that(r.elapsed_ms < STAGGER_DELAY, "validation took %llu ms",
+	assert_that(r.elapsed_ms < STAGGER_DELAY / 2, "validation took %llu ms",
 		(unsigned long long)r.elapsed_ms);
 }
 
@@ -3933,17 +4024,20 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 #if defined(__linux__)
 	suite_add(nodes_stagger_first_address_one_connect);
 	suite_add(nodes_stagger_hung_address_delays_next);
-	suite_add(nodes_stagger_every_address_starts_within_bound);
+	suite_add(nodes_stagger_delay_not_divided);
 	suite_add(nodes_stagger_refused_address_starts_next);
 	suite_add(nodes_stagger_every_address_hung_fails);
+	suite_add(nodes_stagger_no_start_after_tend_interval);
 	suite_add(nodes_stagger_last_valid_preferred);
 	suite_add(nodes_stagger_single_address_as_before);
 	suite_add(nodes_stagger_ip_literal_as_before);
 	suite_add(nodes_stagger_timeout_below_tend_interval);
+	suite_add(nodes_stagger_short_timeout_starts_next_on_expiry);
 	suite_add(nodes_stagger_wrong_node_tries_next);
 	suite_add(nodes_stagger_login_skips_hung_address);
 	suite_add(nodes_stagger_no_descriptor_leak);
 	suite_add(nodes_stagger_tls_failure_bounded);
+	suite_add(nodes_stagger_tls_handshake_ends_with_tend_interval);
 	suite_add(nodes_stagger_refused_names_first_failure);
 	suite_add(nodes_stagger_alternate_missing);
 	suite_add(nodes_peer_wrong_node_tries_next);

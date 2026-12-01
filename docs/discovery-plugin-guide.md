@@ -528,6 +528,14 @@ differs in these points:
 
 ## Nodes behind a hostname with several addresses
 
+A new peer whose hostname resolves to several addresses is connected one address at a time, the
+address last accepted for that hostname and port first. The next address starts 250 ms after the
+previous one, or at once when a connect fails. Each connect has the full `conn_timeout_ms`, and all
+of them end within one tend interval, so a silent address cannot hold the tend longer than that.
+When no connect completes, the error is
+`No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms within tend interval <ti>ms`,
+followed by `; first failure: <address> <port> <reason>` when a connect or TLS handshake failed.
+
 A node reached through a hostname, such as a load balancer name with one address per zone, moves
 to another address of that hostname when its own address stops answering. This needs no
 discovery or translation setting.

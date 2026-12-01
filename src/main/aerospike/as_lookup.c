@@ -34,8 +34,8 @@
 // Macros
 //---------------------------------
 
-// Most milliseconds between the connect starts to the addresses of one host.
-#define AS_LOOKUP_STAGGER_DELAY 100
+// Milliseconds between the connect starts to the addresses of one host.
+#define AS_LOOKUP_STAGGER_DELAY 250
 
 // Fits "Invalid TLS name: " and a host name.
 #define AS_LOOKUP_FAILURE_SIZE 288
@@ -48,6 +48,7 @@
 typedef struct as_lookup_probe_s {
 	struct sockaddr_storage addr;
 	as_socket_fd fd;
+	uint64_t expire;
 	bool open;
 	bool ready;
 } as_lookup_probe;
@@ -545,17 +546,35 @@ as_lookup_remove_probe(as_lookup_probe* probes, uint32_t* count, uint32_t index)
 	memmove(&probes[index], &probes[index + 1], (*count - index) * sizeof(as_lookup_probe));
 }
 
-// Start connects to the addresses of probes one at a time, the next one when delay nanoseconds
-// pass or as soon as a connect fails. Return true and move the first address whose connect
-// completes from probes to winner, with its socket open, or return false when none completes by
-// deadline. Addresses whose connect failed are removed, and the first failure is kept in failure.
-// Every other probe socket is closed on return.
+// Connect timeout of one address in milliseconds.
+static uint32_t
+as_lookup_connect_timeout(as_cluster* cluster)
+{
+	return cluster->conn_timeout_ms > 0 ? cluster->conn_timeout_ms : cluster->tend_interval;
+}
+
+// End in nanoseconds of an attempt that starts at now and may take timeout nanoseconds, cut short
+// by deadline unless it is zero.
+static uint64_t
+as_lookup_limit(uint64_t now, uint64_t timeout, uint64_t deadline)
+{
+	uint64_t end = now + timeout;
+	return (deadline != 0 && end > deadline) ? deadline : end;
+}
+
+// Start connects to the addresses of probes one at a time, the next one when the stagger delay
+// passes or as soon as a connect fails. Each connect ends timeout nanoseconds after it starts, cut
+// short by deadline, a time in nanoseconds after which no connect starts, or zero for none. Return
+// true and move the first address whose connect completes from probes to winner, with its socket
+// open, or return false when none completes. Addresses whose connect failed or timed out are
+// removed, and the first failure is kept in failure. Every other probe socket is closed on return.
 static bool
 as_lookup_connect_first(
-	as_cluster* cluster, as_host* host, as_lookup_probe* probes, uint32_t* count, uint64_t delay,
-	uint64_t deadline, as_lookup_probe* winner, as_lookup_failure* failure
+	as_cluster* cluster, as_host* host, as_lookup_probe* probes, uint32_t* count,
+	uint64_t timeout, uint64_t deadline, as_lookup_probe* winner, as_lookup_failure* failure
 	)
 {
+	uint64_t delay = (uint64_t)AS_LOOKUP_STAGGER_DELAY * 1000 * 1000;
 	int connected = -1;
 	uint32_t next = 0;
 	uint32_t pending = 0;
@@ -564,18 +583,38 @@ as_lookup_connect_first(
 
 	while (connected < 0) {
 		uint64_t now = cf_getns();
+		uint64_t expire = UINT64_MAX;
+		uint32_t e = 0;
 
-		if (now >= deadline) {
-			break;
+		while (e < next) {
+			as_lookup_probe* probe = &probes[e];
+
+			if (now >= probe->expire) {
+				as_close(probe->fd);
+				as_lookup_log_failure(host, (struct sockaddr*)&probe->addr, "connect timed out");
+				as_lookup_remove_probe(probes, count, e);
+				next--;
+				pending--;
+				start = now;
+				continue;
+			}
+
+			if (probe->expire < expire) {
+				expire = probe->expire;
+			}
+			e++;
 		}
 
-		if (next < *count && now >= start) {
+		bool open = deadline == 0 || now < deadline;
+
+		if (open && next < *count && now >= start) {
 			as_lookup_probe* probe = &probes[next];
 			struct sockaddr* addr = (struct sockaddr*)&probe->addr;
 
 			if (as_socket_create_fd(addr->sa_family, &probe->fd) == 0) {
 				if (as_socket_connect_fd(probe->fd, addr, as_address_size(addr))) {
 					probe->open = true;
+					probe->expire = as_lookup_limit(now, timeout, deadline);
 					pending++;
 					next++;
 					start = now + delay;
@@ -595,11 +634,13 @@ as_lookup_connect_first(
 			continue;
 		}
 
-		if (pending == 0) {
+		bool more = open && next < *count && (deadline == 0 || start < deadline);
+
+		if (pending == 0 && ! more) {
 			break;
 		}
 
-		uint64_t until = (next < *count && start < deadline) ? start : deadline;
+		uint64_t until = (more && start < expire) ? start : expire;
 		uint64_t ms = (until - now + 999999) / 1000000;
 		int rv = as_lookup_poll(probes, next, (uint32_t)ms);
 
@@ -1181,23 +1222,16 @@ as_lookup_validate_any(
 		}
 	}
 
-	uint32_t bound = (cluster->conn_timeout_ms > 0 && cluster->conn_timeout_ms < cluster->tend_interval) ?
-		cluster->conn_timeout_ms : cluster->tend_interval;
-	uint32_t delay_ms = bound / n;
-
-	if (delay_ms > AS_LOOKUP_STAGGER_DELAY) {
-		delay_ms = AS_LOOKUP_STAGGER_DELAY;
-	}
-
-	uint64_t delay = (uint64_t)delay_ms * 1000 * 1000;
-	uint64_t deadline = cf_getns() + (uint64_t)bound * 1000 * 1000;
+	uint32_t timeout_ms = as_lookup_connect_timeout(cluster);
+	uint64_t timeout = (uint64_t)timeout_ms * 1000 * 1000;
+	uint64_t deadline = cf_getns() + (uint64_t)cluster->tend_interval * 1000 * 1000;
 	as_lookup_probe winner;
 	as_lookup_failure failure;
 	failure.set = false;
 	bool has_error = false;
 	uint32_t rejected = 0;
 
-	while (as_lookup_connect_first(cluster, host, probes, &count, delay, deadline, &winner,
+	while (as_lookup_connect_first(cluster, host, probes, &count, timeout, deadline, &winner,
 		&failure)) {
 		struct sockaddr* winner_addr = (struct sockaddr*)&winner.addr;
 		as_error error_local;
@@ -1205,7 +1239,8 @@ as_lookup_validate_any(
 		bool alt = false;
 		char connect_failure[AS_LOOKUP_FAILURE_SIZE];
 		as_status status = as_lookup_node_connected(cluster, &error_local, host, winner_addr,
-			winner.fd, deadline, node_info, &alt, connect_failure);
+			winner.fd, as_lookup_limit(cf_getns(), timeout, deadline), node_info, &alt,
+			connect_failure);
 
 		if (status == AEROSPIKE_OK) {
 			as_lookup_verdict verdict = as_lookup_check(accept, udata, node_info);
@@ -1261,8 +1296,8 @@ as_lookup_validate_any(
 	}
 
 	return as_error_update(err, AEROSPIKE_ERR_CONNECTION,
-		"No connection to %s %d completed for %u addresses within %ums%s",
-		host->name, host->port, n, bound, detail);
+		"No connection to %s %d completed for %u addresses with connect timeout %ums within tend interval %ums%s",
+		host->name, host->port, n, timeout_ms, cluster->tend_interval, detail);
 }
 
 void

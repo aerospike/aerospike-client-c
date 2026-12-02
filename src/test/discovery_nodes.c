@@ -4880,23 +4880,30 @@ typedef struct {
 	as_status status;
 	as_error err;
 	aerospike* client;
-	uint64_t begin_us;
-	uint64_t elapsed_ms;
 	uint64_t lookup_us;
+	int64_t elapsed_ms;
 	uint32_t lookups;
 } seed_result;
 
-// Connect a client to config, whose seed is hostname, and time it. The client stays open, or is
-// NULL when the connect failed.
+// Milliseconds from the first lookup of the seed to us, or -1 when either is missing. Timed from
+// the lookup: client creation before it is slow under valgrind.
+static int64_t
+seed_since_lookup_ms(const seed_result* r, uint64_t us)
+{
+	return r->lookup_us && us ? ((int64_t)us - (int64_t)r->lookup_us) / 1000 : -1;
+}
+
+// Connect a client to config, whose seed is hostname, and time it from the first lookup of
+// hostname. The client stays open, or is NULL when the connect failed.
 static void
 seed_connect(as_config* config, const char* hostname, seed_result* r)
 {
 	r->client = aerospike_new(config);
-	r->begin_us = cf_getus();
 	r->status = aerospike_connect(r->client, &r->err);
-	r->elapsed_ms = (cf_getus() - r->begin_us) / 1000;
+	uint64_t end_us = cf_getus();
 	r->lookups = resolver_lookups(hostname);
 	r->lookup_us = resolver_first_lookup_us(hostname);
+	r->elapsed_ms = seed_since_lookup_ms(r, end_us);
 	resolver_remove();
 
 	if (r->status != AEROSPIKE_OK) {
@@ -4941,7 +4948,7 @@ TEST(nodes_seed_stagger_hung_first_address,
 	seed_result r;
 	seed_connect(&config, hostname, &r);
 	int64_t started = r.status == AEROSPIKE_OK ?
-		((int64_t)fnode_first_accept_us(&x) - (int64_t)r.begin_us) / 1000 : -1;
+		seed_since_lookup_ms(&r, fnode_first_accept_us(&x)) : -1;
 	uint32_t size = r.status == AEROSPIKE_OK ? node_count(r.client->cluster) : 0;
 	as_node* node = r.status == AEROSPIKE_OK ? get_node(r.client->cluster, "X") : NULL;
 	bool at_x = node_at(node, &x);
@@ -4958,8 +4965,8 @@ TEST(nodes_seed_stagger_hung_first_address,
 	assert_int_eq(r.status, AEROSPIKE_OK);
 	assert_that(started >= STAGGER_DELAY && started < STAGGER_DELAY + STAGGER_MARGIN,
 		"second address started at %lld ms", (long long)started);
-	assert_that(r.elapsed_ms < STAGGER_DELAY + STAGGER_MARGIN, "connect took %llu ms",
-		(unsigned long long)r.elapsed_ms);
+	assert_that(r.elapsed_ms < STAGGER_DELAY + STAGGER_MARGIN, "connect took %lld ms",
+		(long long)r.elapsed_ms);
 	assert_int_eq(size, 2);
 	assert_true(at_x);
 }
@@ -4980,11 +4987,10 @@ TEST(nodes_seed_stagger_refused_first_address,
 	stagger_hostname(hostname, "seed-refused", FIRST, SECOND);
 	as_config_add_host(&config, hostname, port);
 
-	// Timed from the seed lookup: client creation before it is slow under valgrind.
 	seed_result r;
 	seed_connect(&config, hostname, &r);
-	int64_t started = r.status == AEROSPIKE_OK && r.lookup_us ?
-		((int64_t)fnode_first_accept_us(&x) - (int64_t)r.lookup_us) / 1000 : -1;
+	int64_t started = r.status == AEROSPIKE_OK ?
+		seed_since_lookup_ms(&r, fnode_first_accept_us(&x)) : -1;
 	as_node* node = r.status == AEROSPIKE_OK ? get_node(r.client->cluster, "X") : NULL;
 	bool at_x = node_at(node, &x);
 
@@ -5072,19 +5078,21 @@ TEST(nodes_seed_stagger_single_address_as_before,
 		config.conn_timeout_ms = 600;
 
 		if (literal) {
-			as_config_add_host(&config, SECOND, port);
+			// Registered only so that its lookup is timed.
+			resolver_register(SECOND, SECOND, NULL);
+			snprintf(hostname, sizeof(hostname), "%s", SECOND);
 		}
 		else {
 			stagger_hostname(hostname, "seed-one-hung", SECOND);
-			as_config_add_host(&config, hostname, port);
 		}
+		as_config_add_host(&config, hostname, port);
 
 		seed_connect(&config, hostname, &r);
 		info("%d %s", r.status, r.err.message);
 
 		assert_int_ne(r.status, AEROSPIKE_OK);
 		assert_that(r.elapsed_ms >= 600 - 50 && r.elapsed_ms < 600 + STAGGER_MARGIN,
-			"connect took %llu ms", (unsigned long long)r.elapsed_ms);
+			"connect took %lld ms", (long long)r.elapsed_ms);
 		assert_that(!strstr(r.err.message, "addresses with connect timeout"), "%s",
 			r.err.message);
 	}
@@ -5116,7 +5124,7 @@ TEST(nodes_seed_stagger_every_address_hung,
 	// cap by the tend interval 300 ms.
 	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
 	assert_that(r.elapsed_ms >= 250 + 1000 - 50 && r.elapsed_ms < 250 + 1000 + STAGGER_MARGIN,
-		"connect took %llu ms", (unsigned long long)r.elapsed_ms);
+		"connect took %lld ms", (long long)r.elapsed_ms);
 	assert_that(strstr(r.err.message, "completed for 2 addresses with connect timeout 1000ms"),
 		"%s", r.err.message);
 	assert_that(!strstr(r.err.message, "tend interval"), "%s", r.err.message);
@@ -5154,7 +5162,7 @@ TEST(nodes_seed_stagger_validation_error_reported,
 	// The hung address is tried after the rejection and ends at its connect timeout.
 	assert_int_eq(r.status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
 	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
-		"connect took %llu ms", (unsigned long long)r.elapsed_ms);
+		"connect took %lld ms", (long long)r.elapsed_ms);
 	assert_that(strstr(r.err.message, "no alternate-access-address"), "%s", r.err.message);
 	assert_that(!strstr(r.err.message, "addresses with connect timeout"), "%s", r.err.message);
 	assert_int_eq(counts[0], 1);
@@ -5227,7 +5235,7 @@ TEST(nodes_seed_stagger_force_single_node,
 	seed_result r;
 	seed_connect(&config, hostname, &r);
 	int64_t started = r.status == AEROSPIKE_OK ?
-		((int64_t)fnode_first_accept_us(&x) - (int64_t)r.begin_us) / 1000 : -1;
+		seed_since_lookup_ms(&r, fnode_first_accept_us(&x)) : -1;
 	info("%d %s", r.status, r.err.message);
 	as_node* node = r.status == AEROSPIKE_OK ? get_node(r.client->cluster, "X") : NULL;
 	bool at_x = node_at(node, &x);
@@ -5243,8 +5251,8 @@ TEST(nodes_seed_stagger_force_single_node,
 	assert_int_eq(r.status, AEROSPIKE_OK);
 	assert_that(started >= STAGGER_DELAY && started < STAGGER_DELAY + STAGGER_MARGIN,
 		"second address started at %lld ms", (long long)started);
-	assert_that(r.elapsed_ms < STAGGER_DELAY + STAGGER_MARGIN, "connect took %llu ms",
-		(unsigned long long)r.elapsed_ms);
+	assert_that(r.elapsed_ms < STAGGER_DELAY + STAGGER_MARGIN, "connect took %lld ms",
+		(long long)r.elapsed_ms);
 	assert_true(at_x);
 }
 

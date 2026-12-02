@@ -3045,7 +3045,7 @@ TEST(dns_tend_silent_resolver, "timeout_ms equal to tend_refresh_deadline_ms wit
 		if (v < 2) {
 			assert_int_eq(stats.overruns, 0);
 
-			// The overrun path does not count a failure.
+			// Each on-time silent refresh fails and is counted.
 			assert_int_eq(stats.failures, failures + 5);
 		}
 
@@ -3183,7 +3183,7 @@ TEST(dns_init_failure, "an all-failed initial refresh falls back to configured s
 		assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
 		assert_string_eq(err.message, "Seed provider dns failed and no seed host is left: "
 			"DNS seed discovery failed for every name: seeds.example.com: NXDOMAIN; "
-			"bad.example.com: SERVFAIL");
+			"bad.example.com: SERVFAIL. Merge policy: merge, configured seeds: 0");
 		as_seed_manager_destroy(m);
 		as_config_destroy(&config);
 	}

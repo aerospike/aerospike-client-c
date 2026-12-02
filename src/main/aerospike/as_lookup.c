@@ -34,8 +34,8 @@
 // Macros
 //---------------------------------
 
-// Most milliseconds between the connect starts to the addresses of one host.
-#define AS_LOOKUP_STAGGER_DELAY 100
+// Milliseconds between the connect starts to the addresses of one host.
+#define AS_LOOKUP_STAGGER_DELAY 250
 
 // Fits "Invalid TLS name: " and a host name.
 #define AS_LOOKUP_FAILURE_SIZE 288
@@ -48,6 +48,7 @@
 typedef struct as_lookup_probe_s {
 	struct sockaddr_storage addr;
 	as_socket_fd fd;
+	uint64_t expire;
 	bool open;
 	bool ready;
 } as_lookup_probe;
@@ -58,6 +59,23 @@ typedef struct as_lookup_failure_s {
 	char message[AS_LOOKUP_FAILURE_SIZE];
 	bool set;
 } as_lookup_failure;
+
+// Room for "; first failure: ", an address, a port and a failure message.
+#define AS_LOOKUP_DETAIL_SIZE (AS_IP_ADDRESS_SIZE + AS_LOOKUP_FAILURE_SIZE + 32)
+
+// Addresses of a seed host, validated one after the other.
+struct as_lookup_seed_s {
+	as_cluster* cluster;
+	as_host* host;
+	as_address_iterator* iter;
+	// Addresses not yet validated, or NULL when the host has fewer than two addresses.
+	as_lookup_probe* probes;
+	uint32_t count;
+	uint32_t total;
+	// A connect completed, so the validation of that address has an error to report.
+	bool reached;
+	as_lookup_failure failure;
+};
 
 //---------------------------------
 // Resolver
@@ -113,7 +131,7 @@ as_lookup_alternate_missing(
 		*alternate_missing = true;
 	}
 
-	return as_error_update(err, AEROSPIKE_ERR_INVALID_NODE,
+	return as_error_update(err, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING,
 		"Node %s%s%s has no alternate-access-address and use_services_alternate "
 		"(useServicesAlternate) is true. "
 		"Configure alternate-access-address on the server or set use_services_alternate to false",
@@ -282,6 +300,30 @@ SWITCH_DONE:
 	return status;
 }
 
+// Translate the addresses a seed advertises. Under strict, a seed whose every address misses has
+// no usable address and is rejected with the first miss.
+static as_status
+as_lookup_translate_seed(
+	as_cluster* cluster, as_error* err, char* response, const char* node_name, const char* tls_name,
+	as_vector* hosts
+	)
+{
+	as_error first_error;
+	bool has_error = false;
+	as_status status = as_lookup_translate_services(cluster, err, response, node_name, tls_name,
+		hosts, &first_error, &has_error);
+
+	if (status != AEROSPIKE_OK) {
+		return status;
+	}
+
+	if (hosts->size == 0 && has_error && cluster->translation_on_miss == AS_TRANSLATION_STRICT) {
+		*err = first_error;
+		return err->code;
+	}
+	return AEROSPIKE_OK;
+}
+
 static as_status
 as_set_node_address(as_cluster* cluster, as_error* err, char* response, char* tls_name, as_node_info* node_info)
 {
@@ -298,10 +340,8 @@ as_set_node_address(as_cluster* cluster, as_error* err, char* response, char* tl
 	as_vector hosts;
 	as_vector_inita(&hosts, sizeof(as_host), 4);
 
-	as_error first_error;
-	bool has_error = false;
-	as_status status = as_lookup_translate_services(cluster, err, response, node_info->name,
-		tls_name, &hosts, &first_error, &has_error);
+	as_status status = as_lookup_translate_seed(cluster, err, response, node_info->name, tls_name,
+		&hosts);
 
 	if (status != AEROSPIKE_OK) {
 		as_vector_destroy(&hosts);
@@ -523,17 +563,35 @@ as_lookup_remove_probe(as_lookup_probe* probes, uint32_t* count, uint32_t index)
 	memmove(&probes[index], &probes[index + 1], (*count - index) * sizeof(as_lookup_probe));
 }
 
-// Start connects to the addresses of probes one at a time, the next one when delay nanoseconds
-// pass or as soon as a connect fails. Return true and move the first address whose connect
-// completes from probes to winner, with its socket open, or return false when none completes by
-// deadline. Addresses whose connect failed are removed, and the first failure is kept in failure.
-// Every other probe socket is closed on return.
+// Connect timeout of one address in milliseconds.
+static uint32_t
+as_lookup_connect_timeout(as_cluster* cluster)
+{
+	return cluster->conn_timeout_ms > 0 ? cluster->conn_timeout_ms : cluster->tend_interval;
+}
+
+// End in nanoseconds of an attempt that starts at now and may take timeout nanoseconds, cut short
+// by deadline unless it is zero.
+static uint64_t
+as_lookup_limit(uint64_t now, uint64_t timeout, uint64_t deadline)
+{
+	uint64_t end = now + timeout;
+	return (deadline != 0 && end > deadline) ? deadline : end;
+}
+
+// Start connects to the addresses of probes one at a time, the next one when the stagger delay
+// passes or as soon as a connect fails. Each connect ends timeout nanoseconds after it starts, cut
+// short by deadline, a time in nanoseconds after which no connect starts, or zero for none. Return
+// true and move the first address whose connect completes from probes to winner, with its socket
+// open, or return false when none completes. Addresses whose connect failed or timed out are
+// removed, and the first failure is kept in failure. Every other probe socket is closed on return.
 static bool
 as_lookup_connect_first(
-	as_cluster* cluster, as_host* host, as_lookup_probe* probes, uint32_t* count, uint64_t delay,
-	uint64_t deadline, as_lookup_probe* winner, as_lookup_failure* failure
+	as_cluster* cluster, as_host* host, as_lookup_probe* probes, uint32_t* count,
+	uint64_t timeout, uint64_t deadline, as_lookup_probe* winner, as_lookup_failure* failure
 	)
 {
+	uint64_t delay = (uint64_t)AS_LOOKUP_STAGGER_DELAY * 1000 * 1000;
 	int connected = -1;
 	uint32_t next = 0;
 	uint32_t pending = 0;
@@ -542,18 +600,38 @@ as_lookup_connect_first(
 
 	while (connected < 0) {
 		uint64_t now = cf_getns();
+		uint64_t expire = UINT64_MAX;
+		uint32_t e = 0;
 
-		if (now >= deadline) {
-			break;
+		while (e < next) {
+			as_lookup_probe* probe = &probes[e];
+
+			if (now >= probe->expire) {
+				as_close(probe->fd);
+				as_lookup_log_failure(host, (struct sockaddr*)&probe->addr, "connect timed out");
+				as_lookup_remove_probe(probes, count, e);
+				next--;
+				pending--;
+				start = now;
+				continue;
+			}
+
+			if (probe->expire < expire) {
+				expire = probe->expire;
+			}
+			e++;
 		}
 
-		if (next < *count && now >= start) {
+		bool open = deadline == 0 || now < deadline;
+
+		if (open && next < *count && now >= start) {
 			as_lookup_probe* probe = &probes[next];
 			struct sockaddr* addr = (struct sockaddr*)&probe->addr;
 
 			if (as_socket_create_fd(addr->sa_family, &probe->fd) == 0) {
 				if (as_socket_connect_fd(probe->fd, addr, as_address_size(addr))) {
 					probe->open = true;
+					probe->expire = as_lookup_limit(now, timeout, deadline);
 					pending++;
 					next++;
 					start = now + delay;
@@ -573,11 +651,13 @@ as_lookup_connect_first(
 			continue;
 		}
 
-		if (pending == 0) {
+		bool more = open && next < *count && (deadline == 0 || start < deadline);
+
+		if (pending == 0 && ! more) {
 			break;
 		}
 
-		uint64_t until = (next < *count && start < deadline) ? start : deadline;
+		uint64_t until = (more && start < expire) ? start : expire;
 		uint64_t ms = (until - now + 999999) / 1000000;
 		int rv = as_lookup_poll(probes, next, (uint32_t)ms);
 
@@ -735,6 +815,10 @@ as_lookup_node_validate(
 	}
 
 	bool alt_validated = false;
+
+	// A strict seed must also have a translation for its own advertised addresses, even when load
+	// balancer detection is off for a local address.
+	bool strict_seed = detect_load_balancer && cluster->translation_on_miss == AS_TRANSLATION_STRICT;
 	as_status status;
 
 	node_info->host = *host;
@@ -767,8 +851,10 @@ as_lookup_node_validate(
 			}
 
 			// Disable load balancer detection since non-TLS address has already
-			// been retrieved via service info command.
+			// been retrieved via service info command. That list was already translated and
+			// as_switch_to_clear_socket() fails when every address misses.
 			detect_load_balancer = false;
+			strict_seed = false;
 
 			// The clear service address list was already required to be non-empty.
 			alt_validated = true;
@@ -791,8 +877,9 @@ as_lookup_node_validate(
 	}
 
 	// The alternate address list must contain the node itself, even when load balancer detection
-	// is not needed.
-	bool service = detect_load_balancer || (cluster->use_services_alternate && ! alt_validated);
+	// is not needed. A strict seed needs its advertised addresses to translate them.
+	bool service = detect_load_balancer || strict_seed ||
+		(cluster->use_services_alternate && ! alt_validated);
 
 	if (service) {
 		// Seed may be load balancer with changing address. Determine real address.
@@ -946,6 +1033,20 @@ as_lookup_node_validate(
 				return status;
 			}
 		}
+		else if (strict_seed && service_value && *service_value) {
+			// Only a local seed gets here; any other seed took the load balancer branch.
+			as_vector hosts;
+			as_vector_inita(&hosts, sizeof(as_host), 4);
+			status = as_lookup_translate_seed(cluster, err, service_value, node_info->name,
+				host->tls_name, &hosts);
+			as_lookup_destroy_hosts(&hosts);
+
+			if (status != AEROSPIKE_OK) {
+				cf_free(response);
+				as_node_info_destroy(node_info);
+				return status;
+			}
+		}
 	}
 
 	cf_free(response);
@@ -962,13 +1063,27 @@ Error: {
 	}
 }
 
+// Name the first connect or TLS failure of a host in detail, or leave it empty.
+static void
+as_lookup_failure_detail(const as_lookup_failure* failure, uint16_t port, char* detail, size_t size)
+{
+	detail[0] = 0;
+
+	if (failure->set) {
+		char addr_name[AS_IP_ADDRESS_SIZE];
+		as_address_short_name((struct sockaddr*)&failure->addr, addr_name, sizeof(addr_name));
+		snprintf(detail, size, "; first failure: %s %d %s", addr_name, port, failure->message);
+	}
+}
+
 // Validate the node on fd, whose TCP connect to addr completed. The TLS handshake ends at
 // deadline in nanoseconds, at least one millisecond from now. When the socket or the handshake
 // fails, failure names it and fd is closed. Otherwise failure is empty.
 static as_status
 as_lookup_node_connected(
 	as_cluster* cluster, as_error* err, as_host* host, struct sockaddr* addr, as_socket_fd fd,
-	uint64_t deadline, as_node_info* node_info, bool* alternate_missing, char* failure
+	bool detect_load_balancer, uint64_t deadline, as_node_info* node_info,
+	bool* alternate_missing, char* failure
 	)
 {
 	as_socket* sock = &node_info->socket;
@@ -1014,8 +1129,8 @@ as_lookup_node_connected(
 		}
 	}
 
-	return as_lookup_node_validate(cluster, err, host, addr, false, node_info, alternate_missing,
-		as_socket_deadline(cluster->conn_timeout_ms), false);
+	return as_lookup_node_validate(cluster, err, host, addr, detect_load_balancer, node_info,
+		alternate_missing, as_socket_deadline(cluster->conn_timeout_ms), false);
 }
 
 // Run the caller's check on a validated node. A node that is not accepted is destroyed.
@@ -1138,23 +1253,16 @@ as_lookup_validate_any(
 		}
 	}
 
-	uint32_t bound = (cluster->conn_timeout_ms > 0 && cluster->conn_timeout_ms < cluster->tend_interval) ?
-		cluster->conn_timeout_ms : cluster->tend_interval;
-	uint32_t delay_ms = bound / n;
-
-	if (delay_ms > AS_LOOKUP_STAGGER_DELAY) {
-		delay_ms = AS_LOOKUP_STAGGER_DELAY;
-	}
-
-	uint64_t delay = (uint64_t)delay_ms * 1000 * 1000;
-	uint64_t deadline = cf_getns() + (uint64_t)bound * 1000 * 1000;
+	uint32_t timeout_ms = as_lookup_connect_timeout(cluster);
+	uint64_t timeout = (uint64_t)timeout_ms * 1000 * 1000;
+	uint64_t deadline = cf_getns() + (uint64_t)cluster->tend_interval * 1000 * 1000;
 	as_lookup_probe winner;
 	as_lookup_failure failure;
 	failure.set = false;
 	bool has_error = false;
 	uint32_t rejected = 0;
 
-	while (as_lookup_connect_first(cluster, host, probes, &count, delay, deadline, &winner,
+	while (as_lookup_connect_first(cluster, host, probes, &count, timeout, deadline, &winner,
 		&failure)) {
 		struct sockaddr* winner_addr = (struct sockaddr*)&winner.addr;
 		as_error error_local;
@@ -1162,7 +1270,8 @@ as_lookup_validate_any(
 		bool alt = false;
 		char connect_failure[AS_LOOKUP_FAILURE_SIZE];
 		as_status status = as_lookup_node_connected(cluster, &error_local, host, winner_addr,
-			winner.fd, deadline, node_info, &alt, connect_failure);
+			winner.fd, false, as_lookup_limit(cf_getns(), timeout, deadline), node_info, &alt,
+			connect_failure);
 
 		if (status == AEROSPIKE_OK) {
 			as_lookup_verdict verdict = as_lookup_check(accept, udata, node_info);
@@ -1207,19 +1316,118 @@ as_lookup_validate_any(
 		return as_lookup_not_accepted(err, host);
 	}
 
-	char detail[AS_IP_ADDRESS_SIZE + sizeof(failure.message) + 32];
-	detail[0] = 0;
-
-	if (failure.set) {
-		char addr_name[AS_IP_ADDRESS_SIZE];
-		as_address_short_name((struct sockaddr*)&failure.addr, addr_name, sizeof(addr_name));
-		snprintf(detail, sizeof(detail), "; first failure: %s %d %s", addr_name, host->port,
-			failure.message);
-	}
+	char detail[AS_LOOKUP_DETAIL_SIZE];
+	as_lookup_failure_detail(&failure, host->port, detail, sizeof(detail));
 
 	return as_error_update(err, AEROSPIKE_ERR_CONNECTION,
-		"No connection to %s %d completed for %u addresses within %ums%s",
-		host->name, host->port, n, bound, detail);
+		"No connection to %s %d completed for %u addresses with connect timeout %ums within tend interval %ums%s",
+		host->name, host->port, n, timeout_ms, cluster->tend_interval, detail);
+}
+
+as_lookup_seed*
+as_lookup_seed_start(as_cluster* cluster, as_host* host, as_address_iterator* iter)
+{
+	uint32_t n = 0;
+
+	for (struct addrinfo* ai = iter->current; ai; ai = ai->ai_next) {
+		n++;
+	}
+
+	as_lookup_seed* seed = cf_malloc(sizeof(as_lookup_seed));
+	seed->cluster = cluster;
+	seed->host = host;
+	seed->iter = iter;
+	seed->probes = NULL;
+	seed->count = 0;
+	seed->total = n;
+	seed->reached = false;
+	seed->failure.set = false;
+
+	if (n <= 1) {
+		return seed;
+	}
+
+	seed->probes = cf_malloc(n * sizeof(as_lookup_probe));
+	struct sockaddr* addr;
+
+	while (seed->count < n && as_lookup_next(iter, &addr)) {
+		as_lookup_probe* probe = &seed->probes[seed->count++];
+		as_address_copy_storage(addr, &probe->addr);
+		probe->open = false;
+		probe->ready = false;
+	}
+	return seed;
+}
+
+bool
+as_lookup_seed_next(
+	as_lookup_seed* seed, as_error* err, as_status* status, as_node_info* node_info,
+	bool* alternate_missing
+	)
+{
+	as_cluster* cluster = seed->cluster;
+	as_host* host = seed->host;
+
+	if (alternate_missing) {
+		*alternate_missing = false;
+	}
+
+	if (! seed->probes) {
+		struct sockaddr* addr;
+
+		if (! as_lookup_next(seed->iter, &addr)) {
+			return false;
+		}
+
+		*status = as_lookup_node(cluster, err, host, addr, true, node_info, alternate_missing);
+		return true;
+	}
+
+	if (seed->count == 0) {
+		return false;
+	}
+
+	uint32_t timeout_ms = as_lookup_connect_timeout(cluster);
+	uint64_t timeout = (uint64_t)timeout_ms * 1000 * 1000;
+	as_lookup_probe winner;
+
+	if (! as_lookup_connect_first(cluster, host, seed->probes, &seed->count, timeout, 0, &winner,
+		&seed->failure)) {
+		// A failed poll returns with addresses left, and racing them again could repeat forever.
+		seed->count = 0;
+
+		// An earlier address that got as far as validation has the error to report.
+		if (seed->reached) {
+			return false;
+		}
+
+		char detail[AS_LOOKUP_DETAIL_SIZE];
+		as_lookup_failure_detail(&seed->failure, host->port, detail, sizeof(detail));
+
+		*status = as_error_update(err, AEROSPIKE_ERR_CONNECTION,
+			"No connection to %s %d completed for %u addresses with connect timeout %ums%s",
+			host->name, host->port, seed->total, timeout_ms, detail);
+		return true;
+	}
+
+	struct sockaddr* winner_addr = (struct sockaddr*)&winner.addr;
+	char connect_failure[AS_LOOKUP_FAILURE_SIZE];
+
+	seed->reached = true;
+	*status = as_lookup_node_connected(cluster, err, host, winner_addr, winner.fd, true,
+		as_lookup_limit(cf_getns(), timeout, 0), node_info, alternate_missing, connect_failure);
+
+	if (*status != AEROSPIKE_OK) {
+		as_lookup_log_failure(host, winner_addr, err->message);
+	}
+	return true;
+}
+
+void
+as_lookup_seed_end(as_lookup_seed* seed)
+{
+	cf_free(seed->probes);
+	cf_free(seed);
 }
 
 void

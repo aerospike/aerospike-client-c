@@ -854,13 +854,17 @@ typedef struct as_config_s {
 	 *
 	 * When true, every node must have an alternate address:
 	 * - A seed whose service-*-alt reply is empty is not used. If no seed is
-	 *   usable, aerospike_connect() fails with AEROSPIKE_ERR_INVALID_NODE when
-	 *   fail_if_not_connected is true; otherwise it logs a warning and connects
-	 *   with no nodes.
+	 *   usable, aerospike_connect() fails with
+	 *   AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING when fail_if_not_connected is
+	 *   true; otherwise it logs a warning and connects with no nodes. Each such
+	 *   seed host is logged once at warning level on every seed attempt.
 	 * - A peer that is missing from the alternate peers list, or listed with no
-	 *   hosts, is not added. It is logged at error level on every tend until it
-	 *   is fixed. During aerospike_connect() with fail_if_not_connected, when only
-	 *   the seed node is found, connect fails with AEROSPIKE_ERR_INVALID_NODE.
+	 *   hosts, is not added. It is logged at warning level on every tend until it
+	 *   is fixed. It does not fail aerospike_connect(), even when
+	 *   fail_if_not_connected is true.
+	 * - A peer that answers but has no alternate service address is an
+	 *   unreachable peer: with fail_if_not_connected, when only the seed node is
+	 *   found, connect fails with AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING.
 	 *
 	 * Each such error names use_services_alternate and alternate-access-address.
 	 *

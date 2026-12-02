@@ -135,8 +135,8 @@ typedef struct as_seed_manager_stats_s {
 	bool in_refresh;
 
 	/**
-	 * True when three consecutive tend-mode overruns stopped refreshes and restored the
-	 * initialization seeds.
+	 * True when three consecutive tend-mode overruns stopped refreshes and the last
+	 * published seeds were kept.
 	 */
 	bool tripped;
 } as_seed_manager_stats;
@@ -877,8 +877,8 @@ as_seed_manager_create(as_error* err, as_config* config, as_seed_manager** manag
  * its first result for at most refresh_timeout_ms; otherwise the provider is refreshed once on
  * the calling thread.
  *
- * Returns AEROSPIKE_ERR_SEED_DISCOVERY_FAILED when the provider failed and no configured seed is
- * left.
+ * Returns AEROSPIKE_ERR_SEED_DISCOVERY_FAILED when the provider failed or returned no hosts and no
+ * seed is left. An empty answer from the built-in static provider is not an error here.
  */
 AS_EXTERN as_status
 as_seed_manager_start(as_seed_manager* manager, as_error* err);

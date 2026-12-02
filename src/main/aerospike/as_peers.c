@@ -939,17 +939,19 @@ as_peers_track_view(as_peers* peers, as_cluster* cluster, as_peer_record* rec)
 	rec->advertised = NULL;
 }
 
+// A peer omitted from the alternate list, or listed there with no hosts, is retried on the next
+// tend. It is only logged: it is not an invalid host, so it must not become the error that
+// initialization reports.
 static void
-as_peers_alt_missing_error(as_peers* peers, as_cluster* cluster, const char* name)
+as_peers_log_alt_missing(const char* name)
 {
 	as_error err;
-	as_error_update(&err, AEROSPIKE_ERR_INVALID_NODE,
+	as_error_update(&err, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING,
 		"Node %s has no alternate-access-address and use_services_alternate "
 		"(useServicesAlternate) is true. "
 		"Configure alternate-access-address on the server or set use_services_alternate to false",
 		name);
-	as_log_error("%s", err.message);
-	as_peers_record_error(peers, &err, true);
+	as_log_warn("%s", err.message);
 }
 
 //---------------------------------
@@ -1275,7 +1277,7 @@ as_peers_validate_record(
 	as_peer_record* rec = as_vector_get(records, index);
 
 	if (rec->alt_missing) {
-		as_peers_alt_missing_error(peers, cluster, rec->node_name);
+		as_peers_log_alt_missing(rec->node_name);
 		return false;
 	}
 
@@ -1486,30 +1488,27 @@ as_peers_next_address(as_node* node, as_address_iterator* iter, struct sockaddr_
 	}
 
 	bool found = false;
+	uint32_t start = 0;
 
-	if (list.size > 1) {
-		uint32_t start = 0;
-
-		if (node->has_move_address) {
-			for (uint32_t i = 0; i < list.size; i++) {
-				if (as_address_equals(as_vector_get(&list, i),
-					(struct sockaddr*)&node->move_address)) {
-					start = i + 1;
-					break;
-				}
-			}
-		}
-
-		struct sockaddr* current = (struct sockaddr*)&as_node_get_address(node)->addr;
-
+	if (node->has_move_address) {
 		for (uint32_t i = 0; i < list.size; i++) {
-			struct sockaddr_storage* candidate = as_vector_get(&list, (start + i) % list.size);
-
-			if (! as_address_equals((struct sockaddr*)candidate, current)) {
-				memcpy(out, candidate, sizeof(struct sockaddr_storage));
-				found = true;
+			if (as_address_equals(as_vector_get(&list, i),
+				(struct sockaddr*)&node->move_address)) {
+				start = i + 1;
 				break;
 			}
+		}
+	}
+
+	struct sockaddr* current = (struct sockaddr*)&as_node_get_address(node)->addr;
+
+	for (uint32_t i = 0; i < list.size; i++) {
+		struct sockaddr_storage* candidate = as_vector_get(&list, (start + i) % list.size);
+
+		if (! as_address_equals((struct sockaddr*)candidate, current)) {
+			memcpy(out, candidate, sizeof(struct sockaddr_storage));
+			found = true;
+			break;
 		}
 	}
 	as_vector_destroy(&list);
@@ -1540,11 +1539,16 @@ as_peers_find_move_collision(
 	return false;
 }
 
+static inline bool
+as_peers_can_move(as_node* node)
+{
+	return node->active && node->hostname && node->hostname_resolved;
+}
+
 void
 as_peers_move_node(as_peers* peers, as_cluster* cluster, as_node* node)
 {
-	if (node->failed_tends < AS_NODE_MOVE_FAILED_TENDS || ! node->active || ! node->hostname ||
-		! node->hostname_resolved) {
+	if (node->failed_tends < AS_NODE_MOVE_FAILED_TENDS || ! as_peers_can_move(node)) {
 		return;
 	}
 
@@ -1566,6 +1570,7 @@ as_peers_move_node(as_peers* peers, as_cluster* cluster, as_node* node)
 	}
 	memcpy(&node->move_address, &candidate, sizeof(candidate));
 	node->has_move_address = true;
+	node->move_tries++;
 
 	// A zero connect timeout means no deadline, so it only bounds the move when set.
 	uint32_t bound = cluster->tend_interval / 2;
@@ -1619,6 +1624,36 @@ as_peers_move_node(as_peers* peers, as_cluster* cluster, as_node* node)
 
 	as_log_info("Move node %s %s from %s to %s", node->name, node->hostname,
 		as_node_get_address_string(node), as_node_get_address_string(moved));
+}
+
+// Runs the hostname lookup on the tend thread, like the move. A node whose refresh succeeded but
+// whose peers refresh failed is failing too, yet never moves: each successful refresh resets it.
+bool
+as_peers_has_move_candidate(as_node* node)
+{
+	if (node->failed_tends == 0 || ! as_peers_can_move(node)) {
+		return false;
+	}
+
+	struct sockaddr* current = (struct sockaddr*)&as_node_get_address(node)->addr;
+	as_error err;
+	as_error_init(&err);
+	as_address_iterator iter;
+
+	if (as_lookup_host(&iter, &err, node->hostname, as_address_port(current)) != AEROSPIKE_OK) {
+		return false;
+	}
+
+	struct sockaddr* addr;
+	uint32_t count = 0;
+
+	while (as_lookup_next(&iter, &addr)) {
+		if (! as_address_equals(addr, current)) {
+			count++;
+		}
+	}
+	as_lookup_end(&iter);
+	return node->move_tries < count;
 }
 
 //---------------------------------

@@ -182,6 +182,9 @@ region; it does not discover Aerospike Cloud clusters. The keys map onto
 | `init_timeout_ms` | int | at least 1. Validated, logged at info and ignored: the first refresh is bounded by `refresh_timeout_ms` | ignored |
 | `endpoint` | string | EC2 endpoint URL, `http` or `https`, such as a VPC interface endpoint | `https://ec2.<region>.amazonaws.com` (`.com.cn` for `cn-*` regions) |
 
+With no configured seed, an empty result at initialization (no running instance matches the
+filters) fails `aerospike_connect()` with `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED`.
+
 `aws-tags` runs in `thread` mode only. With `execution_mode: tend`, `aerospike_connect()` fails
 before any request is sent (see above). `timeout_ms` must not exceed `refresh_timeout_ms`.
 
@@ -223,7 +226,7 @@ balancer; see [Deployment limits](discovery-plugin-guide.md#deployment-limits-aw
 | Value | Behaviour |
 | --- | --- |
 | `pass_through` (default) | Connect to the advertised endpoint unchanged. |
-| `strict` | Drop the endpoint. A peer left without an endpoint is not added: the miss is logged at warning level as an `AEROSPIKE_ERR_TRANSLATION_MISS` (-25) message and the peer is retried on every tend. |
+| `strict` | Drop the endpoint. A peer left without an endpoint is not added: the miss is logged at warning level as an `AEROSPIKE_ERR_TRANSLATION_MISS` (-25) message and the peer is retried on every tend. A seed whose own advertised addresses all miss is not used: the miss is logged at warning level as `Seed <host> <port> failed: ...` and the next seed is tried; `aerospike_connect()` fails with -25 only when no seed is left and `fail_if_not_connected` is true. |
 
 `port_map` keys and values: an IPv6 host is written in brackets, and a bracketed key must be
 quoted, because `[` starts a YAML flow sequence: `"[2001:db8::1]:3000": "lb.example.com:30001"`.

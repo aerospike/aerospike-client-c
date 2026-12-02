@@ -44,9 +44,15 @@ typedef enum as_status_e {
 	AEROSPIKE_ERR_TRANSLATION_COLLISION = -26,
 
 	/**
-	 * The seed provider failed at initialization and no configured seed is left.
+	 * The seed provider failed or returned no hosts at initialization and no configured seed is
+	 * left.
 	 */
 	AEROSPIKE_ERR_SEED_DISCOVERY_FAILED = -27,
+
+	/**
+	 * use_services_alternate is true and a node has no alternate access address.
+	 */
+	AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING = -28,
 
 	/**
 	 * There is a conflict between metrics enable/disable and dynamic configuration metrics.

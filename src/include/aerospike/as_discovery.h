@@ -121,6 +121,11 @@ typedef enum as_endpoint_source_e {
  * How configured (static) seeds and discovered seeds are combined. Duplicate
  * hosts (same name and port) are removed, keeping the first occurrence.
  *
+ * For every policy an empty merged list at initialization is a discovery
+ * failure (AEROSPIKE_ERR_SEED_DISCOVERY_FAILED), whether the provider failed
+ * or returned no hosts, except for an empty answer from the built-in static
+ * provider.
+ *
  * Default: AS_SEED_MERGE
  *
  * @ingroup discovery_api
@@ -169,10 +174,20 @@ typedef enum as_translation_miss_policy_e {
 	 * endpoints. A peer that cannot be added is not created: the miss is logged
 	 * at warning level as an AEROSPIKE_ERR_TRANSLATION_MISS message naming the
 	 * translator, the node, the advertised host:port and the source list, and
-	 * the peer is retried on every tend. A miss alone does not fail
-	 * aerospike_connect(). When initialization fails for another reason, such
-	 * as no reachable seed, a recorded translation error is returned instead of
-	 * the generic connection error.
+	 * the peer is retried on every tend. A miss on a peer address alone does not
+	 * fail aerospike_connect(). When initialization fails for another reason,
+	 * such as no reachable seed, a recorded translation error is returned
+	 * instead of the generic connection error.
+	 *
+	 * A seed whose own advertised addresses all miss is not used, also when the
+	 * seed is a local address: the miss is logged at warning level as
+	 * "Seed <host> <port> failed: <message>" on every seed attempt and the next
+	 * seed is tried. aerospike_connect() fails with
+	 * AEROSPIKE_ERR_TRANSLATION_MISS only when no seed is left and
+	 * fail_if_not_connected is true; force_single_node returns it directly. A
+	 * seed with at least one translated address keeps working, a server that
+	 * returns no service address is kept, and AS_TRANSLATION_PASS_THROUGH never
+	 * rejects a seed.
 	 */
 	AS_TRANSLATION_STRICT
 } as_translation_miss_policy;
@@ -205,11 +220,13 @@ typedef enum as_discovery_execution_mode_e {
 	 * tends, after that tend's reseed attempt. Only providers whose
 	 * supports_deadline returns true are eligible. The deadline is measured, not
 	 * enforced: a refresh that takes longer than tend_refresh_deadline_ms, counted
-	 * in whole milliseconds, delays that tend and its result is discarded. After
-	 * three consecutive overruns the provider is no longer refreshed and the
-	 * initialization seeds are restored until the client is recreated. An on-time
-	 * refresh resets the count. Allowed for the DNS provider, whose timeout_ms must
-	 * then not exceed tend_refresh_deadline_ms, and for custom providers whose
+	 * in whole milliseconds, delays that tend. A late call that succeeded is still
+	 * published, a warning is logged and the overrun is counted; a late call that
+	 * returns an error keeps the previous seeds. After three consecutive overruns
+	 * the provider is no longer refreshed and the last published seeds are kept
+	 * until the client is recreated. An on-time refresh resets the count; a late
+	 * one does not. Allowed for the DNS provider, whose timeout_ms must then not
+	 * exceed tend_refresh_deadline_ms, and for custom providers whose
 	 * supports_deadline returns true.
 	 */
 	AS_DISCOVERY_EXECUTION_TEND
@@ -684,7 +701,9 @@ typedef struct as_seed_provider_s {
 	 * for a configured seed returned as given. An error at
 	 * initialization falls back to the configured seeds;
 	 * aerospike_connect() fails with AEROSPIKE_ERR_SEED_DISCOVERY_FAILED only
-	 * when none are configured. Later errors are logged and never stop tend.
+	 * when none are configured. An empty result at initialization with no
+	 * configured seed fails the same way, except for the built-in static
+	 * provider. Later errors are logged and never stop tend.
 	 *
 	 * Context: a non-binding provider whose needs_periodic_refresh returns false
 	 * runs once, at initialization, on the application thread that connects.
@@ -1335,9 +1354,10 @@ as_aws_seed_provider_config_init(as_aws_seed_provider_config* config);
  * pagination. It returns one host per instance with a non-empty address_field, with port and
  * tls_name, sorted by address and deduplicated. Instances without that field, or whose value is
  * longer than 255 bytes or contains whitespace or control characters, are skipped and counted
- * at debug level. An empty result is a success. Any failed page, HTTP error, timeout, response
- * whose root element is not DescribeInstancesResponse or allocation failure fails the refresh
- * with AEROSPIKE_ERR_CLIENT and a message that starts with
+ * at debug level. An empty result is a success; at initialization with no configured seed,
+ * aerospike_connect() then fails with AEROSPIKE_ERR_SEED_DISCOVERY_FAILED. Any failed page, HTTP
+ * error, timeout, response whose root element is not DescribeInstancesResponse or allocation
+ * failure fails the refresh with AEROSPIKE_ERR_CLIENT and a message that starts with
  * "AWS EC2 seed provider: " and includes the AWS error code and request id when EC2 returns
  * them; the client then keeps its previous seeds. Seeds returned by a seed provider are used as
  * returned, unless one equals a configured seed by name and port, so rewriting provider seeds
@@ -1490,7 +1510,8 @@ as_aws_credentials_set(as_aws_credentials* credentials, const char* access_key_i
  * mapped is false it is a miss: AS_TRANSLATION_PASS_THROUGH uses the advertised
  * host and port, AS_TRANSLATION_STRICT returns AEROSPIKE_ERR_TRANSLATION_MISS
  * naming translator_name, the node, the advertised host:port and the source
- * list.
+ * list. The cluster rejects a seed under strict when every address it
+ * advertises misses.
  *
  * On AEROSPIKE_OK, out receives a copy of the effective host and port with a
  * copy of endpoint->tls_name; the caller destroys it with as_host_destroy().

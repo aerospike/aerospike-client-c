@@ -4289,7 +4289,38 @@ TEST(aws_init_failure, "an initial failure falls back to configured seeds, or re
 	assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
 	assert_int_eq(AEROSPIKE_ERR_SEED_DISCOVERY_FAILED, -27);
 	assert_string_eq(err.message, "Seed provider aws-tags failed and no seed host is left: "
-		AWS_403_TEXT);
+		AWS_403_TEXT ". Merge policy: merge, configured seeds: 0");
+	as_seed_manager_destroy(m);
+	as_config_destroy(&config);
+	aws_stub_stop(&s);
+}
+
+TEST(aws_init_empty, "CM-02 no matching instance at init returns -27 naming aws-tags and the merge policy, unless a seed is configured")
+{
+	DISCOVERY_SCOPED(aws_stub, s, aws_stub_stop);
+	assert_true(aws_stub_start(&s, false));
+	aws_stub_describe(&s, NULL, NULL, 0);
+
+	as_config config;
+	as_error err;
+	as_seed_manager* m = NULL;
+	char buf[256];
+
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_THREAD, 1000);
+	assert_int_eq(mgr_register(&config, &s, 1000, &err), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_create(&err, &config, &m), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+	assert_string_eq(err.message, "Seed provider aws-tags returned no hosts and no seed host is "
+		"left. Merge policy: merge, configured seeds: 0");
+	as_seed_manager_destroy(m);
+	as_config_destroy(&config);
+
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_THREAD, 1000);
+	as_config_add_host(&config, "10.9.9.9", 3000);
+	assert_int_eq(mgr_register(&config, &s, 1000, &err), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_create(&err, &config, &m), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_OK);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "10.9.9.9:3000");
 	as_seed_manager_destroy(m);
 	as_config_destroy(&config);
 	aws_stub_stop(&s);
@@ -4738,6 +4769,7 @@ SUITE(discovery_aws, "pluggable discovery aws-tags seed provider tests")
 	suite_add(aws_thread_mode);
 	suite_add(aws_snapshot_retention);
 	suite_add(aws_init_failure);
+	suite_add(aws_init_empty);
 	suite_add(aws_bootstrap);
 	suite_add(aws_close_reconnect);
 	suite_add(aws_hook_deferred_destroy);

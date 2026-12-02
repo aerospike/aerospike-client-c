@@ -650,6 +650,15 @@ as_seed_failures_end(as_seed_failures* f)
 	return f->message;
 }
 
+// A seed is rejected, not unreachable, when it answers but its own advertised addresses cannot be
+// used: a strict translation miss, or a missing alternate address.
+bool
+as_cluster_is_seed_rejected(as_status status)
+{
+	return status == AEROSPIKE_ERR_TRANSLATION_MISS ||
+		status == AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING;
+}
+
 static as_status
 as_cluster_seed_node(
 	as_cluster* cluster, as_error* err, as_peers* peers, as_seed_snapshot* seeds,
@@ -703,14 +712,15 @@ as_cluster_seed_node(
 			continue;
 		}
 
-		struct sockaddr* addr;
 		bool found_node = false;
 		bool listed = false;
+		bool rejected = false;
+		as_error rejection;
 		bool alternate_missing;
+		as_lookup_seed* addresses = as_lookup_seed_start(cluster, &host, &iter);
 
-		while (as_lookup_next(&iter, &addr)) {
-			status = as_lookup_node(cluster, &error_local, &host, addr, true, &node_info,
-				&alternate_missing);
+		while (as_lookup_seed_next(addresses, &error_local, &status, &node_info,
+			&alternate_missing)) {
 			
 			if (status == AEROSPIKE_OK) {
 				node = as_node_create(cluster, &node_info);
@@ -764,10 +774,17 @@ as_cluster_seed_node(
 				break;
 			}
 			else {
-				if (enable_warnings) {
+				bool is_rejection = as_cluster_is_seed_rejected(status);
+
+				if (enable_warnings && ! is_rejection) {
 					as_log_warn("Failed to connect to seed %s %d. %s %s", host.name, host.port, as_error_string(status), error_local.message);
 				}
 				conn_status = status;
+
+				if (is_rejection && ! rejected) {
+					rejection = error_local;
+					rejected = true;
+				}
 
 				if (! has_topology_error &&
 					(alternate_missing || as_peers_is_topology_error(status))) {
@@ -781,10 +798,15 @@ as_cluster_seed_node(
 				}
 			}
 		}
+		as_lookup_seed_end(addresses);
 		as_lookup_end(&iter);
 
 		if (! found_node) {
 			as_peers_add_invalid_host(peers, &host);
+
+			if (rejected) {
+				as_log_warn("Seed %s %d failed: %s", host.name, host.port, rejection.message);
+			}
 
 			if (! listed) {
 				as_seed_failures_add(&failures, &host, NULL);
@@ -871,8 +893,9 @@ as_cluster_find_nodes_to_remove(as_cluster* cluster, as_peers* peers)
 					as_peers_append_unique_node(&peers->nodes_to_remove, node);
 				}
 			}
-			else {
-				// Node not responding. Remove it.
+			else if (! as_peers_has_move_candidate(node)) {
+				// Node not responding and has no other address of its hostname to move to.
+				// Remove it.
 				as_peers_append_unique_node(&peers->nodes_to_remove, node);
 			}
 		}
@@ -1208,11 +1231,11 @@ as_cluster_tend_nodes(as_cluster* cluster, as_error* err, bool is_init)
 
 		nodes = cluster->nodes;
 
-		// Abort cluster init if all peers of the seed are not reachable, or a peer has no
-		// alternate address, and fail_if_not_connected is true. Collisions and translation
-		// misses alone do not fail init.
+		// Abort cluster init if all peers of the seed are not reachable and fail_if_not_connected
+		// is true. A peer that is only missing from the alternate list, a collision and a
+		// translation miss are not invalid hosts: they are logged and retried on the next tend.
 		if (is_init && cluster->fail_if_not_connected && nodes->size == 1 &&
-			(peers.invalid_hosts.size > 0 || peers.alternate_missing)) {
+			peers.invalid_hosts.size > 0) {
 			if (peers.has_topology_error) {
 				*err = peers.topology_error;
 				status = err->code;
@@ -1420,11 +1443,12 @@ as_cluster_tender(void* data)
 
 	while (cluster->valid) {
 		status = as_cluster_tend(cluster, &err, false);
-		
-		if (status != AEROSPIKE_OK) {
+
+		// A rejected seed was already logged in full by as_cluster_seed_node().
+		if (status != AEROSPIKE_OK && ! as_cluster_is_seed_rejected(status)) {
 			as_log_warn("Tend error: %s %s", as_error_string(status), err.message);
 		}
-		
+
 		// Convert tend interval into absolute timeout.
 		cf_clock_current_add(&delta, &abstime);
 		
@@ -1508,7 +1532,13 @@ as_cluster_init(as_cluster* cluster, as_error* err)
 			return status;
 		}
 		else {
-			as_log_warn(err->message);
+			if (as_cluster_is_seed_rejected(status)) {
+				// The rejected seed was already logged in full by as_cluster_seed_node().
+				as_log_warn("Cluster seed(s) failed");
+			}
+			else {
+				as_log_warn("%s", err->message);
+			}
 			as_error_reset(err);
 		}
 	}
@@ -1682,24 +1712,34 @@ as_cluster_force_single_node(as_cluster* cluster, as_error* err)
 	}
 
 	as_node_info node_info;
-	struct sockaddr* addr;
 	as_node* node = NULL;
+	as_error first;
+	as_status first_status = AEROSPIKE_OK;
+	as_lookup_seed* addresses = as_lookup_seed_start(cluster, host, &iter);
 
-	while (as_lookup_next(&iter, &addr)) {
-		as_error_reset(err);
-		status = as_lookup_node(cluster, err, host, addr, true, &node_info, NULL);
+	as_error_reset(err);
 
+	while (as_lookup_seed_next(addresses, err, &status, &node_info, NULL)) {
 		if (status == AEROSPIKE_OK) {
 			node = as_node_create(cluster, &node_info);
 			break;
 		}
+
+		if (first_status == AEROSPIKE_OK) {
+			as_error_copy(&first, err);
+			first_status = status;
+		}
 	}
+	as_lookup_seed_end(addresses);
 	as_lookup_end(&iter);
 	as_seed_snapshot_release(seeds);
 
 	if (! node) {
-		// Return last error.
-		return status;
+		// Return first error.
+		if (first_status != AEROSPIKE_OK) {
+			as_error_copy(err, &first);
+		}
+		return first_status;
 	}
 
 	cluster->n_partitions = 4096;

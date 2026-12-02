@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include <aerospike/aerospike.h>
+#include <aerospike/aerospike_info.h>
 #include <aerospike/aerospike_key.h>
 #include <aerospike/as_cluster.h>
 #include <aerospike/as_config.h>
@@ -378,6 +379,7 @@ TEST(discovery_status_codes, "U-1 discovery status values and strings are fixed"
 	assert_int_eq(AEROSPIKE_ERR_TRANSLATION_MISS, -25);
 	assert_int_eq(AEROSPIKE_ERR_TRANSLATION_COLLISION, -26);
 	assert_int_eq(AEROSPIKE_ERR_SEED_DISCOVERY_FAILED, -27);
+	assert_int_eq(AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING, -28);
 	assert_int_eq(AEROSPIKE_METRICS_CONFLICT, -20);
 	assert_string_eq(as_error_string(AEROSPIKE_ERR_TRANSLATION_MISS),
 		"AEROSPIKE_ERR_TRANSLATION_MISS");
@@ -385,6 +387,8 @@ TEST(discovery_status_codes, "U-1 discovery status values and strings are fixed"
 		"AEROSPIKE_ERR_TRANSLATION_COLLISION");
 	assert_string_eq(as_error_string(AEROSPIKE_ERR_SEED_DISCOVERY_FAILED),
 		"AEROSPIKE_ERR_SEED_DISCOVERY_FAILED");
+	assert_string_eq(as_error_string(AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING),
+		"AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING");
 }
 
 TEST(discovery_topology_neutral_names, "U-11 public discovery surface has no topology-specific names")
@@ -2256,7 +2260,7 @@ connect_on_miss(as_translation_miss_policy on_miss, as_error* err, bool* connect
 	return status;
 }
 
-TEST(discovery_on_miss_range, "U-2 FR-44 an on_miss other than pass-through or strict fails connect with AEROSPIKE_ERR_PARAM")
+TEST(discovery_on_miss_range, "U-2 FR-44 an on_miss other than pass-through or strict fails connect with AEROSPIKE_ERR_PARAM, and strict with no map rejects the seed with -25")
 {
 	if (as->config.tls.enable) {
 		info("skipped: on_miss test does not copy TLS configuration");
@@ -2279,8 +2283,37 @@ TEST(discovery_on_miss_range, "U-2 FR-44 an on_miss other than pass-through or s
 
 	assert_int_eq(connect_on_miss(AS_TRANSLATION_PASS_THROUGH, &err, &connected), AEROSPIKE_OK);
 	assert_true(connected);
-	assert_int_eq(connect_on_miss(AS_TRANSLATION_STRICT, &err, &connected), AEROSPIKE_OK);
-	assert_true(connected);
+
+	// With no translator or map every address misses, so strict rejects the seed. A server that
+	// advertises no service address has nothing to miss and keeps the seed.
+	const char* service = as->config.use_services_alternate ? "service-clear-alt" : "service-clear-std";
+	char* response = NULL;
+	assert_int_eq(aerospike_info_any(as, &err, NULL, service, &response), AEROSPIKE_OK);
+	char* value = response ? strchr(response, '\t') : NULL;
+	bool advertised = value && value[1] != 0 && value[1] != '\n';
+	free(response);
+
+	as_status status = connect_on_miss(AS_TRANSLATION_STRICT, &err, &connected);
+
+	if (! advertised) {
+		if (as->config.use_services_alternate) {
+			// An empty alternate list is the alternate-address failure, not a miss.
+			assert_int_eq(status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
+			assert_false(connected);
+		}
+		else {
+			assert_int_eq(status, AEROSPIKE_OK);
+			assert_true(connected);
+		}
+		return;
+	}
+
+	assert_int_eq(status, AEROSPIKE_ERR_TRANSLATION_MISS);
+	assert_false(connected);
+	assert_not_null(strstr(err.message, "static-map"));
+	assert_not_null(strstr(err.message,
+		as->config.use_services_alternate ? "alternate" : "standard"));
+	assert_not_null(strstr(err.message, "pass_through"));
 }
 
 //---------------------------------

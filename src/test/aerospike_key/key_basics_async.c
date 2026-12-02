@@ -40,6 +40,7 @@
  *****************************************************************************/
 
 extern aerospike* as;
+extern bool g_has_ttl;
 static as_monitor monitor;
 
 /******************************************************************************
@@ -467,5 +468,8 @@ SUITE(key_basics_async, "aerospike_key basic tests")
 	suite_add(key_basics_async_exists);
 	suite_add(key_basics_async_remove);
 	suite_add(key_basics_async_operate);
-	suite_add(key_basics_async_operate_heap);
+
+	if (g_has_ttl) {
+		suite_add(key_basics_async_operate_heap);
+	}
 }

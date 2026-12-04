@@ -542,8 +542,17 @@ differs in these points:
 A new peer whose hostname resolves to several addresses is connected one address at a time, the
 address last accepted for that hostname and port first. The next address starts 250 ms after the
 previous one, or at once when a connect fails. Each connect has the full `conn_timeout_ms` (the
-tend interval when it is 0), and all of them end within one tend interval, so a silent address
-cannot hold the tend longer than that.
+tend interval when it is 0), and all of them end within one tend interval. The address that connects
+first is then validated (TLS handshake, login and info requests) within the same tend interval. Each
+of those still ends at `conn_timeout_ms`, or at `login_timeout_ms` for the login and the requests
+after it, when that is shorter than what is left of the tend interval. A new peer with one address,
+or an IP literal, is bounded the same way; with a user, its TLS handshake can take up to the smaller
+of `login_timeout_ms` and the tend interval. So a silent address, or one that connects and then
+stops answering, cannot hold the validation of a host longer than one tend interval. A peer whose
+login takes longer than the tend interval, such as a slow LDAP login, cannot join. At init, when
+every peer's login is slower than the tend interval and `fail_if_not_connected` is true, which is
+the default, this makes `aerospike_connect()` fail, because only the seed node is found. Raise
+`tender_interval` for such a cluster. Seeds keep the full `login_timeout_ms`.
 When no connect completes, the error is
 `No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms within tend interval <ti>ms`,
 followed by `; first failure: <address> <port> <reason>` when a connect or TLS handshake failed.

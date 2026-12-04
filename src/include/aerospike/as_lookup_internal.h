@@ -117,16 +117,18 @@ as_lookup_node_until(
  * for host, and run accept on each node that validates. NULL accept accepts every node. A node
  * that is not accepted is destroyed.
  *
- * A single address is validated as as_lookup_node() does. With several addresses, connects start
- * one at a time, the address last accepted for host first, then in resolver order, the next one
- * 250 ms after the previous or as soon as a connect fails or times out. Every connect has the full
- * connect timeout, conn_timeout_ms or tend_interval when that is zero, and ends at the latest when
- * tend_interval has passed since the call; no connect starts after that. The first address whose
- * TCP connect completes is validated on that socket. Its TLS handshake ends after the connect
- * timeout, and at the latest with tend_interval. Login keeps login_timeout_ms and info requests
- * conn_timeout_ms, so an address that drops connects costs at most tend_interval, but a winner
- * that goes silent after its TCP connect costs tend_interval plus login_timeout_ms with a user, or
- * plus conn_timeout_ms without one; with conn_timeout_ms zero its info requests have no deadline.
+ * The whole validation ends at the latest when tend_interval has passed since the call. A single
+ * address is validated as as_lookup_node() does, with that limit: its connect, TLS handshake and
+ * info requests end after conn_timeout_ms, or with a user, together with the login, after
+ * login_timeout_ms. With several addresses, connects start one at a time, the address last
+ * accepted for host first, then in resolver order, the next one 250 ms after the previous or as
+ * soon as a connect fails or times out. Every connect has the full connect timeout, conn_timeout_ms
+ * or tend_interval when that is zero, and ends at the latest with tend_interval; no connect starts
+ * after that. The first address whose TCP connect completes is validated on that socket. Its TLS
+ * handshake ends after the connect timeout, then its info requests after conn_timeout_ms, or with
+ * a user, its login and the info requests after it after login_timeout_ms, each at the latest with
+ * tend_interval. So no address, silent or not, holds the call longer than tend_interval, and a
+ * peer whose login takes longer than that cannot be validated.
  * When the winner fails or is not accepted, the other addresses race again, their connects
  * restarted, until tend_interval has passed; addresses whose connect failed or timed out are not
  * tried again. AS_LOOKUP_STOP ends the race at once.
@@ -175,8 +177,7 @@ as_lookup_seed_start(
  * completes is validated on that socket. Its TLS handshake ends after the connect timeout. Login
  * keeps login_timeout_ms and info requests conn_timeout_ms, so a winner that goes silent after its
  * TCP connect costs the connect timeout with TLS, login_timeout_ms with a user, or otherwise
- * conn_timeout_ms; with conn_timeout_ms zero its info requests have no deadline. The next call
- * races the addresses that remain, their connects restarted.
+ * conn_timeout_ms. The next call races the addresses that remain, their connects restarted.
  *
  * When no address connects and no earlier address got as far as validation, the status is
  * AEROSPIKE_ERR_CONNECTION, "No connection to <host> <port> completed for <n> addresses with

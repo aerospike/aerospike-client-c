@@ -35,7 +35,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l2-proxy.yaml@db95780c309795df61bd9b2b1fb70d32088d98e1 # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l2-proxy.yaml@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
     with:
       client-repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -43,37 +43,37 @@ jobs:
       profile: all
       edition: ce
       server-image: aerospike/aerospike-server:8.2.0.0
-      conformance-ref: db95780c309795df61bd9b2b1fb70d32088d98e1
+      conformance-ref: 82fcfacb4083007d8a6fcad49e8ec39bb62681d2
 
   env-dns:
     name: N-4 DNS environment (CE)
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
-    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@db95780c309795df61bd9b2b1fb70d32088d98e1 # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
     with:
       environment: dns
       command: bash src/test/discovery_env/run.sh dns
       server-image: aerospike/aerospike-server:8.2.0.0
-      conformance-ref: db95780c309795df61bd9b2b1fb70d32088d98e1
+      conformance-ref: 82fcfacb4083007d8a6fcad49e8ec39bb62681d2
 
   env-collision:
     name: N-18 collision environment (CE)
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
-    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@db95780c309795df61bd9b2b1fb70d32088d98e1 # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
     with:
       environment: collision
       command: bash src/test/discovery_env/run.sh collision
       server-image: aerospike/aerospike-server:8.2.0.0
-      conformance-ref: db95780c309795df61bd9b2b1fb70d32088d98e1
+      conformance-ref: 82fcfacb4083007d8a6fcad49e8ec39bb62681d2
 
   env-yaml:
     name: YAML translation environment (CE)
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
-    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@db95780c309795df61bd9b2b1fb70d32088d98e1 # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
     with:
       environment: yaml
       command: bash src/test/discovery_env/run.sh yaml
       server-image: aerospike/aerospike-server:8.2.0.0
-      conformance-ref: db95780c309795df61bd9b2b1fb70d32088d98e1
+      conformance-ref: 82fcfacb4083007d8a6fcad49e8ec39bb62681d2
 
   l2-summary:
     name: L2 rows

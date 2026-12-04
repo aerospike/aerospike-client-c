@@ -540,18 +540,22 @@ differs in these points:
 ## Nodes behind a hostname with several addresses
 
 A new peer whose hostname resolves to several addresses is connected one address at a time, the
-address last accepted for that hostname and port first. The next address starts 250 ms after the
-previous one, or at once when a connect fails. Each connect has the full `conn_timeout_ms` (the
-tend interval when it is 0), and all of them end within one tend interval, so a silent address
-cannot hold the tend longer than that.
+address last accepted for that hostname and port first. The next address starts after a stagger
+delay, or at once when a connect fails. The delay is `min(250 ms, max(100 ms, budget / n))`, `n`
+being the addresses of the hostname and `budget` the smaller of `conn_timeout_ms` and the tend
+interval (the tend interval when `conn_timeout_ms` is 0). The budget only spaces the starts; each
+connect still has the full `conn_timeout_ms` (the tend interval when it is 0), and all of them end
+within one tend interval, so a silent address cannot hold the tend longer than that.
 When no connect completes, the error is
 `No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms within tend interval <ti>ms`,
 followed by `; first failure: <address> <port> <reason>` when a connect or TLS handshake failed.
 
 A seed whose hostname resolves to several addresses is connected the same way, in the order the
 resolver returned the addresses, with no preferred address. The connects of a seed are not bounded
-by the tend interval: each has the full connect timeout, so a seed whose `n` addresses are all
-silent fails after `(n - 1) x 250 ms` plus that timeout. The first address that connects is
+by the tend interval: each has the full connect timeout. The delay between the starts of a seed is
+`max(100 ms, conn_timeout_ms / n)` (250 ms when `conn_timeout_ms` is 0), `n` being the number of
+addresses of that seed hostname, with no upper bound, so a seed whose `n` addresses are all silent
+fails after `(n - 1)` delays plus that timeout. The first address that connects is
 validated as a seed. When that address is rejected, its peers refresh fails, or it has no peers,
 the remaining addresses are tried the same way. When no address connects, the error is
 `No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms`, and

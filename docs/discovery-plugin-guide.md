@@ -541,21 +541,21 @@ differs in these points:
 
 A new peer whose hostname resolves to several addresses is connected one address at a time, the
 address last accepted for that hostname and port first. The next address starts after a stagger
-delay, or at once when a connect fails. The delay is `min(250 ms, max(100 ms, budget / n))`, `n`
-being the addresses of the hostname and `budget` the smaller of `conn_timeout_ms` and the tend
-interval (the tend interval when `conn_timeout_ms` is 0). The budget only spaces the starts; each
-connect still has the full `conn_timeout_ms` (the tend interval when it is 0), and all of them end
-within one tend interval. The address that connects first is then validated (TLS handshake, login
-and info requests) within the same tend interval. Each of those still ends at `conn_timeout_ms`, or
-at `login_timeout_ms` for the login and the requests after it, when that is shorter than what is
-left of the tend interval. A new peer with one address, or an IP literal, is bounded the same way;
-with a user, its connect and TLS handshake can take up to the smaller of `login_timeout_ms` and the
-tend interval. So a silent address, or one that connects and then stops answering, cannot hold the
-validation of a host longer than one tend interval. A peer whose login takes longer than the tend
-interval, such as a slow LDAP login, cannot join. At init, when every peer's login is slower than
-the tend interval and `fail_if_not_connected` is true, which is the default, this makes
-`aerospike_connect()` fail, because only the seed node is found. Raise `tender_interval` for such a
-cluster. Seeds keep the full `login_timeout_ms`.
+delay, or at once when a connect fails or times out. The delay is
+`min(250 ms, max(100 ms, budget / n))`, `n` being the addresses of the hostname and `budget` the
+smaller of `conn_timeout_ms` and the tend interval (the tend interval when `conn_timeout_ms` is 0).
+The budget only spaces the starts; each connect still has the full `conn_timeout_ms` (the tend
+interval when it is 0), and all of them end within one tend interval. The address that connects
+first is then validated (TLS handshake, login and info requests) within the same tend interval. Each
+of those still ends at `conn_timeout_ms`, or at `login_timeout_ms` for the login and the requests
+after it, when that is shorter than what is left of the tend interval. A new peer with one address,
+or an IP literal, is bounded the same way; with a user, its connect and TLS handshake can take up to
+the smaller of `login_timeout_ms` and the tend interval. So a silent address, or one that connects
+and then stops answering, cannot hold the validation of a host longer than one tend interval. A peer
+whose login takes longer than the tend interval, such as a slow LDAP login, cannot join. At init,
+when every peer's login is slower than the tend interval and `fail_if_not_connected` is true, which
+is the default, this makes `aerospike_connect()` fail, because only the seed node is found. Raise
+`tender_interval` for such a cluster. Seeds keep the full `login_timeout_ms`.
 When no connect completes, the error is
 `No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms within tend interval <ti>ms`,
 followed by `; first failure: <address> <port> <reason>` when a connect or TLS handshake failed.
@@ -565,9 +565,10 @@ resolver returned the addresses, with no preferred address. The connects of a se
 by the tend interval: each has the full connect timeout. The delay between the starts of a seed is
 `max(100 ms, conn_timeout_ms / n)` (250 ms when `conn_timeout_ms` is 0), `n` being the number of
 addresses of that seed hostname, with no upper bound, so a seed whose `n` addresses are all silent
-fails after `(n - 1)` delays plus that timeout. The first address that connects is
-validated as a seed. When that address is rejected, its peers refresh fails, or it has no peers,
-the remaining addresses are tried the same way. When no address connects, the error is
+fails after at most `(n - 1)` delays plus that timeout, sooner when connects time out before all the
+delays have passed, because a timed-out connect starts the next address at once. The first address
+that connects is validated as a seed. When that address is rejected, its peers refresh fails, or it
+has no peers, the remaining addresses are tried the same way. When no address connects, the error is
 `No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms`, and
 when an address did connect but failed validation, that first validation error is reported
 instead. `force_single_node` connects its seed the same way. A seed with one address, or an IP

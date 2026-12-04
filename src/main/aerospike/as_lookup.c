@@ -581,6 +581,28 @@ as_lookup_limit(uint64_t now, uint64_t timeout, uint64_t deadline)
 	return (deadline != 0 && end > deadline) ? deadline : end;
 }
 
+// Milliseconds at which deadline, in nanoseconds, ends: rounded up so a wait does not end before
+// it, and at least one millisecond from now, so it is never zero, which is no deadline.
+static uint64_t
+as_lookup_deadline_ms(uint64_t deadline)
+{
+	uint64_t deadline_ms = (deadline + 999999) / 1000000;
+	uint64_t min_ms = cf_getms() + 1;
+	return deadline_ms < min_ms ? min_ms : deadline_ms;
+}
+
+// Deadline in milliseconds of the validation of a peer from the call: login_timeout_ms with a user,
+// otherwise conn_timeout_ms, cut short by deadline, the end of the tend interval in nanoseconds.
+static uint64_t
+as_lookup_peer_deadline(as_cluster* cluster, uint64_t deadline)
+{
+	uint32_t timeout_ms = cluster->auth_enabled ? cluster->login_timeout_ms :
+		cluster->conn_timeout_ms;
+	uint64_t end = as_socket_deadline(timeout_ms);
+	uint64_t limit = as_lookup_deadline_ms(deadline);
+	return (end == 0 || end > limit) ? limit : end;
+}
+
 uint32_t
 as_lookup_stagger_delay(bool seed, uint32_t conn_timeout_ms, uint32_t tend_interval, uint32_t n)
 {
@@ -1107,13 +1129,15 @@ as_lookup_failure_detail(const as_lookup_failure* failure, uint16_t port, char* 
 }
 
 // Validate the node on fd, whose TCP connect to addr completed. The TLS handshake ends at
-// deadline in nanoseconds, at least one millisecond from now. When the socket or the handshake
-// fails, failure names it and fd is closed. Otherwise failure is empty.
+// tls_deadline in nanoseconds, at least one millisecond from now. Login and info requests keep
+// their own timeouts and, for a peer, also end at tend_deadline, the end of the tend interval in
+// nanoseconds, or zero for a seed. When the socket or the handshake fails, failure names it and fd
+// is closed. Otherwise failure is empty.
 static as_status
 as_lookup_node_connected(
 	as_cluster* cluster, as_error* err, as_host* host, struct sockaddr* addr, as_socket_fd fd,
-	bool detect_load_balancer, uint64_t deadline, as_node_info* node_info,
-	bool* alternate_missing, char* failure
+	bool detect_load_balancer, uint64_t tls_deadline, uint64_t tend_deadline,
+	as_node_info* node_info, bool* alternate_missing, char* failure
 	)
 {
 	as_socket* sock = &node_info->socket;
@@ -1131,16 +1155,9 @@ as_lookup_node_connected(
 	}
 
 	if (sock->tls) {
-		// Round up so the handshake does not time out before deadline, which would let the
+		// Round up so the handshake does not time out before tls_deadline, which would let the
 		// caller start another address with no time left.
-		uint64_t deadline_ms = (deadline + 999999) / 1000000;
-		uint64_t min_ms = cf_getms() + 1;
-
-		if (deadline_ms < min_ms) {
-			deadline_ms = min_ms;
-		}
-
-		if (as_tls_connect(sock, deadline_ms)) {
+		if (as_tls_connect(sock, as_lookup_deadline_ms(tls_deadline))) {
 			sock->tls_handshake_failed = true;
 			as_lookup_record_connect_failure(cluster, sock);
 
@@ -1159,8 +1176,13 @@ as_lookup_node_connected(
 		}
 	}
 
+	if (tend_deadline == 0) {
+		return as_lookup_node_validate(cluster, err, host, addr, detect_load_balancer, node_info,
+			alternate_missing, as_socket_deadline(cluster->conn_timeout_ms), false);
+	}
+
 	return as_lookup_node_validate(cluster, err, host, addr, detect_load_balancer, node_info,
-		alternate_missing, as_socket_deadline(cluster->conn_timeout_ms), false);
+		alternate_missing, as_lookup_peer_deadline(cluster, tend_deadline), true);
 }
 
 // Run the caller's check on a validated node. A node that is not accepted is destroyed.
@@ -1234,6 +1256,7 @@ as_lookup_validate_any(
 		n++;
 	}
 
+	uint64_t deadline = cf_getns() + (uint64_t)cluster->tend_interval * 1000 * 1000;
 	struct sockaddr* addr;
 
 	if (n <= 1) {
@@ -1242,8 +1265,8 @@ as_lookup_validate_any(
 				"Failed to find addresses for %s %d", host->name, host->port);
 		}
 
-		as_status status = as_lookup_node(cluster, err, host, addr, false, node_info,
-			alternate_missing);
+		as_status status = as_lookup_node_until(cluster, err, host, addr, false, node_info,
+			alternate_missing, as_lookup_peer_deadline(cluster, deadline), true);
 
 		if (status != AEROSPIKE_OK) {
 			return status;
@@ -1287,7 +1310,6 @@ as_lookup_validate_any(
 	uint64_t timeout = (uint64_t)timeout_ms * 1000 * 1000;
 	uint64_t delay = (uint64_t)as_lookup_stagger_delay(false, cluster->conn_timeout_ms,
 		cluster->tend_interval, n) * 1000 * 1000;
-	uint64_t deadline = cf_getns() + (uint64_t)cluster->tend_interval * 1000 * 1000;
 	as_lookup_probe winner;
 	as_lookup_failure failure;
 	failure.set = false;
@@ -1302,8 +1324,8 @@ as_lookup_validate_any(
 		bool alt = false;
 		char connect_failure[AS_LOOKUP_FAILURE_SIZE];
 		as_status status = as_lookup_node_connected(cluster, &error_local, host, winner_addr,
-			winner.fd, false, as_lookup_limit(cf_getns(), timeout, deadline), node_info, &alt,
-			connect_failure);
+			winner.fd, false, as_lookup_limit(cf_getns(), timeout, deadline), deadline, node_info,
+			&alt, connect_failure);
 
 		if (status == AEROSPIKE_OK) {
 			as_lookup_verdict verdict = as_lookup_check(accept, udata, node_info);
@@ -1448,8 +1470,11 @@ as_lookup_seed_next(
 	char connect_failure[AS_LOOKUP_FAILURE_SIZE];
 
 	seed->reached = true;
+	// Zero tend deadline: a seed keeps conn_timeout_ms for info requests and login_timeout_ms for
+	// login.
 	*status = as_lookup_node_connected(cluster, err, host, winner_addr, winner.fd, true,
-		as_lookup_limit(cf_getns(), timeout, 0), node_info, alternate_missing, connect_failure);
+		as_lookup_limit(cf_getns(), timeout, 0), 0, node_info, alternate_missing,
+		connect_failure);
 
 	if (*status != AEROSPIKE_OK) {
 		as_lookup_log_failure(host, winner_addr, err->message);

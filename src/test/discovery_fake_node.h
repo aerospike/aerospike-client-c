@@ -90,8 +90,15 @@ struct fnode_s {
 	uint32_t accepts;
 
 	// Admin logins, answered with AEROSPIKE_SECURITY_NOT_ENABLED, which the client takes as a
-	// successful login.
+	// successful login, unless tokens is set.
 	uint32_t logins;
+
+	// Answer a login with a session token and answer token authentication with auth_result.
+	bool tokens;
+	uint8_t auth_result;
+
+	// Token authentications, counted only when tokens is set.
+	uint32_t auths;
 
 	// cf_getus() at the first accept.
 	uint64_t first_accept_us;
@@ -157,6 +164,13 @@ fnode_set_silent(fnode* n, bool silent);
 
 void
 fnode_set_mute(fnode* n, bool mute);
+
+void
+fnode_set_tokens(fnode* n, bool tokens);
+
+// Set the result code of the token authentication replies. Zero, the default, accepts the token.
+void
+fnode_set_auth_result(fnode* n, uint8_t result);
 
 void
 fnode_set_empty_alt(fnode* n, bool empty_alt);

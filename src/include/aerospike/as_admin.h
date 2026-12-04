@@ -503,12 +503,16 @@ as_cluster_login(
  * @private
  * Authenticate user with a server node.  This is done automatically after socket open.
  * Do not use this method directly.
+ *
+ * If rejected is not NULL, it is set to true only when the server replied with a result code
+ * other than success or AEROSPIKE_SECURITY_NOT_ENABLED. A send or receive failure, such as a
+ * timeout, leaves it false.
  */
 as_status
 as_authenticate(
 	struct as_cluster_s* cluster, as_error* err, struct as_socket_s* sock, struct as_node_s* node,
 	struct as_session_s* session, uint32_t socket_timeout, uint64_t deadline_ms,
-	struct as_socket_context_s* ctx
+	struct as_socket_context_s* ctx, bool* rejected
 	);
 
 /**

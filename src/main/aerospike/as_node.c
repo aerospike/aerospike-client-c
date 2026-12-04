@@ -616,12 +616,19 @@ as_node_create_connection(
 
 		if (session) {
 			as_incr_uint32(&session->ref_count);
-			status = as_authenticate(cluster, err, sock, node, session, socket_timeout, deadline_ms, ctx);
+
+			bool rejected = false;
+			status = as_authenticate(cluster, err, sock, node, session, socket_timeout, deadline_ms, ctx,
+									 &rejected);
 			as_session_release(session);
 
 			if (status) {
 				as_node_add_conn_auth_failure(node);
-				as_node_signal_login(node);
+
+				// A timeout or network error does not mean the token is bad.
+				if (rejected) {
+					as_node_signal_login(node);
+				}
 
 				if (!(ctx && ctx->in_recovery)) {
 					as_node_close_socket(node, sock);
@@ -993,11 +1000,25 @@ as_node_get_tend_connection(as_error* err, as_node* node)
 				}
 			}
 			else {
-				status = as_authenticate(cluster, err, &sock, node, node->session, 0, deadline_ms, NULL);
+				bool rejected = false;
+				status = as_authenticate(cluster, err, &sock, node, node->session, 0, deadline_ms, NULL,
+										 &rejected);
 
 				if (status != AEROSPIKE_OK) {
-					// Authentication failed. Count it, then login again for a new session token.
 					as_node_add_conn_auth_failure(node);
+
+					if (!rejected) {
+						// Timeout or network error. Fail the refresh instead of a login that
+						// would also wait on this socket. A timeout leaves the message empty.
+						if (err->message[0] == 0) {
+							as_error_update(err, status, "Token authentication failed: %s",
+								as_node_get_address_string(node));
+						}
+						as_node_close_socket(node, &sock);
+						return status;
+					}
+
+					// Server rejected the token. Login again for a new session token.
 					status = as_node_login(err, node, &sock);
 
 					if (status != AEROSPIKE_OK) {

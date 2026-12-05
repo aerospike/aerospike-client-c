@@ -1429,8 +1429,40 @@ unmute_wait(unmute_timer* t)
 	pthread_join(t->thread, NULL);
 }
 
-// TEST-NET-1 (RFC 5737) is not routed, so a connect to it hangs.
-#define SILENT_NET "192.0.2."
+// Silent addresses are hung() listeners on loopback, so their connects hang without leaving the
+// host.
+#define SILENT_NET "127.0.2."
+
+typedef struct {
+	fnode nodes[RESOLVER_MAX_ADDRS];
+	uint32_t n;
+} silent_set;
+
+static void
+silent_stop(silent_set* s)
+{
+	for (uint32_t i = 0; i < s->n; i++) {
+		fnode_stop(&s->nodes[i]);
+	}
+	s->n = 0;
+}
+
+// Listen at the silent addresses of indexes 0 to n - 1 and port. Return false when a connect to
+// one does not hang.
+static bool
+silent_start(silent_set* s, uint32_t n, uint16_t port)
+{
+	char ip[16];
+
+	while (s->n < n && s->n < RESOLVER_MAX_ADDRS) {
+		snprintf(ip, sizeof(ip), SILENT_NET "%u", s->n + 1);
+
+		if (!hung(&s->nodes[s->n++], ip, port)) {
+			return false;
+		}
+	}
+	return true;
+}
 
 // Register a unique host name of n addresses: ip at index at and a silent address at every other
 // index.
@@ -1453,39 +1485,14 @@ silent_hostname(char* buf, size_t size, const char* prefix, uint32_t n, const ch
 	resolver_register_list(buf, list, n);
 }
 
-// Does a connect to a silent address hang, rather than fail at once for lack of a route?
-static bool
-silent_net_hangs(void)
-{
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
-
-	if (fd < 0) {
-		return false;
-	}
-	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-
-	struct sockaddr_in addr;
-	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_port = htons(3000);
-	inet_pton(AF_INET, SILENT_NET "1", &addr.sin_addr);
-
-	bool hangs = connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 && errno == EINPROGRESS;
-
-	if (hangs) {
-		struct pollfd pfd = {fd, POLLOUT, 0};
-		hangs = poll(&pfd, 1, 200) == 0;
-	}
-	close(fd);
-	return hangs;
-}
-
-// Skip the test when a silent address does not hang, but fail it on CI, where it must.
-#define assert_silent_net() \
+// Declare silent set s of n addresses at port. Skip the test when a connect to one does not hang,
+// but fail it on CI, where it must.
+#define silent_setup(s, n, port) \
+	DISCOVERY_SCOPED(silent_set, s, silent_stop); \
 	do { \
-		if (!silent_net_hangs()) { \
-			assert_that(getenv("CI") == NULL, "a connect to " SILENT_NET "1 does not hang on CI"); \
-			info("skipped: a connect to " SILENT_NET "1 does not hang"); \
+		if (!silent_start(&s, n, port)) { \
+			assert_that(getenv("CI") == NULL, "a connect to a silent address does not hang on CI"); \
+			info("skipped: a connect to a silent address does not hang"); \
 			return; \
 		} \
 	} while (0)
@@ -1870,7 +1877,7 @@ TEST(nodes_stagger_twenty_addresses_floor,
 	"U-17 a peer with 20 addresses, a connect timeout and tend interval of 1000 ms starts one every 100 ms, the floor of the delay, 10 in all, and none after the tend interval")
 {
 	stagger_setup(env, 1000, 1000, port);
-	assert_silent_net();
+	silent_setup(silent, 20, port);
 	as_cluster* cluster = env.client->cluster;
 	stagger_result r;
 
@@ -1902,7 +1909,7 @@ TEST(nodes_stagger_ten_addresses_all_start,
 	"U-17 with a user, a peer with 10 addresses, a connect timeout and tend interval of 1000 ms starts all 10, and when the last never answers its login the validation ends with the tend interval")
 {
 	stagger_setup_user(env, 1000, 1000, "user", port);
-	assert_silent_net();
+	silent_setup(silent, 9, port);
 	DISCOVERY_SCOPED(fnode, quiet, fnode_stop);
 	assert_true(serve(&quiet, FIRST, port));
 	fnode_set_mute(&quiet, true);
@@ -5444,13 +5451,12 @@ seed_with_peer(fnode* x, fnode* b, const char* name, const char* ip, uint16_t po
 // Connect a seed host of n addresses: seed X at FIRST and port at index at, and silent addresses
 // elsewhere. Return when its connect to X started, in milliseconds from the seed lookup, or -1.
 static int64_t
-seed_silent_start_ms(uint32_t n, uint32_t at)
+seed_silent_start_ms(uint16_t port, uint32_t n, uint32_t at)
 {
-	uint16_t port = free_port();
 	DISCOVERY_SCOPED(fnode, x, fnode_stop);
 	DISCOVERY_SCOPED(fnode, b, fnode_stop);
 
-	if (port == 0 || !seed_with_peer(&x, &b, "X", FIRST, port)) {
+	if (!seed_with_peer(&x, &b, "X", FIRST, port)) {
 		return -1;
 	}
 
@@ -5939,11 +5945,13 @@ TEST(nodes_seed_stagger_silent_login_keeps_login_timeout,
 TEST(nodes_seed_stagger_twenty_addresses_floor,
 	"U-17 a seed with 20 addresses and a connect timeout of 1000 ms starts one every 100 ms until the first connect times out at 1000 ms, the floor of the delay, with no tend interval cap")
 {
-	assert_silent_net();
-	int64_t second = seed_silent_start_ms(20, 1);
-	int64_t tenth = seed_silent_start_ms(20, 9);
-	int64_t eleventh = seed_silent_start_ms(20, 10);
-	int64_t last = seed_silent_start_ms(20, 19);
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	silent_setup(silent, 20, port);
+	int64_t second = seed_silent_start_ms(port, 20, 1);
+	int64_t tenth = seed_silent_start_ms(port, 20, 9);
+	int64_t eleventh = seed_silent_start_ms(port, 20, 10);
+	int64_t last = seed_silent_start_ms(port, 20, 19);
 
 	// 1000 / 20 is 50 ms, floored to 100 ms. A delay of 250 ms would start the second address at
 	// 250 ms and the tenth after 1000 ms.

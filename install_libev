@@ -2,12 +2,27 @@
 ver=4.24
 dir=libev-$ver
 fn=$dir.tar.gz
-url=http://dist.schmorp.de/libev/Attic/$fn
+url=https://dist.schmorp.de/libev/Attic/$fn
+# Pin the upstream tarball so a network MITM cannot swap the contents.
+sha256=973593d3479abdf657674a55afe5f78624b0e440614e2b8cb3a07f16d4d7f821
 
 rm -rf $fn $dir
 
 echo Download $url
 wget $url
+
+if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$fn" | awk '{print $1}')
+else
+    actual=$(shasum -a 256 "$fn" | awk '{print $1}')
+fi
+
+if [ "$actual" != "$sha256" ]; then
+    echo "SHA-256 mismatch for $fn" >&2
+    echo "  expected: $sha256" >&2
+    echo "  actual:   $actual" >&2
+    exit 1
+fi
 
 echo Extract $fn 
 tar xf $fn

@@ -194,6 +194,30 @@ run_ldconfig() {
 
 # --- Event library (one of, from source) --------------------------------------------
 
+# Pinned SHA-256 digests for the event-library tarballs fetched below. Keep these
+# in sync with ./install_libev, ./install_libuv, and ./install_libevent.
+LIBEV_SHA256="973593d3479abdf657674a55afe5f78624b0e440614e2b8cb3a07f16d4d7f821"
+LIBUV_SHA256="28b1b334ae79fdbb025c7a4dacf3cb14738f9d336998bc42bbdbe72b8799fe85"
+LIBEVENT_SHA256="92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb"
+
+# download_and_verify <url> <file> <sha256>: fetch over HTTPS and refuse to
+# unpack unless the digest matches the pin (defeats a network MITM).
+download_and_verify() {
+    local url="$1" fn="$2" expect="$3" actual
+    wget -q "$url" -O "$fn"
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$fn" | awk '{print $1}')
+    else
+        actual=$(shasum -a 256 "$fn" | awk '{print $1}')
+    fi
+    if [[ "$actual" != "$expect" ]]; then
+        echo "SHA-256 mismatch for $fn" >&2
+        echo "  expected: $expect" >&2
+        echo "  actual:   $actual" >&2
+        exit 1
+    fi
+}
+
 build_event_lib() {
     local lib="$1"
     case "$lib" in
@@ -218,8 +242,10 @@ build_libev() {
     local src
     src="$(mktemp -d)"
     pushd "$src" >/dev/null
-    # libev is HTTP-only (no upstream HTTPS).
-    wget -q "http://dist.schmorp.de/libev/Attic/${dir}.tar.gz"
+    download_and_verify \
+        "https://dist.schmorp.de/libev/Attic/${dir}.tar.gz" \
+        "${dir}.tar.gz" \
+        "$LIBEV_SHA256"
     tar xzf "${dir}.tar.gz"
     pushd "$dir" >/dev/null
     ./configure -q
@@ -235,7 +261,10 @@ build_libuv() {
     local src
     src="$(mktemp -d)"
     pushd "$src" >/dev/null
-    wget -q "http://dist.libuv.org/dist/v${LIBUV_VERSION}/${dir}.tar.gz"
+    download_and_verify \
+        "https://dist.libuv.org/dist/v${LIBUV_VERSION}/${dir}.tar.gz" \
+        "${dir}.tar.gz" \
+        "$LIBUV_SHA256"
     tar xzf "${dir}.tar.gz"
     pushd "$dir" >/dev/null
     sh autogen.sh
@@ -252,7 +281,10 @@ build_libevent() {
     local src
     src="$(mktemp -d)"
     pushd "$src" >/dev/null
-    wget -q "https://github.com/libevent/libevent/releases/download/release-${LIBEVENT_VERSION}/${dir}.tar.gz"
+    download_and_verify \
+        "https://github.com/libevent/libevent/releases/download/release-${LIBEVENT_VERSION}/${dir}.tar.gz" \
+        "${dir}.tar.gz" \
+        "$LIBEVENT_SHA256"
     tar xzf "${dir}.tar.gz"
     pushd "$dir" >/dev/null
     ./configure -q

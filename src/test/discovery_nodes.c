@@ -38,10 +38,12 @@
 #if !defined(_WIN32)
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
@@ -886,7 +888,7 @@ TEST(nodes_shm_follower_replaces_node,
 //---------------------------------
 
 #define RESOLVER_MAX_NAMES 8
-#define RESOLVER_MAX_ADDRS 4
+#define RESOLVER_MAX_ADDRS 20
 
 // Marks the lists the test resolver builds, so its free function tells them from system lists.
 #define RESOLVER_MARK 0x10000000
@@ -1008,6 +1010,7 @@ discovery_nodes_resolver_install(void)
 
 #define STAGGER_NODE "BB9D000000000001"
 #define STAGGER_OTHER "BB9D000000000002"
+// The cap of the peer stagger delay.
 #define STAGGER_DELAY 250
 #define STAGGER_MARGIN 400
 
@@ -1030,10 +1033,9 @@ resolver_remove(void)
 	pthread_mutex_unlock(&g_resolver_lock);
 }
 
-// Register name, or replace its addresses and reset its lookup count. The address list ends
-// with NULL.
+// Register name with count addresses, or replace its addresses and reset its lookup count.
 static void
-resolver_register(const char* name, ...)
+resolver_register_list(const char* name, const char* const* addrs, uint32_t count)
 {
 	pthread_mutex_lock(&g_resolver_lock);
 	resolver_entry* e = resolver_find(name);
@@ -1050,16 +1052,30 @@ resolver_register(const char* name, ...)
 		e->delay_ms = 0;
 		e->delayed = false;
 
-		va_list ap;
-		va_start(ap, name);
-		const char* addr;
-
-		while ((addr = va_arg(ap, const char*)) != NULL && e->count < RESOLVER_MAX_ADDRS) {
-			snprintf(e->addrs[e->count++], sizeof(e->addrs[0]), "%s", addr);
+		while (e->count < count && e->count < RESOLVER_MAX_ADDRS) {
+			snprintf(e->addrs[e->count], sizeof(e->addrs[0]), "%s", addrs[e->count]);
+			e->count++;
 		}
-		va_end(ap);
 	}
 	pthread_mutex_unlock(&g_resolver_lock);
+}
+
+// Register name, or replace its addresses and reset its lookup count. The address list ends
+// with NULL.
+static void
+resolver_register(const char* name, ...)
+{
+	const char* addrs[RESOLVER_MAX_ADDRS];
+	uint32_t count = 0;
+	va_list ap;
+	va_start(ap, name);
+	const char* addr;
+
+	while ((addr = va_arg(ap, const char*)) != NULL && count < RESOLVER_MAX_ADDRS) {
+		addrs[count++] = addr;
+	}
+	va_end(ap);
+	resolver_register_list(name, addrs, count);
 }
 
 static uint32_t
@@ -1171,17 +1187,17 @@ stagger_close(stagger_env* env)
 	fnode_stop(&env->seed);
 }
 
-// A port free on 127.0.0.1, 127.0.0.2 and 127.0.0.3, or zero.
+// A port free on 127.0.0.1 to 127.0.0.4, or zero.
 static uint16_t
 free_port(void)
 {
-	const char* hosts[] = {"127.0.0.2", "127.0.0.1", "127.0.0.3"};
+	const char* hosts[] = {"127.0.0.2", "127.0.0.1", "127.0.0.3", "127.0.0.4"};
 
 	for (int attempt = 0; attempt < 100; attempt++) {
 		uint16_t port = 0;
 		bool bound = true;
 
-		for (int i = 0; i < 3 && bound; i++) {
+		for (int i = 0; i < 4 && bound; i++) {
 			int fd = socket(AF_INET, SOCK_STREAM, 0);
 			struct sockaddr_in addr;
 			memset(&addr, 0, sizeof(addr));
@@ -1362,6 +1378,7 @@ started_ms(fnode* n, const stagger_result* r)
 #define FIRST "127.0.0.1"
 #define SECOND "127.0.0.2"
 #define THIRD "127.0.0.3"
+#define FOURTH "127.0.0.4"
 
 #define stagger_setup_user(env, timeout_ms, tend_interval, user, port) \
 	DISCOVERY_SCOPED(stagger_env, env, stagger_close); \
@@ -1380,9 +1397,163 @@ started_ms(fnode* n, const stagger_result* r)
 		} \
 	} while (0)
 
+// Mute a node and unmute it later, so that its first request, such as a login, is answered that
+// late. unmute_wait() before the node is stopped.
+typedef struct {
+	fnode* node;
+	uint32_t delay_ms;
+	pthread_t thread;
+} unmute_timer;
+
+static void*
+unmute_run(void* arg)
+{
+	unmute_timer* t = arg;
+	as_sleep(t->delay_ms);
+	fnode_set_mute(t->node, false);
+	return NULL;
+}
+
+static bool
+unmute_after(unmute_timer* t, fnode* n, uint32_t delay_ms)
+{
+	t->node = n;
+	t->delay_ms = delay_ms;
+	fnode_set_mute(n, true);
+	return pthread_create(&t->thread, NULL, unmute_run, t) == 0;
+}
+
+static void
+unmute_wait(unmute_timer* t)
+{
+	pthread_join(t->thread, NULL);
+}
+
+// Silent addresses are hung() listeners on loopback, so their connects hang without leaving the
+// host.
+#define SILENT_NET "127.0.2."
+
+typedef struct {
+	fnode nodes[RESOLVER_MAX_ADDRS];
+	uint32_t n;
+} silent_set;
+
+static void
+silent_stop(silent_set* s)
+{
+	for (uint32_t i = 0; i < s->n; i++) {
+		fnode_stop(&s->nodes[i]);
+	}
+	s->n = 0;
+}
+
+// Listen at the silent addresses of indexes 0 to n - 1 and port. Return false when a connect to
+// one does not hang.
+static bool
+silent_start(silent_set* s, uint32_t n, uint16_t port)
+{
+	char ip[16];
+
+	while (s->n < n && s->n < RESOLVER_MAX_ADDRS) {
+		snprintf(ip, sizeof(ip), SILENT_NET "%u", s->n + 1);
+
+		if (!hung(&s->nodes[s->n++], ip, port)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Register a unique host name of n addresses: ip at index at and a silent address at every other
+// index.
+static void
+silent_hostname(char* buf, size_t size, const char* prefix, uint32_t n, const char* ip,
+	uint32_t at)
+{
+	char addrs[RESOLVER_MAX_ADDRS][16];
+	const char* list[RESOLVER_MAX_ADDRS];
+
+	if (n > RESOLVER_MAX_ADDRS) {
+		n = RESOLVER_MAX_ADDRS;
+	}
+
+	for (uint32_t i = 0; i < n; i++) {
+		snprintf(addrs[i], sizeof(addrs[i]), SILENT_NET "%u", i + 1);
+		list[i] = i == at ? ip : addrs[i];
+	}
+	snprintf(buf, size, "%s-%llu.connect.test", prefix, (unsigned long long)cf_getns());
+	resolver_register_list(buf, list, n);
+}
+
+// Declare silent set s of n addresses at port. Skip the test when a connect to one does not hang,
+// but fail it on CI, where it must.
+#define silent_setup(s, n, port) \
+	DISCOVERY_SCOPED(silent_set, s, silent_stop); \
+	do { \
+		if (!silent_start(&s, n, port)) { \
+			assert_that(getenv("CI") == NULL, "a connect to a silent address does not hang on CI"); \
+			info("skipped: a connect to a silent address does not hang"); \
+			return; \
+		} \
+	} while (0)
+
+// Validate a peer host of n addresses: a node served at FIRST and port at index at, muted when
+// mute is set, and silent addresses elsewhere. Return when its connect started, in milliseconds
+// from the start of the validation, or -1 when it never started.
+static int64_t
+silent_start_ms(
+	as_cluster* cluster, uint16_t port, uint32_t n, uint32_t at, bool mute, stagger_result* r
+	)
+{
+	DISCOVERY_SCOPED(fnode, node, fnode_stop);
+
+	if (!serve(&node, FIRST, port)) {
+		r->status = AEROSPIKE_ERR_CLIENT;
+		return -1;
+	}
+	fnode_set_mute(&node, mute);
+
+	char hostname[64];
+	silent_hostname(hostname, sizeof(hostname), "silent", n, FIRST, at);
+	validate(cluster, hostname, port, r);
+	return started_ms(&node, r);
+}
+
 //---------------------------------
 // Tests: staggered connect (U-17)
 //---------------------------------
+
+TEST(nodes_stagger_delay_formula,
+	"U-17 the stagger delay is the connect timeout or tend interval divided by the addresses, within bounds")
+{
+	// Seed: max(100, ct / n), 250 without a connect timeout.
+	assert_int_eq(as_lookup_stagger_delay(true, 1000, 0, 2), 500);
+	assert_int_eq(as_lookup_stagger_delay(true, 1000, 0, 3), 333);
+	assert_int_eq(as_lookup_stagger_delay(true, 1000, 0, 10), 100);
+	assert_int_eq(as_lookup_stagger_delay(true, 1000, 0, 20), 100);
+	assert_int_eq(as_lookup_stagger_delay(true, 150, 0, 2), 100);
+	assert_int_eq(as_lookup_stagger_delay(true, 200, 0, 2), 100);
+	assert_int_eq(as_lookup_stagger_delay(true, 1000, 0, 4), 250);
+	assert_int_eq(as_lookup_stagger_delay(true, 3000, 0, 2), 1500);
+	assert_int_eq(as_lookup_stagger_delay(true, 4294967295U, 0, 2), 2147483647U);
+	assert_int_eq(as_lookup_stagger_delay(true, 0, 600000, 2), 250);
+	assert_int_eq(as_lookup_stagger_delay(true, 0, 600000, 8), 250);
+	assert_int_eq(as_lookup_stagger_delay(true, 1000, 0, 0), 1000);
+
+	// Peer: min(250, max(100, budget / n)), the budget being the smaller of ct and tend.
+	assert_int_eq(as_lookup_stagger_delay(false, 3000, 1000, 2), 250);
+	assert_int_eq(as_lookup_stagger_delay(false, 1000, 1000, 3), 250);
+	assert_int_eq(as_lookup_stagger_delay(false, 400, 1000, 2), 200);
+	assert_int_eq(as_lookup_stagger_delay(false, 400, 400, 2), 200);
+	assert_int_eq(as_lookup_stagger_delay(false, 3000, 450, 3), 150);
+	assert_int_eq(as_lookup_stagger_delay(false, 3000, 250, 4), 100);
+	assert_int_eq(as_lookup_stagger_delay(false, 3000, 250, 2), 125);
+	assert_int_eq(as_lookup_stagger_delay(false, 50, 1000, 2), 100);
+	assert_int_eq(as_lookup_stagger_delay(false, 0, 400, 2), 200);
+	assert_int_eq(as_lookup_stagger_delay(false, 0, 3000, 2), 250);
+	assert_int_eq(as_lookup_stagger_delay(false, 0, 250, 4), 100);
+	assert_int_eq(as_lookup_stagger_delay(false, 1000, 0, 2), 100);
+}
 
 TEST(nodes_stagger_first_address_one_connect,
 	"U-17 firstAddressAnswersWithOneConnect: an answering first address is validated, the next never starts")
@@ -1406,9 +1577,9 @@ TEST(nodes_stagger_first_address_one_connect,
 }
 
 TEST(nodes_stagger_hung_address_delays_next,
-	"U-17 hungAddressDelaysNextByStagger: a hung first address starts the next one after the 250 ms stagger delay")
+	"U-17 hungAddressDelaysNextByStagger: a hung first address starts the next one after the stagger delay, capped at 250 ms")
 {
-	stagger_setup(env, 3000, 1000, port);
+	stagger_setup(env, 3000, 3000, port);
 	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
 	DISCOVERY_SCOPED(fnode, live, fnode_stop);
 	assert_hung(&silent, SECOND, port);
@@ -1429,10 +1600,10 @@ TEST(nodes_stagger_hung_address_delays_next,
 	assert_true(validated_at(&r, FIRST));
 }
 
-TEST(nodes_stagger_delay_not_divided,
-	"U-17 delayIsNotDividedBetweenAddresses: the delay stays 250 ms however many addresses there are")
+TEST(nodes_stagger_delay_capped,
+	"U-17 delayIsCapped: the delay is capped at 250 ms")
 {
-	stagger_setup(env, 3000, 1000, port);
+	stagger_setup(env, 3000, 3000, port);
 	DISCOVERY_SCOPED(fnode, hung1, fnode_stop);
 	DISCOVERY_SCOPED(fnode, hung2, fnode_stop);
 	DISCOVERY_SCOPED(fnode, live, fnode_stop);
@@ -1446,7 +1617,7 @@ TEST(nodes_stagger_delay_not_divided,
 	validate(env.client->cluster, hostname, port, &r);
 	int64_t started = started_ms(&live, &r);
 
-	// The third address starts after two delays, before the tend interval ends at 1000 ms.
+	// The third address starts after two delays, before the tend interval ends at 3000 ms.
 	assert_int_eq(r.status, AEROSPIKE_OK);
 	assert_that(started >= 2 * STAGGER_DELAY && started < 2 * STAGGER_DELAY + STAGGER_MARGIN,
 		"third address started at %lld ms", (long long)started);
@@ -1500,26 +1671,29 @@ TEST(nodes_stagger_every_address_hung_fails,
 TEST(nodes_stagger_no_start_after_tend_interval,
 	"U-17 connectsEndByTheTendInterval: running connects end with the tend interval and no address starts after it")
 {
-	stagger_setup(env, 3000, 400, port);
+	stagger_setup(env, 3000, 250, port);
 	DISCOVERY_SCOPED(fnode, hung1, fnode_stop);
 	DISCOVERY_SCOPED(fnode, hung2, fnode_stop);
+	DISCOVERY_SCOPED(fnode, hung3, fnode_stop);
 	DISCOVERY_SCOPED(fnode, live, fnode_stop);
 	assert_hung(&hung1, SECOND, port);
 	assert_hung(&hung2, THIRD, port);
+	assert_hung(&hung3, FOURTH, port);
 	assert_true(serve(&live, FIRST, port));
 	char hostname[64];
-	stagger_hostname(hostname, "late", SECOND, THIRD, FIRST);
+	stagger_hostname(hostname, "late", SECOND, THIRD, FOURTH, FIRST);
 
 	stagger_result r;
 	validate(env.client->cluster, hostname, port, &r);
 
-	// The third address would start at 500 ms, after the tend interval ends at 400 ms.
+	// The delay is 100 ms, floored from 62, so the fourth address would start at 300 ms, after
+	// the tend interval ends at 250 ms.
 	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
-	assert_that(r.elapsed_ms >= 400 - 50 && r.elapsed_ms < 400 + STAGGER_MARGIN,
+	assert_that(r.elapsed_ms >= 250 - 50 && r.elapsed_ms < 250 + STAGGER_MARGIN,
 		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
 	assert_int_eq(fnode_get(&live, &live.accepts), 0);
 	assert_that(strstr(r.err.message,
-		"3 addresses with connect timeout 3000ms within tend interval 400ms"), "%s", r.err.message);
+		"4 addresses with connect timeout 3000ms within tend interval 250ms"), "%s", r.err.message);
 }
 
 TEST(nodes_stagger_last_valid_preferred,
@@ -1550,9 +1724,9 @@ TEST(nodes_stagger_last_valid_preferred,
 }
 
 TEST(nodes_stagger_single_address_as_before,
-	"U-17 singleAddressConnectsAsBefore: a host with one address waits the full connect timeout")
+	"U-17 singleAddressConnectsAsBefore: a host with one address is not staggered and waits the full connect timeout when that is below the tend interval")
 {
-	stagger_setup(env, 600, 250, port);
+	stagger_setup(env, 600, 1000, port);
 	DISCOVERY_SCOPED(fnode, live, fnode_stop);
 	assert_true(serve(&live, FIRST, port));
 	char hostname[64];
@@ -1574,15 +1748,15 @@ TEST(nodes_stagger_single_address_as_before,
 
 	validate(env.client->cluster, hung_name, hung_port, &r);
 	assert_int_ne(r.status, AEROSPIKE_OK);
-	assert_that(r.elapsed_ms >= 600 - 50, "validation took %llu ms, not the connect timeout",
-		(unsigned long long)r.elapsed_ms);
+	assert_that(r.elapsed_ms >= 600 - 50 && r.elapsed_ms < 600 + STAGGER_MARGIN,
+		"validation took %llu ms, not the connect timeout", (unsigned long long)r.elapsed_ms);
 	assert_int_eq(resolver_lookups(hung_name), 1);
 }
 
 TEST(nodes_stagger_ip_literal_as_before,
-	"U-17 ipLiteralConnectsAsBefore: an IP literal is not resolved and waits the full connect timeout")
+	"U-17 ipLiteralConnectsAsBefore: an IP literal is not resolved and waits the full connect timeout when that is below the tend interval")
 {
-	stagger_setup(env, 600, 250, port);
+	stagger_setup(env, 600, 1000, port);
 	DISCOVERY_SCOPED(fnode, live, fnode_stop);
 	assert_true(serve(&live, FIRST, port));
 	uint32_t lookups = resolver_dns_lookups();
@@ -1600,8 +1774,8 @@ TEST(nodes_stagger_ip_literal_as_before,
 
 	validate(env.client->cluster, FIRST, hung_port, &r);
 	assert_int_ne(r.status, AEROSPIKE_OK);
-	assert_that(r.elapsed_ms >= 600 - 50, "validation took %llu ms, not the connect timeout",
-		(unsigned long long)r.elapsed_ms);
+	assert_that(r.elapsed_ms >= 600 - 50 && r.elapsed_ms < 600 + STAGGER_MARGIN,
+		"validation took %llu ms, not the connect timeout", (unsigned long long)r.elapsed_ms);
 	assert_int_eq(resolver_dns_lookups(), lookups);
 }
 
@@ -1621,9 +1795,8 @@ TEST(nodes_stagger_timeout_below_tend_interval,
 
 	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
 
-	// The second address starts at 250 ms and has its own 400 ms, so the call ends at 650 ms.
-	assert_that(r.elapsed_ms >= STAGGER_DELAY + 400 - 50 &&
-		r.elapsed_ms < STAGGER_DELAY + 400 + STAGGER_MARGIN,
+	// The second address starts at 200 ms and has its own 400 ms, so the call ends at 600 ms.
+	assert_that(r.elapsed_ms >= 200 + 400 - 50 && r.elapsed_ms < 200 + 400 + STAGGER_MARGIN,
 		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
 	assert_that(strstr(r.err.message, "with connect timeout 400ms within tend interval 1000ms"),
 		"%s", r.err.message);
@@ -1632,7 +1805,7 @@ TEST(nodes_stagger_timeout_below_tend_interval,
 TEST(nodes_stagger_short_timeout_starts_next_on_expiry,
 	"U-17 a connect timeout below the stagger delay starts the next address when the first expires")
 {
-	stagger_setup(env, 100, 1000, port);
+	stagger_setup(env, 50, 1000, port);
 	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
 	DISCOVERY_SCOPED(fnode, live, fnode_stop);
 	assert_hung(&silent, SECOND, port);
@@ -1644,11 +1817,117 @@ TEST(nodes_stagger_short_timeout_starts_next_on_expiry,
 	validate(env.client->cluster, hostname, port, &r);
 	int64_t started = started_ms(&live, &r);
 
-	// A start after the stagger delay could not be earlier than 250 ms.
-	assert_int_eq(r.status, AEROSPIKE_OK);
-	assert_true(validated_at(&r, FIRST));
-	assert_that(started >= 100 && started < STAGGER_DELAY,
+	// A start after the stagger delay could not be earlier than 100 ms. The info requests of the
+	// winner have only 50 ms, so its validation is not asserted.
+	assert_that(started >= 50 && started < 100,
 		"second address started at %lld ms", (long long)started);
+}
+
+TEST(nodes_stagger_peer_budget_divided,
+	"U-17 the tend interval is divided between the addresses of a peer when below the connect timeout")
+{
+	stagger_setup(env, 3000, 450, port);
+	DISCOVERY_SCOPED(fnode, hung1, fnode_stop);
+	DISCOVERY_SCOPED(fnode, hung2, fnode_stop);
+	DISCOVERY_SCOPED(fnode, live, fnode_stop);
+	assert_hung(&hung1, SECOND, port);
+	assert_hung(&hung2, THIRD, port);
+	assert_true(serve(&live, FIRST, port));
+	char hostname[64];
+	stagger_hostname(hostname, "budget", SECOND, THIRD, FIRST);
+
+	stagger_result r;
+	validate(env.client->cluster, hostname, port, &r);
+	int64_t started = started_ms(&live, &r);
+
+	// The delay is 150 ms, so the third address starts at 300 ms. A delay of 250 ms would start
+	// it at 500 ms, after the tend interval ends at 450 ms.
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_that(started >= 300 && started < 450, "third address started at %lld ms",
+		(long long)started);
+	assert_true(validated_at(&r, FIRST));
+}
+
+TEST(nodes_stagger_peer_budget_connect_timeout,
+	"U-17 the connect timeout is the stagger budget of a peer when below the tend interval")
+{
+	stagger_setup(env, 450, 3000, port);
+	DISCOVERY_SCOPED(fnode, hung1, fnode_stop);
+	DISCOVERY_SCOPED(fnode, hung2, fnode_stop);
+	DISCOVERY_SCOPED(fnode, live, fnode_stop);
+	assert_hung(&hung1, SECOND, port);
+	assert_hung(&hung2, THIRD, port);
+	assert_true(serve(&live, FIRST, port));
+	char hostname[64];
+	stagger_hostname(hostname, "budget-ct", SECOND, THIRD, FIRST);
+
+	stagger_result r;
+	validate(env.client->cluster, hostname, port, &r);
+	int64_t started = started_ms(&live, &r);
+
+	// The delay is 150 ms, so the third address starts at 300 ms. A delay of 250 ms would start
+	// it at 500 ms, but the first connect expires at 450 ms and starts it then.
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_that(started >= 300 && started < 450, "third address started at %lld ms",
+		(long long)started);
+	assert_true(validated_at(&r, FIRST));
+}
+
+TEST(nodes_stagger_twenty_addresses_floor,
+	"U-17 a peer with 20 addresses, a connect timeout and tend interval of 1000 ms starts one every 100 ms, the floor of the delay, 10 in all, and none after the tend interval")
+{
+	stagger_setup(env, 1000, 1000, port);
+	silent_setup(silent, 20, port);
+	as_cluster* cluster = env.client->cluster;
+	stagger_result r;
+
+	// 1000 / 20 is 50 ms, floored to 100 ms. A delay of 250 ms would start the second address at
+	// 250 ms and the tenth after the tend interval.
+	int64_t second = silent_start_ms(cluster, port, 20, 1, false, &r);
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_that(second >= 100 && second < 200, "second address started at %lld ms",
+		(long long)second);
+
+	// The tenth is muted, as little is left of the tend interval to answer its info requests.
+	int64_t tenth = silent_start_ms(cluster, port, 20, 9, true, &r);
+	assert_that(tenth >= 900 && tenth < 1000, "tenth address started at %lld ms",
+		(long long)tenth);
+	assert_int_eq(r.status, AEROSPIKE_ERR_TIMEOUT);
+
+	// The eleventh would start at 1000 ms, when the tend interval ends.
+	int64_t eleventh = silent_start_ms(cluster, port, 20, 10, false, &r);
+	assert_that(eleventh < 0, "eleventh address started at %lld ms", (long long)eleventh);
+	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
+	assert_that(r.elapsed_ms >= 1000 - 50 && r.elapsed_ms < 1000 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
+	assert_that(strstr(r.err.message,
+		"20 addresses with connect timeout 1000ms within tend interval 1000ms"), "%s",
+		r.err.message);
+}
+
+TEST(nodes_stagger_ten_addresses_all_start,
+	"U-17 with a user, a peer with 10 addresses, a connect timeout and tend interval of 1000 ms starts all 10, and when the last never answers its login the validation ends with the tend interval")
+{
+	stagger_setup_user(env, 1000, 1000, "user", port);
+	silent_setup(silent, 9, port);
+	DISCOVERY_SCOPED(fnode, quiet, fnode_stop);
+	assert_true(serve(&quiet, FIRST, port));
+	fnode_set_mute(&quiet, true);
+	char hostname[64];
+	silent_hostname(hostname, sizeof(hostname), "ten", 10, FIRST, 9);
+
+	stagger_result r;
+	validate(env.client->cluster, hostname, port, &r);
+	int64_t started = started_ms(&quiet, &r);
+
+	// 1000 / 10 is 100 ms, so the tenth address starts at 900 ms. Its login ends with the tend
+	// interval, not after login_timeout_ms, and no address starts after it.
+	assert_that(started >= 900 && started < 1000, "tenth address started at %lld ms",
+		(long long)started);
+	assert_int_eq(fnode_get(&quiet, &quiet.accepts), 1);
+	assert_int_eq(r.status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(r.elapsed_ms >= 1000 - 50 && r.elapsed_ms < 1000 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
 }
 
 TEST(nodes_stagger_wrong_node_tries_next,
@@ -1917,6 +2196,208 @@ TEST(nodes_stagger_alternate_missing,
 	assert_int_eq(r.status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
 	assert_true(r.alternate_missing);
 	assert_that(strstr(r.err.message, "no alternate-access-address"), "%s", r.err.message);
+}
+
+TEST(nodes_stagger_silent_login_ends_with_tend_interval,
+	"U-17 with a user, a winner that accepts and never answers its login ends with the tend interval, not login_timeout_ms")
+{
+	stagger_setup_user(env, 3000, 500, "user", port);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	DISCOVERY_SCOPED(fnode, live, fnode_stop);
+	assert_true(serve(&silent, FIRST, port));
+	fnode_set_mute(&silent, true);
+	assert_true(serve(&live, SECOND, port));
+	char hostname[64];
+	stagger_hostname(hostname, "silent-login", FIRST, SECOND);
+
+	stagger_result r;
+	validate(env.client->cluster, hostname, port, &r);
+
+	// The login of the winner ends at the tend deadline, after which no address starts.
+	assert_int_eq(r.status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
+	assert_int_eq(fnode_get(&silent, &silent.accepts), 1);
+	assert_int_eq(fnode_get(&live, &live.accepts), 0);
+}
+
+TEST(nodes_stagger_silent_login_keeps_login_timeout,
+	"U-17 with a user, a silent login ends after login_timeout_ms when that is shorter than the tend interval, and the next address is validated in the time left")
+{
+	stagger_setup_user(env, 3000, 1000, "user", port);
+	as_cluster* cluster = env.client->cluster;
+	pthread_mutex_lock(&cluster->tend_lock);
+	cluster->login_timeout_ms = 300;
+	pthread_mutex_unlock(&cluster->tend_lock);
+
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	DISCOVERY_SCOPED(fnode, live, fnode_stop);
+	assert_true(serve(&silent, FIRST, port));
+	fnode_set_mute(&silent, true);
+	assert_true(serve(&live, SECOND, port));
+	char hostname[64];
+	stagger_hostname(hostname, "login-timeout", FIRST, SECOND);
+
+	stagger_result r;
+	validate(cluster, hostname, port, &r);
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_true(validated_at(&r, SECOND));
+	assert_that(r.elapsed_ms >= 300 - 50 && r.elapsed_ms < 300 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
+	assert_that(fnode_get(&live, &live.logins) >= 1, "no login reached the live address");
+}
+
+TEST(nodes_stagger_silent_info_ends_with_tend_interval,
+	"U-17 without a user, a winner that never answers its info requests ends with the tend interval when the connect timeout is longer")
+{
+	stagger_setup(env, 3000, 500, port);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	DISCOVERY_SCOPED(fnode, live, fnode_stop);
+	assert_true(serve(&silent, FIRST, port));
+	fnode_set_mute(&silent, true);
+	assert_true(serve(&live, SECOND, port));
+	char hostname[64];
+	stagger_hostname(hostname, "silent-info", FIRST, SECOND);
+
+	stagger_result r;
+	validate(env.client->cluster, hostname, port, &r);
+	assert_int_eq(r.status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
+	assert_int_eq(fnode_get(&live, &live.accepts), 0);
+}
+
+TEST(nodes_stagger_silent_info_keeps_connect_timeout,
+	"U-17 without a user, the info requests of a silent winner end after the connect timeout when that is shorter, and the next address is validated")
+{
+	stagger_setup(env, 300, 1000, port);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	DISCOVERY_SCOPED(fnode, live, fnode_stop);
+	assert_true(serve(&silent, FIRST, port));
+	fnode_set_mute(&silent, true);
+	assert_true(serve(&live, SECOND, port));
+	char hostname[64];
+	stagger_hostname(hostname, "info-timeout", FIRST, SECOND);
+
+	stagger_result r;
+	validate(env.client->cluster, hostname, port, &r);
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_true(validated_at(&r, SECOND));
+	assert_that(r.elapsed_ms >= 300 - 50 && r.elapsed_ms < 300 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
+}
+
+TEST(nodes_stagger_slow_login_within_tend_interval,
+	"U-17 with a user, a login slower than the connect timeout but within the tend interval validates, at several addresses, one address and an IP literal")
+{
+	stagger_setup_user(env, 200, 2000, "user", port);
+	DISCOVERY_SCOPED(fnode, slow, fnode_stop);
+	assert_true(serve(&slow, FIRST, port));
+	char multi[64];
+	char one[64];
+	stagger_hostname(multi, "slow-multi", FIRST, SECOND);
+	stagger_hostname(one, "slow-one", FIRST);
+	const char* names[] = {multi, one, FIRST};
+
+	for (int i = 0; i < 3; i++) {
+		uint32_t logins = fnode_get(&slow, &slow.logins);
+		unmute_timer timer;
+		assert_true(unmute_after(&timer, &slow, 500));
+
+		stagger_result r;
+		validate(env.client->cluster, names[i], port, &r);
+		unmute_wait(&timer);
+
+		assert_that(r.status == AEROSPIKE_OK, "%s: %d %s", names[i], r.status, r.err.message);
+		assert_true(validated_at(&r, FIRST));
+		assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 2000, "%s took %llu ms", names[i],
+			(unsigned long long)r.elapsed_ms);
+		assert_that(fnode_get(&slow, &slow.logins) > logins, "%s: no login", names[i]);
+	}
+}
+
+TEST(nodes_stagger_single_address_silent_login_ends_with_tend_interval,
+	"U-17 with a user, a peer with one address, or an IP literal, that never answers its login or never completes its connect ends with the tend interval, not login_timeout_ms")
+{
+	stagger_setup_user(env, 3000, 500, "user", port);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	assert_true(serve(&silent, FIRST, port));
+	fnode_set_mute(&silent, true);
+	char hostname[64];
+	stagger_hostname(hostname, "one-silent-login", FIRST);
+
+	stagger_result r;
+	validate(env.client->cluster, hostname, port, &r);
+	assert_int_eq(r.status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
+
+	validate(env.client->cluster, FIRST, port, &r);
+	assert_int_eq(r.status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation of the IP literal took %llu ms", (unsigned long long)r.elapsed_ms);
+
+	uint16_t hung_port = free_port();
+	assert_int_ne(hung_port, 0);
+	DISCOVERY_SCOPED(fnode, blocked, fnode_stop);
+	assert_hung(&blocked, FIRST, hung_port);
+	char hung_name[64];
+	stagger_hostname(hung_name, "one-hung-login", FIRST);
+
+	validate(env.client->cluster, hung_name, hung_port, &r);
+	assert_int_ne(r.status, AEROSPIKE_OK);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation of the hung address took %llu ms", (unsigned long long)r.elapsed_ms);
+}
+
+TEST(nodes_stagger_single_address_ends_with_tend_interval,
+	"U-17 without a user, a peer with one address, or an IP literal, whose connect hangs ends with the tend interval when the connect timeout is longer")
+{
+	stagger_setup(env, 3000, 500, port);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	assert_hung(&silent, FIRST, port);
+	char hostname[64];
+	stagger_hostname(hostname, "one-tend", FIRST);
+
+	stagger_result r;
+	validate(env.client->cluster, hostname, port, &r);
+	assert_int_ne(r.status, AEROSPIKE_OK);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
+	assert_int_eq(resolver_lookups(hostname), 1);
+
+	validate(env.client->cluster, FIRST, port, &r);
+	assert_int_ne(r.status, AEROSPIKE_OK);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation of the IP literal took %llu ms", (unsigned long long)r.elapsed_ms);
+}
+
+TEST(nodes_stagger_rejected_then_silent_ends_with_tend_interval,
+	"U-17 with a user, a rejected winner followed by a silent one still ends with the tend interval")
+{
+	stagger_setup_user(env, 3000, 500, "user", port);
+	DISCOVERY_SCOPED(fnode, wrong, fnode_stop);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	DISCOVERY_SCOPED(fnode, live, fnode_stop);
+	fnode_init(&wrong, STAGGER_OTHER);
+	assert_true(fnode_listen_on(&wrong, FIRST, port));
+	assert_true(serve(&silent, SECOND, port));
+	fnode_set_mute(&silent, true);
+	assert_true(serve(&live, THIRD, port));
+	char hostname[64];
+	stagger_hostname(hostname, "rejected-silent", FIRST, SECOND, THIRD);
+
+	validate_opts opts = {.accept = accept_name, .udata = (void*)STAGGER_NODE};
+	stagger_result r;
+	validate_with(env.client->cluster, hostname, port, &opts, &r);
+
+	// The second address starts as soon as the first is rejected, and its login ends at the tend
+	// deadline, so the third never starts.
+	assert_int_eq(r.status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
+	assert_int_eq(fnode_get(&wrong, &wrong.accepts), 1);
+	assert_int_eq(fnode_get(&live, &live.accepts), 0);
 }
 
 //---------------------------------
@@ -2612,6 +3093,46 @@ TEST(nodes_peer_hung_address_joins_in_one_tend,
 	assert_true(at_x);
 	assert_that(elapsed < STAGGER_DELAY + STAGGER_MARGIN, "the tend took %llu ms",
 		(unsigned long long)elapsed);
+}
+
+TEST(nodes_peer_with_user_joins,
+	"U-17 with a user, healthy peers with one address and with several addresses log in and join")
+{
+	DISCOVERY_SCOPED(fnode, s, fnode_stop);
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	DISCOVERY_SCOPED(fnode, y, fnode_stop);
+	assert_true(peer_seed(&s));
+	uint16_t px = free_port();
+	uint16_t py = free_port();
+	assert_int_ne(px, 0);
+	assert_int_ne(py, 0);
+	assert_true(start_named(&x, "X", SECOND, px));
+	assert_true(start_named(&y, "Y", THIRD, py));
+	char hx[64];
+	char hy[64];
+	stagger_hostname(hx, "peer-user-x", SECOND, THIRD);
+	stagger_hostname(hy, "peer-user-y", THIRD);
+	set_peers(&s, "[[X,,[%s:%u]],[Y,,[%s:%u]]]", hx, px, hy, py);
+
+	as_config config;
+	nodes_config(&config, &s);
+	config.tender_interval = 1000;
+	as_config_set_user(&config, "user", "password");
+	aerospike* client = NULL;
+	as_status status = nodes_connect(&client, &config);
+	as_cluster* cluster = client->cluster;
+	uint32_t size = status == AEROSPIKE_OK ? node_count(cluster) : 0;
+	uint32_t x_logins = fnode_get(&x, &x.logins);
+	uint32_t y_logins = fnode_get(&y, &y.logins);
+	char dup[AS_NODE_NAME_SIZE] = {0};
+	bool unique = status == AEROSPIKE_OK && discovery_one_node_per_name(cluster, dup, sizeof(dup));
+	nodes_close(client);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_that(unique, "two nodes named %s", dup);
+	assert_int_eq(size, 3);
+	assert_that(x_logins >= 1, "no login reached X");
+	assert_that(y_logins >= 1, "no login reached Y");
 }
 
 TEST(nodes_valid_addresses_pruned,
@@ -4927,8 +5448,43 @@ seed_with_peer(fnode* x, fnode* b, const char* name, const char* ip, uint16_t po
 	return true;
 }
 
+// Connect a seed host of n addresses: seed X at FIRST and port at index at, and silent addresses
+// elsewhere. Return when its connect to X started, in milliseconds from the seed lookup, or -1.
+static int64_t
+seed_silent_start_ms(uint16_t port, uint32_t n, uint32_t at)
+{
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+
+	if (!seed_with_peer(&x, &b, "X", FIRST, port)) {
+		return -1;
+	}
+
+	// A seed has no tend interval cap, so the connects outlast a tend interval of 1000 ms.
+	as_config config;
+	seeds_config(&config);
+	config.tender_interval = 1000;
+	char hostname[64];
+	silent_hostname(hostname, sizeof(hostname), "seed-silent", n, FIRST, at);
+	as_config_add_host(&config, hostname, port);
+
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+
+	if (r.status != AEROSPIKE_OK) {
+		info("%d %s", r.status, r.err.message);
+	}
+	int64_t started = r.status == AEROSPIKE_OK ?
+		seed_since_lookup_ms(&r, fnode_first_accept_us(&x)) : -1;
+
+	if (r.client) {
+		nodes_close(r.client);
+	}
+	return started;
+}
+
 TEST(nodes_seed_stagger_hung_first_address,
-	"U-17 a seed whose first address hangs starts the second after the 250 ms stagger delay")
+	"U-17 a seed whose first address hangs starts the second after the stagger delay, the connect timeout divided by the addresses")
 {
 	uint16_t port = free_port();
 	assert_int_ne(port, 0);
@@ -4940,7 +5496,7 @@ TEST(nodes_seed_stagger_hung_first_address,
 
 	as_config config;
 	seeds_config(&config);
-	config.conn_timeout_ms = 3000;
+	config.conn_timeout_ms = 800;
 	char hostname[64];
 	stagger_hostname(hostname, "seed-hung", SECOND, FIRST);
 	as_config_add_host(&config, hostname, port);
@@ -4961,11 +5517,11 @@ TEST(nodes_seed_stagger_hung_first_address,
 		nodes_close(r.client);
 	}
 
-	// The first connect would have taken the whole 3000 ms before the second started.
+	// The first connect would have taken the whole 800 ms before the second started.
 	assert_int_eq(r.status, AEROSPIKE_OK);
-	assert_that(started >= STAGGER_DELAY && started < STAGGER_DELAY + STAGGER_MARGIN,
+	assert_that(started >= 400 && started < 400 + STAGGER_MARGIN,
 		"second address started at %lld ms", (long long)started);
-	assert_that(r.elapsed_ms < STAGGER_DELAY + STAGGER_MARGIN, "connect took %lld ms",
+	assert_that(r.elapsed_ms < 400 + STAGGER_MARGIN, "connect took %lld ms",
 		(long long)r.elapsed_ms);
 	assert_int_eq(size, 2);
 	assert_true(at_x);
@@ -5120,10 +5676,10 @@ TEST(nodes_seed_stagger_every_address_hung,
 	seed_connect(&config, hostname, &r);
 	info("%d %s", r.status, r.err.message);
 
-	// The second address starts at 250 ms and ends at 1250 ms. The old loop took 2000 ms and a
-	// cap by the tend interval 300 ms.
+	// The second address starts at 500 ms, after the tend interval of 300 ms, and ends at 1500 ms.
+	// The old loop took 2000 ms.
 	assert_int_eq(r.status, AEROSPIKE_ERR_CONNECTION);
-	assert_that(r.elapsed_ms >= 250 + 1000 - 50 && r.elapsed_ms < 250 + 1000 + STAGGER_MARGIN,
+	assert_that(r.elapsed_ms >= 500 + 1000 - 50 && r.elapsed_ms < 500 + 1000 + STAGGER_MARGIN,
 		"connect took %lld ms", (long long)r.elapsed_ms);
 	assert_that(strstr(r.err.message, "completed for 2 addresses with connect timeout 1000ms"),
 		"%s", r.err.message);
@@ -5226,7 +5782,7 @@ TEST(nodes_seed_stagger_force_single_node,
 
 	as_config config;
 	seeds_config(&config);
-	config.conn_timeout_ms = 3000;
+	config.conn_timeout_ms = 800;
 	config.force_single_node = true;
 	char hostname[64];
 	stagger_hostname(hostname, "seed-single", SECOND, FIRST);
@@ -5249,9 +5805,9 @@ TEST(nodes_seed_stagger_force_single_node,
 	}
 
 	assert_int_eq(r.status, AEROSPIKE_OK);
-	assert_that(started >= STAGGER_DELAY && started < STAGGER_DELAY + STAGGER_MARGIN,
+	assert_that(started >= 400 && started < 400 + STAGGER_MARGIN,
 		"second address started at %lld ms", (long long)started);
-	assert_that(r.elapsed_ms < STAGGER_DELAY + STAGGER_MARGIN, "connect took %lld ms",
+	assert_that(r.elapsed_ms < 400 + STAGGER_MARGIN, "connect took %lld ms",
 		(long long)r.elapsed_ms);
 	assert_true(at_x);
 }
@@ -5288,6 +5844,131 @@ TEST(nodes_seed_stagger_force_single_node_first_error,
 	assert_that(!strstr(r.err.message, "Node Y "), "%s", r.err.message);
 }
 
+TEST(nodes_seed_stagger_divided_by_addresses,
+	"U-17 the stagger delay of a seed is the connect timeout divided by its addresses")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, hung1, fnode_stop);
+	DISCOVERY_SCOPED(fnode, hung2, fnode_stop);
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	assert_hung(&hung1, SECOND, port);
+	assert_hung(&hung2, THIRD, port);
+	assert_true(seed_with_peer(&x, &b, "X", FIRST, port));
+
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = 1200;
+	char hostname[64];
+	stagger_hostname(hostname, "seed-divided", SECOND, THIRD, FIRST);
+	as_config_add_host(&config, hostname, port);
+
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	int64_t started = r.status == AEROSPIKE_OK ?
+		seed_since_lookup_ms(&r, fnode_first_accept_us(&x)) : -1;
+
+	if (r.client) {
+		nodes_close(r.client);
+	}
+
+	// The delay is 400 ms. Two addresses would give 600 ms and a delay of 250 ms 500 ms.
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_that(started >= 800 && started < 800 + STAGGER_MARGIN,
+		"third address started at %lld ms", (long long)started);
+}
+
+TEST(nodes_seed_stagger_silent_login_keeps_login_timeout,
+	"U-17 with a user, a seed address that never answers its login keeps login_timeout_ms beyond the connect timeout and the tend interval, at several addresses and at one")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	DISCOVERY_SCOPED(fnode, x, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	assert_true(serve(&silent, FIRST, port));
+	fnode_set_mute(&silent, true);
+	assert_true(seed_with_peer(&x, &b, "X", SECOND, port));
+
+	// The first address is validated first and its login ends at 1500 ms. The second is then
+	// tried, and its peer logs in within the tend interval.
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = 300;
+	config.tender_interval = 1000;
+	config.login_timeout_ms = 1500;
+	as_config_set_user(&config, "user", "password");
+	char hostname[64];
+	stagger_hostname(hostname, "seed-silent-login", FIRST, SECOND);
+	as_config_add_host(&config, hostname, port);
+
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	info("%d %s", r.status, r.err.message);
+	uint32_t size = r.status == AEROSPIKE_OK ? node_count(r.client->cluster) : 0;
+	as_node* node = r.status == AEROSPIKE_OK ? get_node(r.client->cluster, "X") : NULL;
+	bool at_x = node_at(node, &x);
+
+	if (node) {
+		as_node_release(node);
+	}
+
+	if (r.client) {
+		nodes_close(r.client);
+	}
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_that(r.elapsed_ms >= 1500 - 50 && r.elapsed_ms < 1500 + STAGGER_MARGIN,
+		"connect took %lld ms", (long long)r.elapsed_ms);
+	assert_int_eq(size, 2);
+	assert_true(at_x);
+	assert_that(fnode_get(&silent, &silent.accepts) >= 1, "the silent address was not tried");
+
+	// The same with a seed that has one address.
+	as_config single;
+	seeds_config(&single);
+	single.conn_timeout_ms = 300;
+	single.tender_interval = 1000;
+	single.login_timeout_ms = 1500;
+	as_config_set_user(&single, "user", "password");
+	char one[64];
+	stagger_hostname(one, "seed-one-silent-login", FIRST);
+	as_config_add_host(&single, one, port);
+
+	seed_connect(&single, one, &r);
+	info("%d %s", r.status, r.err.message);
+	assert_int_ne(r.status, AEROSPIKE_OK);
+	assert_that(r.elapsed_ms >= 1500 - 50 && r.elapsed_ms < 1500 + STAGGER_MARGIN,
+		"connect took %lld ms", (long long)r.elapsed_ms);
+}
+
+TEST(nodes_seed_stagger_twenty_addresses_floor,
+	"U-17 a seed with 20 addresses and a connect timeout of 1000 ms starts one every 100 ms until the first connect times out at 1000 ms, the floor of the delay, with no tend interval cap")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	silent_setup(silent, 20, port);
+	int64_t second = seed_silent_start_ms(port, 20, 1);
+	int64_t tenth = seed_silent_start_ms(port, 20, 9);
+	int64_t eleventh = seed_silent_start_ms(port, 20, 10);
+	int64_t last = seed_silent_start_ms(port, 20, 19);
+
+	// 1000 / 20 is 50 ms, floored to 100 ms. A delay of 250 ms would start the second address at
+	// 250 ms and the tenth after 1000 ms.
+	assert_that(second >= 100 && second < STAGGER_DELAY, "second address started at %lld ms",
+		(long long)second);
+	assert_that(tenth >= 900 && tenth < 900 + STAGGER_MARGIN, "tenth address started at %lld ms",
+		(long long)tenth);
+
+	// Nothing starts before the first connect expires at 1000 ms. From then on every expiry
+	// starts an address too, so the later ones start faster than every 100 ms, and with no cap by
+	// the tend interval, 1000 ms here, the last does start.
+	assert_that(eleventh >= 1000 && eleventh < 1000 + STAGGER_MARGIN,
+		"eleventh address started at %lld ms", (long long)eleventh);
+	assert_that(last >= 1000 && last < 1900 + STAGGER_MARGIN, "last address started at %lld ms",
+		(long long)last);
+}
+
 #endif // __linux__
 
 #else
@@ -5315,9 +5996,10 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 	suite_add(nodes_shm_follower_replaces_node);
 #endif
 #if defined(__linux__)
+	suite_add(nodes_stagger_delay_formula);
 	suite_add(nodes_stagger_first_address_one_connect);
 	suite_add(nodes_stagger_hung_address_delays_next);
-	suite_add(nodes_stagger_delay_not_divided);
+	suite_add(nodes_stagger_delay_capped);
 	suite_add(nodes_stagger_refused_address_starts_next);
 	suite_add(nodes_stagger_every_address_hung_fails);
 	suite_add(nodes_stagger_no_start_after_tend_interval);
@@ -5326,6 +6008,10 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 	suite_add(nodes_stagger_ip_literal_as_before);
 	suite_add(nodes_stagger_timeout_below_tend_interval);
 	suite_add(nodes_stagger_short_timeout_starts_next_on_expiry);
+	suite_add(nodes_stagger_peer_budget_divided);
+	suite_add(nodes_stagger_peer_budget_connect_timeout);
+	suite_add(nodes_stagger_twenty_addresses_floor);
+	suite_add(nodes_stagger_ten_addresses_all_start);
 	suite_add(nodes_stagger_wrong_node_tries_next);
 	suite_add(nodes_stagger_login_skips_hung_address);
 	suite_add(nodes_stagger_no_descriptor_leak);
@@ -5333,6 +6019,14 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 	suite_add(nodes_stagger_tls_handshake_ends_with_tend_interval);
 	suite_add(nodes_stagger_refused_names_first_failure);
 	suite_add(nodes_stagger_alternate_missing);
+	suite_add(nodes_stagger_silent_login_ends_with_tend_interval);
+	suite_add(nodes_stagger_silent_login_keeps_login_timeout);
+	suite_add(nodes_stagger_silent_info_ends_with_tend_interval);
+	suite_add(nodes_stagger_silent_info_keeps_connect_timeout);
+	suite_add(nodes_stagger_slow_login_within_tend_interval);
+	suite_add(nodes_stagger_single_address_silent_login_ends_with_tend_interval);
+	suite_add(nodes_stagger_single_address_ends_with_tend_interval);
+	suite_add(nodes_stagger_rejected_then_silent_ends_with_tend_interval);
 	suite_add(nodes_peer_wrong_node_tries_next);
 	suite_add(nodes_peer_every_address_wrong_node);
 	suite_add(nodes_peer_wrong_node_then_alternate_missing);
@@ -5345,6 +6039,7 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 	suite_add(nodes_peer_collided_name_joins);
 	suite_add(nodes_peer_known_then_socket_one_entry);
 	suite_add(nodes_peer_hung_address_joins_in_one_tend);
+	suite_add(nodes_peer_with_user_joins);
 	suite_add(nodes_valid_addresses_pruned);
 	suite_add(nodes_move_not_before_third_failed_tend);
 	suite_add(nodes_move_failing_node_moves);
@@ -5390,6 +6085,9 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 	suite_add(nodes_seed_stagger_orphan_then_remaining);
 	suite_add(nodes_seed_stagger_force_single_node);
 	suite_add(nodes_seed_stagger_force_single_node_first_error);
+	suite_add(nodes_seed_stagger_divided_by_addresses);
+	suite_add(nodes_seed_stagger_silent_login_keeps_login_timeout);
+	suite_add(nodes_seed_stagger_twenty_addresses_floor);
 #endif
 #else
 	suite_add(nodes_fake_servers_skipped);

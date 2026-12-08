@@ -6,23 +6,13 @@ url=https://github.com/libevent/libevent/releases/download/release-$ver/$fn
 # Pin the upstream tarball so a network MITM cannot swap the contents.
 sha256=92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb
 
+. "$(cd "$(dirname "$0")" && pwd)/install_verify_sha256"
+
 rm -rf $fn $dir
 
 echo Download $url
 wget $url
-
-if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$fn" | awk '{print $1}')
-else
-    actual=$(shasum -a 256 "$fn" | awk '{print $1}')
-fi
-
-if [ "$actual" != "$sha256" ]; then
-    echo "SHA-256 mismatch for $fn" >&2
-    echo "  expected: $sha256" >&2
-    echo "  actual:   $actual" >&2
-    exit 1
-fi
+verify_sha256 "$fn" "$sha256"
 
 echo Extract $fn 
 tar xf $fn

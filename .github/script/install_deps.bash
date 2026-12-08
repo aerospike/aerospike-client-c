@@ -200,23 +200,9 @@ LIBEV_SHA256="973593d3479abdf657674a55afe5f78624b0e440614e2b8cb3a07f16d4d7f821"
 LIBUV_SHA256="28b1b334ae79fdbb025c7a4dacf3cb14738f9d336998bc42bbdbe72b8799fe85"
 LIBEVENT_SHA256="92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb"
 
-# download_and_verify <url> <file> <sha256>: fetch over HTTPS and refuse to
-# unpack unless the digest matches the pin (defeats a network MITM).
-download_and_verify() {
-    local url="$1" fn="$2" expect="$3" actual
-    wget -q "$url" -O "$fn"
-    if command -v sha256sum >/dev/null 2>&1; then
-        actual=$(sha256sum "$fn" | awk '{print $1}')
-    else
-        actual=$(shasum -a 256 "$fn" | awk '{print $1}')
-    fi
-    if [[ "$actual" != "$expect" ]]; then
-        echo "SHA-256 mismatch for $fn" >&2
-        echo "  expected: $expect" >&2
-        echo "  actual:   $actual" >&2
-        exit 1
-    fi
-}
+# Repo root is two levels above this script (.github/script -> repo root).
+# shellcheck source=../../install_verify_sha256
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/install_verify_sha256"
 
 build_event_lib() {
     local lib="$1"

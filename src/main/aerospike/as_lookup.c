@@ -34,8 +34,10 @@
 // Macros
 //---------------------------------
 
-// Milliseconds between the connect starts to the addresses of one host.
-#define AS_LOOKUP_STAGGER_DELAY 250
+// Bounds in milliseconds of the delay between the connect starts to the addresses of one host. A
+// seed has only the lower bound, and the upper one as its delay without a connect timeout.
+#define AS_LOOKUP_STAGGER_MIN 100
+#define AS_LOOKUP_STAGGER_MAX 250
 
 // Fits "Invalid TLS name: " and a host name.
 #define AS_LOOKUP_FAILURE_SIZE 288
@@ -601,19 +603,47 @@ as_lookup_peer_deadline(as_cluster* cluster, uint64_t deadline)
 	return (end == 0 || end > limit) ? limit : end;
 }
 
-// Start connects to the addresses of probes one at a time, the next one when the stagger delay
-// passes or as soon as a connect fails. Each connect ends timeout nanoseconds after it starts, cut
-// short by deadline, a time in nanoseconds after which no connect starts, or zero for none. Return
-// true and move the first address whose connect completes from probes to winner, with its socket
-// open, or return false when none completes. Addresses whose connect failed or timed out are
-// removed, and the first failure is kept in failure. Every other probe socket is closed on return.
+uint32_t
+as_lookup_stagger_delay(bool seed, uint32_t conn_timeout_ms, uint32_t tend_interval, uint32_t n)
+{
+	if (n == 0) {
+		n = 1;
+	}
+
+	if (seed) {
+		if (conn_timeout_ms == 0) {
+			return AS_LOOKUP_STAGGER_MAX;
+		}
+
+		uint32_t delay = conn_timeout_ms / n;
+		return delay > AS_LOOKUP_STAGGER_MIN ? delay : AS_LOOKUP_STAGGER_MIN;
+	}
+
+	uint32_t budget = (conn_timeout_ms > 0 && conn_timeout_ms < tend_interval) ?
+		conn_timeout_ms : tend_interval;
+	uint32_t delay = budget / n;
+
+	if (delay < AS_LOOKUP_STAGGER_MIN) {
+		return AS_LOOKUP_STAGGER_MIN;
+	}
+
+	return delay > AS_LOOKUP_STAGGER_MAX ? AS_LOOKUP_STAGGER_MAX : delay;
+}
+
+// Start connects to the addresses of probes one at a time, the next one when delay nanoseconds pass
+// after the previous start or as soon as a connect fails. Each connect ends timeout nanoseconds
+// after it starts, cut short by deadline, a time in nanoseconds after which no connect starts, or
+// zero for none. Return true and move the first address whose connect completes from probes to
+// winner, with its socket open, or return false when none completes. Addresses whose connect failed
+// or timed out are removed, and the first failure is kept in failure. Every other probe socket is
+// closed on return.
 static bool
 as_lookup_connect_first(
 	as_cluster* cluster, as_host* host, as_lookup_probe* probes, uint32_t* count,
-	uint64_t timeout, uint64_t deadline, as_lookup_probe* winner, as_lookup_failure* failure
+	uint64_t timeout, uint64_t delay, uint64_t deadline, as_lookup_probe* winner,
+	as_lookup_failure* failure
 	)
 {
-	uint64_t delay = (uint64_t)AS_LOOKUP_STAGGER_DELAY * 1000 * 1000;
 	int connected = -1;
 	uint32_t next = 0;
 	uint32_t pending = 0;
@@ -1278,14 +1308,16 @@ as_lookup_validate_any(
 
 	uint32_t timeout_ms = as_lookup_connect_timeout(cluster);
 	uint64_t timeout = (uint64_t)timeout_ms * 1000 * 1000;
+	uint64_t delay = (uint64_t)as_lookup_stagger_delay(false, cluster->conn_timeout_ms,
+		cluster->tend_interval, n) * 1000 * 1000;
 	as_lookup_probe winner;
 	as_lookup_failure failure;
 	failure.set = false;
 	bool has_error = false;
 	uint32_t rejected = 0;
 
-	while (as_lookup_connect_first(cluster, host, probes, &count, timeout, deadline, &winner,
-		&failure)) {
+	while (as_lookup_connect_first(cluster, host, probes, &count, timeout, delay, deadline,
+		&winner, &failure)) {
 		struct sockaddr* winner_addr = (struct sockaddr*)&winner.addr;
 		as_error error_local;
 		as_error_init(&error_local);
@@ -1411,10 +1443,12 @@ as_lookup_seed_next(
 
 	uint32_t timeout_ms = as_lookup_connect_timeout(cluster);
 	uint64_t timeout = (uint64_t)timeout_ms * 1000 * 1000;
+	uint64_t delay = (uint64_t)as_lookup_stagger_delay(true, cluster->conn_timeout_ms,
+		cluster->tend_interval, seed->total) * 1000 * 1000;
 	as_lookup_probe winner;
 
-	if (! as_lookup_connect_first(cluster, host, seed->probes, &seed->count, timeout, 0, &winner,
-		&seed->failure)) {
+	if (! as_lookup_connect_first(cluster, host, seed->probes, &seed->count, timeout, delay, 0,
+		&winner, &seed->failure)) {
 		// A failed poll returns with addresses left, and racing them again could repeat forever.
 		seed->count = 0;
 

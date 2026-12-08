@@ -688,7 +688,10 @@ typedef struct as_config_s {
 	uint32_t conn_timeout_ms;
 
 	/**
-	 * Node login timeout in milliseconds.
+	 * Node login timeout in milliseconds. The login of a new peer also ends within
+	 * tender_interval, so with fail_if_not_connected, a cluster whose logins take longer
+	 * than tender_interval can fail to connect, because only the seed's login keeps this
+	 * timeout. Raise tender_interval in that case.
 	 * Default: 5000
 	 */
 	uint32_t login_timeout_ms;

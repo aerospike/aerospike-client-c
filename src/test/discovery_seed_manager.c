@@ -1281,6 +1281,17 @@ TEST(seed_init_failure, "U-1 under every merge policy an init failure falls back
 	}
 }
 
+// How the provider ends the initial refresh in the tests that try both.
+typedef enum init_failure_kind_e {
+	// The provider fails with an error.
+	INIT_FAIL_ERROR,
+
+	// The provider succeeds and returns no host.
+	INIT_FAIL_EMPTY,
+
+	INIT_FAIL_KIND_COUNT
+} init_failure_kind;
+
 #define EMPTY_RESULT_MESSAGE "Seed provider fake returned no hosts and no seed host is left. " \
 	"Merge policy: %s, configured seeds: 0"
 
@@ -2722,10 +2733,10 @@ TEST(seed_binding_init_failure, "U-1/CM-02 a binding provider that fails or answ
 		uint32_t policy_count = named ? 1 : 3;
 
 		for (uint32_t i = 0; i < policy_count; i++) {
-			for (uint32_t kind = 0; kind < 2; kind++) {
+			for (init_failure_kind kind = INIT_FAIL_ERROR; kind < INIT_FAIL_KIND_COUNT; kind++) {
 				fp_init(&fp, false, false, "");
 
-				if (kind == 0) {
+				if (kind == INIT_FAIL_ERROR) {
 					fp.step = fail_step;
 				}
 
@@ -2745,7 +2756,7 @@ TEST(seed_binding_init_failure, "U-1/CM-02 a binding provider that fails or answ
 
 				fp_init(&fp, false, false, "");
 
-				if (kind == 0) {
+				if (kind == INIT_FAIL_ERROR) {
 					fp.step = fail_step;
 				}
 
@@ -2757,7 +2768,7 @@ TEST(seed_binding_init_failure, "U-1/CM-02 a binding provider that fails or answ
 					AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
 				assert_int_eq(err.code, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
 
-				if (kind == 0) {
+				if (kind == INIT_FAIL_ERROR) {
 					snprintf(expected, sizeof(expected), "Seed provider fake failed and no seed "
 						"host is left: cloud API unreachable. Merge policy: %s, configured "
 						"seeds: 0", names[i]);
@@ -3138,10 +3149,10 @@ TEST(seed_connect_init_failure, "connect falls back to configured seeds on a pro
 	fp_free(&fp);
 
 	for (uint32_t i = 0; i < 3; i++) {
-		for (uint32_t kind = 0; kind < 2; kind++) {
+		for (init_failure_kind kind = INIT_FAIL_ERROR; kind < INIT_FAIL_KIND_COUNT; kind++) {
 			fp_init(&fp, false, false, "");
 
-			if (kind == 0) {
+			if (kind == INIT_FAIL_ERROR) {
 				fp.step = fail_step;
 			}
 
@@ -3151,7 +3162,7 @@ TEST(seed_connect_init_failure, "connect falls back to configured seeds on a pro
 			assert_int_eq(client_connect(&c, &config),
 				AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
 
-			if (kind == 0) {
+			if (kind == INIT_FAIL_ERROR) {
 				snprintf(expected, sizeof(expected), "Seed provider fake failed and no seed host "
 					"is left: cloud API unreachable. Merge policy: %s, configured seeds: 0",
 					names[i]);

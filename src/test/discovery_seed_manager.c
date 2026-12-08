@@ -1295,6 +1295,10 @@ typedef enum init_failure_kind_e {
 #define EMPTY_RESULT_MESSAGE "Seed provider fake returned no hosts and no seed host is left. " \
 	"Merge policy: %s, configured seeds: 0"
 
+// Must match the error of fail_step.
+#define FAIL_RESULT_MESSAGE "Seed provider fake failed and no seed host is left: " \
+	"cloud API unreachable. Merge policy: %s, configured seeds: 0"
+
 TEST(seed_init_empty_result, "CM-02 an empty successful init result with no seed left returns -27 naming provider, merge policy and seed count")
 {
 	as_config config;
@@ -2769,9 +2773,7 @@ TEST(seed_binding_init_failure, "U-1/CM-02 a binding provider that fails or answ
 				assert_int_eq(err.code, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
 
 				if (kind == INIT_FAIL_ERROR) {
-					snprintf(expected, sizeof(expected), "Seed provider fake failed and no seed "
-						"host is left: cloud API unreachable. Merge policy: %s, configured "
-						"seeds: 0", names[i]);
+					snprintf(expected, sizeof(expected), FAIL_RESULT_MESSAGE, names[i]);
 				}
 				else {
 					snprintf(expected, sizeof(expected), EMPTY_RESULT_MESSAGE, names[i]);
@@ -3103,8 +3105,7 @@ TEST(seed_connect_init_failure, "connect falls back to configured seeds on a pro
 			assert_int_eq(fp_register(&config, &fp, &err), AEROSPIKE_OK);
 			assert_int_eq(client_connect(&c, &config),
 				AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
-			snprintf(expected, sizeof(expected), "Seed provider fake failed and no seed host is "
-				"left: cloud API unreachable. Merge policy: %s, configured seeds: 0", names[i]);
+			snprintf(expected, sizeof(expected), FAIL_RESULT_MESSAGE, names[i]);
 			assert_string_eq(c.err.message, expected);
 			assert_null(c.as->cluster);
 			assert_false(c.as->config.discovery.registration_locked);
@@ -3163,9 +3164,7 @@ TEST(seed_connect_init_failure, "connect falls back to configured seeds on a pro
 				AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
 
 			if (kind == INIT_FAIL_ERROR) {
-				snprintf(expected, sizeof(expected), "Seed provider fake failed and no seed host "
-					"is left: cloud API unreachable. Merge policy: %s, configured seeds: 0",
-					names[i]);
+				snprintf(expected, sizeof(expected), FAIL_RESULT_MESSAGE, names[i]);
 			}
 			else {
 				snprintf(expected, sizeof(expected), EMPTY_RESULT_MESSAGE, names[i]);

@@ -148,7 +148,10 @@ Return true from `supports_deadline` only for a refresh that cannot block, such 
 memory.
 
 The mode matters only for a periodic provider. A non-periodic provider other than a binding is
-called once, on the connecting thread, in either mode, and no thread starts.
+called once, on the connecting thread, in either mode, and no thread starts. Nothing bounds a call
+on the connecting thread, this one or the initial `tend` refresh: `aerospike_connect()` returns
+only after `refresh` does, and `refresh_timeout_ms` does not apply. A provider whose call can block
+gets that bound only as a binding provider or as a periodic provider in `thread` mode.
 
 | Provider | Periodic | Supports a deadline | Modes |
 | --- | --- | --- | --- |

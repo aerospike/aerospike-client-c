@@ -713,6 +713,8 @@ typedef struct as_seed_provider_s {
 	 * refresh_timeout_ms for the initial result. In AS_DISCOVERY_EXECUTION_TEND
 	 * the initial call runs on the connecting thread and later calls on the
 	 * tend thread, where it must return within tend_refresh_deadline_ms.
+	 * A call on the connecting thread has no time limit: aerospike_connect()
+	 * returns only after refresh does, and refresh_timeout_ms does not apply.
 	 *
 	 * Within one aerospike object no two refresh calls ever overlap, including
 	 * across close, re-registration (same or different udata) and reconnect. A
@@ -978,7 +980,8 @@ typedef struct as_discovery_config_s {
 	 * logged. Must be > 0 when a discovery thread runs: for a provider that
 	 * needs periodic refresh in AS_DISCOVERY_EXECUTION_THREAD, and for every
 	 * binding provider. With the built-in DNS or AWS EC2 seed provider it must be
-	 * >= that provider's timeout_ms.
+	 * >= that provider's timeout_ms. It does not bound a call on the connecting
+	 * thread, such as the single call to a non-periodic, non-binding provider.
 	 * Default: 10000
 	 */
 	uint32_t refresh_timeout_ms;

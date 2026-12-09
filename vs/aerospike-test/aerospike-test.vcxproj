@@ -249,6 +249,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\src\test\config_basics.c" />
+    <ClCompile Include="..\..\src\test\tls_setup.c" />
     <ClCompile Include="..\..\src\test\discovery_aws.c" />
     <ClCompile Include="..\..\src\test\discovery_aws_stub.c" />
     <ClCompile Include="..\..\src\test\discovery_config_file.c" />

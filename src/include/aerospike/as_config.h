@@ -278,7 +278,34 @@ typedef struct as_config_tls_s {
 	 * This format is the same as Apache's SSLProtocol documented
 	 * at https://httpd.apache.org/docs/current/mod/mod_ssl.html#sslprotocol
 	 *
-	 * If not specified (NULL) the client will use "-all +TLSv1.2".
+	 * Versions can be separated by spaces, tabs or commas, for example
+	 * "TLSv1.2,+TLSv1.3". The names are TLSv1, TLSv1.1, TLSv1.2, TLSv1.3 and
+	 * all (TLS 1.0 to 1.3). SSLv2 and SSLv3 are rejected.
+	 *
+	 * If not specified (NULL) the client will use "-all +TLSv1.2 +TLSv1.3".
+	 * Built with OpenSSL older than 1.1.1, the default is TLS 1.2 only.
+	 *
+	 * TLS 1.3 requires OpenSSL 1.1.1 or later. With an older OpenSSL, "all" and
+	 * the default quietly leave TLS 1.3 out, while naming TLSv1.3 fails with an
+	 * error when the cluster is created.
+	 *
+	 * When TLSv1.3 is named together with an older version, every version in
+	 * between must be selected too (for example "TLSv1.2,+TLSv1.3", not
+	 * "TLSv1,+TLSv1.3"); otherwise the cluster fails to start. When TLS 1.3
+	 * comes only from "all" and an older selected version does not connect to
+	 * it (for example "all -TLSv1.2"), TLS 1.3 is not offered and a warning is
+	 * logged; the offered versions are then the same as in earlier client
+	 * releases. Two older versions with a version missing between them (for
+	 * example "-all +TLSv1 +TLSv1.2") keep OpenSSL's behavior of using only
+	 * the lowest contiguous run of versions, with a warning.
+	 *
+	 * TLSv1 and TLSv1.1 are deprecated and will be removed in a future major
+	 * release. A warning is logged when they are named explicitly (not when
+	 * they only come from "all").
+	 *
+	 * A server that requires TLS 1.3 works only once every node and client of
+	 * that TLS port supports it. For strong-consistency namespaces, upgrade
+	 * the clients before enabling TLS 1.3 on the servers.
 	 *
 	 * If you are not sure what protocols to select this option is
 	 * best left unspecified (NULL).
@@ -290,11 +317,36 @@ typedef struct as_config_tls_s {
 	/**
 	 * Specifies enabled cipher suites.
 	 *
-	 * The format is the same as OpenSSL's Cipher List Format documented
-	 * at https://www.openssl.org/docs/manmaster/apps/ciphers.html
+	 * One string holds the names for both kinds of cipher suites, separated by
+	 * colons (commas, spaces and semicolons also work):
+	 *
+	 * - TLS 1.2 and older: the format is the same as OpenSSL's Cipher List
+	 *   Format documented at https://www.openssl.org/docs/manmaster/apps/ciphers.html
+	 * - TLS 1.3: names that start with "TLS_", for example
+	 *   "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256". These take no
+	 *   '!', '-' or '+' prefix and the order sets the preference. TLS 1.3
+	 *   names need OpenSSL 1.1.1 or later.
 	 *
 	 * If not specified the OpenSSL default cipher suite described in
 	 * the ciphers documentation will be used.
+	 *
+	 * If the string names no TLS 1.3 suite while TLS 1.3 is enabled, TLS 1.3
+	 * uses OpenSSL's default suites and a warning is logged. To restrict
+	 * TLS 1.3, name the suites to allow. If the string names only TLS 1.3
+	 * suites while TLS 1.2 or older is enabled, creating the cluster fails;
+	 * add a cipher for the older versions or remove them from protocols.
+	 * TLS 1.3 names are ignored, with a warning, when TLS 1.3 is not enabled.
+	 *
+	 * Unknown TLS 1.3 names are ignored with a warning. TLS 1.3 names with a
+	 * '!', '-' or '+' prefix are ignored with a warning, unless "TLSv1.3" is
+	 * named in protocols, where they fail the cluster creation. If no usable
+	 * TLS 1.3 suite is left:
+	 * - when "TLSv1.3" is named in protocols, creating the cluster fails (the
+	 *   server does the same);
+	 * - when TLS 1.3 is only enabled by the default or by "all", so that
+	 *   strings written before TLS 1.3 support keep working, the cluster is
+	 *   created, a warning is logged and TLS 1.3 uses OpenSSL's default suites
+	 *   as if the string named no TLS 1.3 suite.
 	 *
 	 * If you are not sure what cipher suite to select this option
 	 * is best left unspecified (NULL).

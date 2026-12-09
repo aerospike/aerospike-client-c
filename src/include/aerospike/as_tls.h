@@ -38,9 +38,9 @@ void as_tls_cleanup(void);
 
 AS_EXTERN void as_tls_thread_cleanup(void);
 
-as_status as_tls_context_setup(as_config_tls* tlscfg, as_tls_context* ctx, as_error* err);
+AS_EXTERN as_status as_tls_context_setup(as_config_tls* tlscfg, as_tls_context* ctx, as_error* err);
 
-void as_tls_context_destroy(as_tls_context* ctx);
+AS_EXTERN void as_tls_context_destroy(as_tls_context* ctx);
 
 as_status as_tls_config_reload(as_config_tls* tlscfg, as_tls_context* ctx, as_error *err);
 

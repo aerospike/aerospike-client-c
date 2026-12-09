@@ -755,8 +755,8 @@ as_lookup_connect_first(
 				continue;
 			}
 
-			// A refused non-blocking connect is not an open failure, as with a single address,
-			// where it surfaces in the first request.
+			// A refused non-blocking connect is not an open failure here, unlike a failure of
+			// as_socket_create_and_connect(), which a single address uses.
 			as_close(probe->fd);
 			snprintf(message, sizeof(message), "connect error %d", so_error);
 			as_lookup_log_failure(host, (struct sockaddr*)&probe->addr, message);

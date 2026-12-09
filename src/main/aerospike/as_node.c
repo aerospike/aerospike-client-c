@@ -472,14 +472,56 @@ as_node_record_connect_failure(as_node* node, as_socket* sock)
 	}
 }
 
+// Returned when the socket was closed and could not be replaced. It is already closed.
+#define AS_NODE_SOCKET_CLOSED -6
+
+// A socket cannot connect again after a failed connect: Linux fails the next connect once with
+// ECONNABORTED, other systems reject it, and a TLS socket is already connected. Replace it with a
+// new socket before the next address. Return zero, or AS_NODE_SOCKET_CLOSED when the new socket
+// cannot be created, which leaves the old one closed.
 static int
-as_node_try_connections(as_node* node, as_socket* sock, as_address* addresses, int i, int max, uint64_t deadline_ms)
+as_node_renew_socket(as_node* node, int family, as_tls_context* ctx, as_socket* sock)
+{
+	as_socket_close(sock);
+
+	if (as_socket_create(sock, family, ctx, node->tls_name) < 0) {
+		// Nothing may free the closed socket again.
+		sock->tls = NULL;
+		sock->ssl = NULL;
+		as_node_add_conn_open_failure(node);
+		return AS_NODE_SOCKET_CLOSED;
+	}
+	return 0;
+}
+
+// Try addresses i to max - 1. used is set when an attempt was made on the socket, so a later
+// attempt replaces it first. When a clear text connect does not complete by the deadline, timed_out
+// is set to the address and no other address is tried: the deadline is spent and the connect is
+// still in progress on the socket.
+static int
+as_node_try_connections(as_node* node, int family, as_tls_context* ctx, as_socket* sock, as_address* addresses, int i, int max, uint64_t deadline_ms, as_address** timed_out, bool* used)
 {
 	while (i < max) {
-		if (as_socket_start_connect(sock, (struct sockaddr*)&addresses[i].addr, deadline_ms)) {
+		if (*used) {
+			int rv = as_node_renew_socket(node, family, ctx, sock);
+
+			if (rv < 0) {
+				return rv;
+			}
+		}
+
+		as_socket_connect_result result = as_socket_start_connect(sock, (struct sockaddr*)&addresses[i].addr, deadline_ms);
+
+		if (result == AS_SOCKET_CONNECT_OK) {
 			return i;
 		}
+		*used = true;
 		as_node_record_connect_failure(node, sock);
+
+		if (result == AS_SOCKET_CONNECT_TIMEOUT) {
+			*timed_out = &addresses[i];
+			return -1;
+		}
 		i++;
 	}
 	return -1;
@@ -487,8 +529,9 @@ as_node_try_connections(as_node* node, as_socket* sock, as_address* addresses, i
 
 // When every address of the family fails, rejected is set to the TLS name the certificate of the
 // last address was rejected for, or NULL. It is not changed when no address was tried.
+// When a connect times out, timed_out is set to the address and the remaining addresses are not tried.
 static int
-as_node_try_family_connections(as_node* node, int family, int begin, int end, int index, as_address* primary, as_socket* sock, uint64_t deadline_ms, const char** rejected)
+as_node_try_family_connections(as_node* node, int family, int begin, int end, int index, as_address* primary, as_socket* sock, uint64_t deadline_ms, const char** rejected, as_address** timed_out)
 {
 	// Create a non-blocking socket.
 	as_tls_context* ctx = as_socket_get_tls_context(node->cluster->tls_ctx);
@@ -501,24 +544,39 @@ as_node_try_family_connections(as_node* node, int family, int begin, int end, in
 	
 	// Try addresses.
 	as_address* addresses = node->addresses;
+	bool used = false;
 	
 	if (index >= 0) {
 		// Try primary address.
-		if (as_socket_start_connect(sock, (struct sockaddr*)&primary->addr, deadline_ms)) {
+		as_socket_connect_result result = as_socket_start_connect(sock, (struct sockaddr*)&primary->addr, deadline_ms);
+
+		if (result == AS_SOCKET_CONNECT_OK) {
 			return index;
 		}
+		used = true;
 		as_node_record_connect_failure(node, sock);
-		
-		// Start from current index + 1 to end.
-		rv = as_node_try_connections(node, sock, addresses, index + 1, end, deadline_ms);
 
-		if (rv < 0) {
-			// Start from begin to index.
-			rv = as_node_try_connections(node, sock, addresses, begin, index, deadline_ms);
+		if (result == AS_SOCKET_CONNECT_TIMEOUT) {
+			*timed_out = primary;
+			rv = -1;
+		}
+		else {
+			// Start from current index + 1 to end.
+			rv = as_node_try_connections(node, family, ctx, sock, addresses, index + 1, end, deadline_ms, timed_out, &used);
+
+			if (rv == -1 && !*timed_out) {
+				// Start from begin to index.
+				rv = as_node_try_connections(node, family, ctx, sock, addresses, begin, index, deadline_ms, timed_out, &used);
+			}
 		}
 	}
 	else {
-		rv = as_node_try_connections(node, sock, addresses, begin, end, deadline_ms);
+		rv = as_node_try_connections(node, family, ctx, sock, addresses, begin, end, deadline_ms, timed_out, &used);
+	}
+
+	if (rv == AS_NODE_SOCKET_CLOSED) {
+		// The socket is closed and was not replaced. Nothing is left to read or close.
+		return rv;
 	}
 	
 	if (rv < 0) {
@@ -543,28 +601,39 @@ as_node_create_socket(
 	uint32_t index = node->address_index;
 	as_address* primary = &node->addresses[index];
 	const char* rejected = NULL;
+	as_address* timed_out = NULL;
 	int rv;
 	
 	if (primary->addr.ss_family == AF_INET) {
 		// Try IPv4 addresses first.
-		rv = as_node_try_family_connections(node, AF_INET, 0, node->address4_size, index, primary, sock, deadline_ms, &rejected);
+		rv = as_node_try_family_connections(node, AF_INET, 0, node->address4_size, index, primary, sock, deadline_ms, &rejected, &timed_out);
 		
-		if (rv < 0) {
+		if (rv < 0 && !timed_out) {
 			// Try IPv6 addresses.
-			rv = as_node_try_family_connections(node, AF_INET6, AS_ADDRESS4_MAX, AS_ADDRESS4_MAX + node->address6_size, -1, NULL, sock, deadline_ms, &rejected);
+			rv = as_node_try_family_connections(node, AF_INET6, AS_ADDRESS4_MAX, AS_ADDRESS4_MAX + node->address6_size, -1, NULL, sock, deadline_ms, &rejected, &timed_out);
 		}
 	}
 	else {
 		// Try IPv6 addresses first.
-		rv = as_node_try_family_connections(node, AF_INET6, AS_ADDRESS4_MAX, AS_ADDRESS4_MAX + node->address6_size, index, primary, sock, deadline_ms, &rejected);
+		rv = as_node_try_family_connections(node, AF_INET6, AS_ADDRESS4_MAX, AS_ADDRESS4_MAX + node->address6_size, index, primary, sock, deadline_ms, &rejected, &timed_out);
 		
-		if (rv < 0) {
+		if (rv < 0 && !timed_out) {
 			// Try IPv4 addresses.
-			rv = as_node_try_family_connections(node, AF_INET, 0, node->address4_size, -1, NULL, sock, deadline_ms, &rejected);
+			rv = as_node_try_family_connections(node, AF_INET, 0, node->address4_size, -1, NULL, sock, deadline_ms, &rejected, &timed_out);
 		}
 	}
 	
 	if (rv < 0) {
+		if (timed_out) {
+			// A node that does not complete a connect is failing, as a node that times out a request.
+			as_node_incr_error_rate(node);
+			return as_error_update(err, AEROSPIKE_ERR_TIMEOUT, "Connect timed out: %s %s", node->name, timed_out->name);
+		}
+
+		// A node with no address that connects is failing too. Count it once per failed
+		// create, not once per address.
+		as_node_incr_error_rate(node);
+
 		if (rejected) {
 			return as_error_update(err, AEROSPIKE_ERR_CONNECTION,
 				"Failed to connect: %s %s: Invalid TLS name: %s", node->name, primary->name, rejected);
@@ -584,10 +653,41 @@ as_node_create_socket(
 	return AEROSPIKE_OK;
 }
 
+// Documented as the connect timeout of a command with no timeouts. See as_policy_base.connect_timeout.
+#define AS_CONNECT_DEFAULT_TIMEOUT_MS 2000
+
+// Return the deadline of the clear text TCP connect of a new connection: the earlier of deadline_ms
+// and now + socket_timeout. A command with neither gets AS_CONNECT_DEFAULT_TIMEOUT_MS. Zero is no
+// deadline. A TLS socket keeps deadline_ms, because it is also the deadline of the TLS handshake.
+static uint64_t
+as_node_connect_deadline(
+	as_cluster* cluster, uint32_t socket_timeout, uint64_t deadline_ms, bool is_command
+	)
+{
+	if (as_socket_get_tls_context(cluster->tls_ctx)) {
+		return deadline_ms;
+	}
+
+	uint64_t deadline = deadline_ms;
+
+	if (socket_timeout > 0) {
+		uint64_t socket_deadline = cf_getms() + socket_timeout;
+
+		if (deadline == 0 || socket_deadline < deadline) {
+			deadline = socket_deadline;
+		}
+	}
+
+	if (deadline == 0 && is_command) {
+		deadline = cf_getms() + AS_CONNECT_DEFAULT_TIMEOUT_MS;
+	}
+	return deadline;
+}
+
 static as_status
 as_node_create_connection(
-	as_error* err, as_node* node, uint32_t socket_timeout, uint64_t deadline_ms, as_conn_pool* pool,
-	as_socket* sock, as_socket_context* ctx
+	as_error* err, as_node* node, uint32_t socket_timeout, uint64_t deadline_ms, bool is_command,
+	as_conn_pool* pool, as_socket* sock, as_socket_context* ctx
 	)
 {
 	// Snapshot the flag so the begin timestamp and the recording below use one
@@ -601,9 +701,16 @@ as_node_create_connection(
 		begin = cf_getns();
 	}
 	
-	as_status status = as_node_create_socket(err, node, pool, sock, deadline_ms);
+	uint64_t connect_deadline = as_node_connect_deadline(node->cluster, socket_timeout, deadline_ms, is_command);
+	as_status status = as_node_create_socket(err, node, pool, sock, connect_deadline);
 
 	if (status) {
+		if (is_command && status == AEROSPIKE_ERR_TIMEOUT) {
+			// Keep the message of a command timeout empty, so that it is reported and counted as a
+			// client timeout. A message would make it a server timeout.
+			as_log_debug("%s", err->message);
+			err->message[0] = 0;
+		}
 		return status;
 	}
 
@@ -655,7 +762,7 @@ as_node_create_connections(as_node* node, as_conn_pool* pool, uint32_t timeout_m
 	// Create sync connections.
 	while (count > 0) {
 		uint64_t deadline_ms = as_socket_deadline(timeout_ms);
-		status = as_node_create_connection(&err, node, 0, deadline_ms, pool, &sock, NULL);
+		status = as_node_create_connection(&err, node, 0, deadline_ms, false, pool, &sock, NULL);
 
 		if (status != AEROSPIKE_OK) {
 			as_log_debug("Failed to create min connections: %d %s", err.code, err.message);
@@ -688,7 +795,7 @@ as_node_authenticate_connection(as_cluster* cluster, uint64_t deadline_ms)
 
 	as_socket sock;
 	as_error err;
-	as_status status = as_node_create_connection(&err, node, 0, deadline_ms, NULL, &sock, NULL);
+	as_status status = as_node_create_connection(&err, node, 0, deadline_ms, false, NULL, &sock, NULL);
 
 	if (status == AEROSPIKE_OK) {
 		as_node_close_socket(node, &sock);
@@ -756,18 +863,22 @@ as_node_get_connection(
 					uint64_t start = cf_getms();
 					uint64_t deadline = start + connect_timeout;
 
-					status = as_node_create_connection(err, node, connect_timeout, deadline, pool, sock, ctx);
+					status = as_node_create_connection(err, node, connect_timeout, deadline, true, pool, sock, ctx);
 
-					// Add connection creation time to command deadline.
-					cmd->deadline_ms += (cf_getms() - start);
+					// Add connection creation time to command deadline, only when the connection was
+					// created: a failed connect must not give its time back to the command. Not when
+					// the command has no deadline (zero): that would create a deadline in the past.
+					if (status == AEROSPIKE_OK && cmd->deadline_ms > 0) {
+						cmd->deadline_ms += (cf_getms() - start);
+					}
 				}
 				else {
-					status = as_node_create_connection(err, node, cmd->socket_timeout, deadline_ms, pool, sock,
-						ctx);
+					status = as_node_create_connection(err, node, cmd->socket_timeout, deadline_ms, true, pool,
+						sock, ctx);
 				}
 			}
 			else {
-				status = as_node_create_connection(err, node, 0, deadline_ms, pool, sock, ctx);
+				status = as_node_create_connection(err, node, 0, deadline_ms, false, pool, sock, ctx);
 			}
 
 			// If authentication timed out and the socket was handed to the recover queue,

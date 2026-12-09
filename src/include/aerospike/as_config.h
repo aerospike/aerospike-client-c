@@ -681,7 +681,9 @@ typedef struct as_config_s {
 	uint32_t conn_pools_per_node;
 
 	/**
-	 * Cluster tend info command timeout in milliseconds.
+	 * Cluster tend info command timeout in milliseconds. Also bounds the TCP connect of a clear text
+	 * tend or seed connection before login (login uses login_timeout_ms). A new peer connection is
+	 * bounded by conn_timeout_ms, or by login_timeout_ms when a user is set, and by tender_interval.
 	 *
 	 * Default: 1000
 	 */

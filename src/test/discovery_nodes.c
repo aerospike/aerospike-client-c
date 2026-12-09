@@ -20,7 +20,10 @@
 #include <string.h>
 
 #include <aerospike/aerospike.h>
+#include <aerospike/aerospike_key.h>
+#include <aerospike/aerospike_stats.h>
 #include <aerospike/as_cluster.h>
+#include <aerospike/as_command.h>
 #include <aerospike/as_config.h>
 #include <aerospike/as_event.h>
 #include <aerospike/as_lookup.h>
@@ -6206,6 +6209,971 @@ TEST(nodes_seed_stagger_twenty_addresses_floor,
 		(long long)last);
 }
 
+//---------------------------------
+// Tests: synchronous connect wait (CLIENT-6258)
+//---------------------------------
+
+// A clear text connection waits for the TCP connect before it authenticates or sends. The
+// connect timeout is far from the login timeout, so a failure in the connect wait is told from
+// one in the login.
+
+as_status
+as_node_ensure_login_shm(as_error* err, as_node* node);
+
+// The connect timeout of these tests, and a bound that a wait on the login timeout (3000 ms) or
+// on a command timeout of seconds does not meet.
+#define CW_CONN_MS 300
+#define CW_LOGIN_MS 3000
+#define CW_MAX_MS 1500
+
+// A deadline far enough above CW_CONN_MS to tell a failover without a wait from a wait that ends at it.
+#define CW_LONG_MS (CW_CONN_MS * 5)
+
+#define assert_bound(elapsed) \
+	assert_that((elapsed) >= CW_CONN_MS - 10 && (elapsed) < CW_MAX_MS, "took %llu ms", \
+		(unsigned long long)(elapsed))
+
+// Make the node n, that already serves, silent. Skip the test, after releasing node when not
+// NULL, when a connect to it does not hang.
+#define assert_silent(n, node) \
+	do { \
+		if (!fnode_set_silent(n, true)) { \
+			info("skipped: a connect to %s:%u does not hang", (n)->host, (n)->port); \
+			if (node) { \
+				as_node_release(node); \
+			} \
+			return; \
+		} \
+	} while (0)
+
+typedef struct {
+	uint32_t opened;
+	uint32_t open_failures;
+	uint32_t auth_failures;
+	uint32_t error_rate;
+	uint32_t pool_total;
+	uint64_t timeouts;
+} cw_counts;
+
+static void
+cw_read(as_node* node, cw_counts* c)
+{
+	as_node_stats stats;
+	aerospike_node_stats(node, &stats);
+	c->timeouts = stats.timeout_count;
+	aerospike_node_stats_destroy(&stats);
+	c->opened = as_node_get_sync_conns_opened(node);
+	c->open_failures = as_load_uint32(&node->conn_open_failures);
+	c->auth_failures = as_load_uint32(&node->conn_auth_failures);
+	c->error_rate = as_node_get_error_rate(node);
+	c->pool_total = as_load_uint32(&node->sync_conn_pools[0].queue.total);
+}
+
+// The failure counters are gated by this flag. Set it only around a failing call: a successful
+// connect would then record its latency.
+static void
+cw_metrics(as_cluster* cluster, bool on)
+{
+	cluster->metrics_operational_enabled = on;
+}
+
+// Start n, which owns every partition, as the only node of a client, and return its node
+// reserved, or NULL. A user logs in with the tokens of n. The connect timeout is CW_CONN_MS.
+static as_node*
+cw_command_node(move_env* env, fnode* n, bool user)
+{
+	if (!fnode_start(n, MOVE_NODE)) {
+		return NULL;
+	}
+	fnode_set_partitions(n, true);
+
+	if (user) {
+		return auth_connect(env, n);
+	}
+
+	as_config config;
+	nodes_config(&config, n);
+	config.conn_timeout_ms = CW_CONN_MS;
+
+	if (nodes_connect(&env->client, &config) != AEROSPIKE_OK) {
+		return NULL;
+	}
+	return get_node(env->client->cluster, MOVE_NODE);
+}
+
+// Connect as a user to the token server n, which is started, and close the tend connection, so
+// that the next tend connects again. Return the node reserved, or NULL.
+static as_node*
+cw_tend_node(move_env* env, fnode* n)
+{
+	as_node* node = cw_command_node(env, n, true);
+
+	if (node && !drop_tend_socket(env->client->cluster, node, n)) {
+		as_node_release(node);
+		return NULL;
+	}
+	return node;
+}
+
+typedef struct {
+	as_status status;
+	as_error err;
+	uint64_t elapsed_ms;
+} cw_get;
+
+// Read the key test/set/k, without retries.
+static void
+cw_key_get(aerospike* client, uint32_t total, uint32_t socket, uint32_t connect, cw_get* r)
+{
+	as_policy_read policy;
+	as_policy_read_init(&policy);
+	policy.base.total_timeout = total;
+	policy.base.socket_timeout = socket;
+	policy.base.connect_timeout = connect;
+	policy.base.max_retries = 0;
+
+	as_key key;
+	as_key_init(&key, "test", "set", "k");
+	as_record* rec = NULL;
+	uint64_t begin = cf_getms();
+	r->status = aerospike_key_get(client, &r->err, &policy, &key, &rec);
+	r->elapsed_ms = cf_getms() - begin;
+
+	if (rec) {
+		as_record_destroy(rec);
+	}
+	as_key_destroy(&key);
+}
+
+typedef struct {
+	aerospike* client;
+	cw_get r;
+	uint8_t done;
+} cw_get_thread;
+
+static void*
+cw_get_run(void* arg)
+{
+	cw_get_thread* t = arg;
+	cw_key_get(t->client, 0, 0, 0, &t->r);
+	as_store_uint8(&t->done, 1);
+	return NULL;
+}
+
+static void
+cw_addr(struct sockaddr_in* addr, const char* ip, uint16_t port)
+{
+	memset(addr, 0, sizeof(*addr));
+	addr->sin_family = AF_INET;
+	addr->sin_port = htons(port);
+	inet_pton(AF_INET, ip, &addr->sin_addr);
+}
+
+// Close a connection that a call returned when it should not have.
+static void
+cw_close(as_node* node, as_status status, as_socket* sock)
+{
+	if (status == AEROSPIKE_OK) {
+		as_node_close_connection(node, sock, sock->pool);
+	}
+}
+
+TEST(nodes_connect_wait_tend_login_silent,
+	"CLIENT-6258 a tend login to a node whose connect hangs ends after conn_timeout_ms, counts an open failure, and sends no login")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	as_node* node = cw_tend_node(&env, &n);
+	assert_not_null(node);
+	as_cluster* cluster = env.client->cluster;
+	assert_silent(&n, node);
+	as_store_uint8(&node->perform_login, 1);
+
+	cw_counts before;
+	cw_counts after;
+	cw_read(node, &before);
+	uint32_t logins = fnode_get(&n, &n.logins);
+
+	// A tend ends by resetting the error rate of every node, once per error_rate_window tends.
+	cw_metrics(cluster, true);
+	log_count_start("Connect timed out");
+	pthread_mutex_lock(&cluster->tend_lock);
+	uint32_t window = cluster->error_rate_window;
+	cluster->error_rate_window = UINT32_MAX;
+	pthread_mutex_unlock(&cluster->tend_lock);
+	as_status status;
+	uint64_t elapsed = timed_tend(cluster, &status);
+	pthread_mutex_lock(&cluster->tend_lock);
+	cluster->error_rate_window = window;
+	pthread_mutex_unlock(&cluster->tend_lock);
+	uint32_t logged = log_count_stop();
+	cw_metrics(cluster, false);
+	cw_read(node, &after);
+	uint32_t logins_after = fnode_get(&n, &n.logins);
+	bool kept = holds_name(cluster, node);
+	as_node_release(node);
+
+	assert_bound(elapsed);
+	assert_int_eq(after.auth_failures, before.auth_failures);
+	assert_int_eq(after.open_failures, before.open_failures + 1);
+	assert_int_eq(after.error_rate, before.error_rate + 1);
+	assert_int_eq(logins_after, logins);
+	assert_int_eq(logged, 1);
+	assert_true(kept);
+}
+
+TEST(nodes_connect_wait_shm_login_silent,
+	"CLIENT-6258 a shared memory login to a node whose connect hangs ends after conn_timeout_ms as a connect timeout, before any login")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	as_node* node = cw_tend_node(&env, &n);
+	assert_not_null(node);
+	assert_silent(&n, node);
+	as_store_uint8(&node->perform_login, 1);
+
+	cw_counts before;
+	cw_counts after;
+	cw_read(node, &before);
+	uint32_t logins = fnode_get(&n, &n.logins);
+
+	as_error err;
+	uint64_t begin = cf_getms();
+	as_status status = as_node_ensure_login_shm(&err, node);
+	uint64_t elapsed = cf_getms() - begin;
+	cw_read(node, &after);
+	uint32_t logins_after = fnode_get(&n, &n.logins);
+	as_node_release(node);
+
+	assert_int_eq(status, AEROSPIKE_ERR_TIMEOUT);
+	assert_bound(elapsed);
+	assert_that(strstr(err.message, "Connect timed out"), "%s", err.message);
+	assert_int_eq(after.error_rate, before.error_rate + 1);
+	assert_int_eq(logins_after, logins);
+}
+
+TEST(nodes_connect_wait_seed_single_address_user,
+	"CLIENT-6258 with a user, a seed with one address whose connect hangs ends after conn_timeout_ms, not login_timeout_ms")
+{
+	uint16_t port = free_port();
+	assert_int_ne(port, 0);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	assert_hung(&silent, FIRST, port);
+
+	as_config config;
+	seeds_config(&config);
+	config.conn_timeout_ms = CW_CONN_MS;
+	config.login_timeout_ms = CW_LOGIN_MS;
+	as_config_set_user(&config, "user", "password");
+	char hostname[64];
+	stagger_hostname(hostname, "seed-one-user", FIRST);
+	as_config_add_host(&config, hostname, port);
+
+	seed_result r;
+	seed_connect(&config, hostname, &r);
+	info("%d %s", r.status, r.err.message);
+
+	assert_int_eq(r.status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(r.elapsed_ms >= CW_CONN_MS - 10 && r.elapsed_ms < CW_MAX_MS,
+		"connect took %lld ms", (long long)r.elapsed_ms);
+	assert_that(strstr(r.err.message, "Socket connect timed out"), "%s", r.err.message);
+}
+
+TEST(nodes_connect_wait_peer_single_address_counters,
+	"CLIENT-6258 with a user, a peer with one address whose connect hangs ends with the tend interval, counts a validation open failure and no auth failure")
+{
+	stagger_setup_user(env, CW_CONN_MS, 500, "user", port);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	assert_hung(&silent, FIRST, port);
+	char hostname[64];
+	stagger_hostname(hostname, "peer-one-user", FIRST);
+	as_cluster* cluster = env.client->cluster;
+
+	uint32_t open = as_load_uint32(&cluster->metrics_validation_open_failures);
+	uint32_t auth = as_load_uint32(&cluster->metrics_validation_auth_failures);
+	cw_metrics(cluster, true);
+	stagger_result r;
+	validate(cluster, hostname, port, &r);
+	cw_metrics(cluster, false);
+	uint32_t open_after = as_load_uint32(&cluster->metrics_validation_open_failures);
+	uint32_t auth_after = as_load_uint32(&cluster->metrics_validation_auth_failures);
+
+	assert_int_eq(r.status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(strstr(r.err.message, "Socket connect timed out"), "%s", r.err.message);
+	assert_int_eq(open_after, open + 1);
+	assert_int_eq(auth_after, auth);
+	assert_that(r.elapsed_ms >= 500 - 50 && r.elapsed_ms < 500 + STAGGER_MARGIN,
+		"validation took %llu ms", (unsigned long long)r.elapsed_ms);
+}
+
+// A command to a node whose connect hangs fails as a client timeout after the connect wait,
+// without a connection counted as opened, and feeds the error rate and the timeout count.
+static void
+cw_command_silent(atf_test_result* __result__, bool user, uint32_t total, uint32_t socket,
+	uint32_t connect, uint64_t min_ms, uint64_t max_ms)
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	as_node* node = cw_command_node(&env, &n, user);
+	assert_not_null(node);
+	as_cluster* cluster = env.client->cluster;
+	assert_silent(&n, node);
+
+	cw_counts before;
+	cw_counts after;
+	cw_read(node, &before);
+	cw_metrics(cluster, true);
+	cw_get r;
+	cw_key_get(env.client, total, socket, connect, &r);
+	cw_metrics(cluster, false);
+	cw_read(node, &after);
+	as_node_release(node);
+	info("%d %s", r.status, r.err.message);
+
+	assert_int_eq(r.status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(strncmp(r.err.message, "Client timeout", 14) == 0, "%s", r.err.message);
+	assert_that(r.elapsed_ms >= min_ms && r.elapsed_ms < max_ms, "command took %llu ms",
+		(unsigned long long)r.elapsed_ms);
+	assert_int_eq(after.opened, before.opened);
+	assert_int_eq(after.open_failures, before.open_failures + 1);
+	assert_int_eq(after.auth_failures, before.auth_failures);
+	assert_int_eq(after.error_rate, before.error_rate + 1);
+	assert_int_eq(after.timeouts, before.timeouts + 1);
+	assert_int_eq(after.pool_total, before.pool_total);
+}
+
+TEST(nodes_connect_wait_command_no_user,
+	"CLIENT-6258 without a user, a command whose new connection hangs fails as a client timeout after the socket timeout, not as an opened connection")
+{
+	cw_command_silent(__result__, false, 2000, CW_CONN_MS, 0, CW_CONN_MS - 10, CW_MAX_MS);
+}
+
+TEST(nodes_connect_wait_command_with_user,
+	"CLIENT-6258 with a user, a command whose new connection hangs fails as a client timeout in the connect wait, not as an authentication failure")
+{
+	cw_command_silent(__result__, true, 2000, CW_CONN_MS, 0, CW_CONN_MS - 10, CW_MAX_MS);
+}
+
+TEST(nodes_connect_wait_command_all_zero_2000,
+	"CLIENT-6258 a command with no timeouts at all waits 2000 ms for a new connection")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	as_node* node = cw_command_node(&env, &n, false);
+	assert_not_null(node);
+	assert_silent(&n, node);
+
+	cw_counts before;
+	cw_counts after;
+	cw_read(node, &before);
+
+	// The command runs on a thread, so that a connect that is not bounded does not hold the test:
+	// after 4 seconds the node stops, and the next retransmitted SYN gets a reset.
+	cw_get_thread t = {.client = env.client};
+	cw_metrics(env.client->cluster, true);
+	pthread_t thread;
+	bool created = pthread_create(&thread, NULL, cw_get_run, &t) == 0;
+	bool halted = false;
+
+	if (created) {
+		uint64_t end = cf_getms() + 4000;
+
+		while (!as_load_uint8(&t.done) && cf_getms() < end) {
+			as_sleep(10);
+		}
+
+		if (!as_load_uint8(&t.done)) {
+			fnode_halt(&n);
+			halted = true;
+		}
+		pthread_join(thread, NULL);
+	}
+	cw_metrics(env.client->cluster, false);
+	cw_read(node, &after);
+	as_node_release(node);
+	info("%d %s", t.r.status, t.r.err.message);
+
+	assert_true(created);
+	assert_that(!halted, "the command was still waiting for the connect after 4 s");
+	assert_int_eq(t.r.status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(t.r.elapsed_ms >= 2000 - 50 && t.r.elapsed_ms <= 3000, "command took %llu ms",
+		(unsigned long long)t.r.elapsed_ms);
+	assert_int_eq(after.opened, before.opened);
+	assert_int_eq(after.error_rate, before.error_rate + 1);
+}
+
+TEST(nodes_connect_wait_command_connect_timeout,
+	"CLIENT-6258 connect_timeout bounds the connect wait of a command, not the socket timeout")
+{
+	cw_command_silent(__result__, false, 5000, 0, CW_CONN_MS, CW_CONN_MS - 10, 2500);
+}
+
+TEST(nodes_connect_wait_min_conns_no_unconnected_socket,
+	"CLIENT-6258 creating the minimum connections of a node whose connect hangs stops at the first failure and pools no unconnected socket")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	as_node* node = cw_command_node(&env, &n, false);
+	assert_not_null(node);
+	as_cluster* cluster = env.client->cluster;
+	assert_silent(&n, node);
+	as_conn_pool* pool = &node->sync_conn_pools[0];
+
+	cw_counts before;
+	cw_counts after;
+	cw_read(node, &before);
+	pool->min_size = 2;
+	cw_metrics(cluster, true);
+	uint64_t begin = cf_getms();
+
+	// The balance runs on the tend thread, under its lock.
+	pthread_mutex_lock(&cluster->tend_lock);
+	as_node_balance_connections(node);
+	pthread_mutex_unlock(&cluster->tend_lock);
+	uint64_t elapsed = cf_getms() - begin;
+	cw_metrics(cluster, false);
+	pool->min_size = 0;
+	cw_read(node, &after);
+	as_node_release(node);
+
+	assert_bound(elapsed);
+	assert_int_eq(after.pool_total, before.pool_total);
+	assert_int_eq(after.opened, before.opened);
+	assert_int_eq(after.open_failures, before.open_failures + 1);
+	assert_int_eq(after.error_rate, before.error_rate + 1);
+}
+
+// Node X at FIRST and port, which is a and is the only node of a client, with the address SECOND
+// of b added as an alias, after the first `refused` of the addresses THIRD and FOURTH at the port
+// of a, at which nothing listens. Return the node reserved, or NULL.
+static as_node*
+cw_alias_node(move_env* env, fnode* a, fnode* b, uint32_t refused)
+{
+	if (!move_pair_on(a, b, MOVE_NODE, FIRST, SECOND)) {
+		return NULL;
+	}
+	fnode_set_partitions(a, true);
+
+	as_config config;
+	nodes_config(&config, a);
+	config.conn_timeout_ms = CW_CONN_MS;
+
+	if (nodes_connect(&env->client, &config) != AEROSPIKE_OK) {
+		return NULL;
+	}
+
+	as_cluster* cluster = env->client->cluster;
+	as_node* node = get_node(cluster, MOVE_NODE);
+
+	if (node) {
+		struct sockaddr_in addr;
+		pthread_mutex_lock(&cluster->tend_lock);
+
+		const char* ips[] = {THIRD, FOURTH};
+
+		for (uint32_t i = 0; i < refused; i++) {
+			cw_addr(&addr, ips[i], a->port);
+			as_node_add_address(node, (struct sockaddr*)&addr);
+		}
+		cw_addr(&addr, SECOND, b->port);
+		as_node_add_address(node, (struct sockaddr*)&addr);
+		pthread_mutex_unlock(&cluster->tend_lock);
+	}
+	return node;
+}
+
+TEST(nodes_connect_wait_multi_address_silent_primary_stops,
+	"CLIENT-6258 a primary address whose connect hangs ends the attempt with one open failure, and no other address is tried")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, a, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	as_node* node = cw_alias_node(&env, &a, &b, 0);
+	assert_not_null(node);
+	assert_silent(&a, node);
+
+	cw_counts before;
+	cw_counts after;
+	cw_read(node, &before);
+	uint32_t accepts = fnode_get(&b, &b.accepts);
+	char expected[128];
+	snprintf(expected, sizeof(expected), "Connect timed out: %s %s:%u", MOVE_NODE, FIRST, a.port);
+
+	cw_metrics(env.client->cluster, true);
+	as_error err;
+	as_socket sock;
+	uint64_t begin = cf_getms();
+	as_status status = as_node_get_connection(&err, node, NULL, as_socket_deadline(CW_CONN_MS),
+		&sock, NULL);
+	uint64_t elapsed = cf_getms() - begin;
+	cw_metrics(env.client->cluster, false);
+	cw_close(node, status, &sock);
+	cw_read(node, &after);
+	uint32_t accepts_after = fnode_get(&b, &b.accepts);
+	as_node_release(node);
+
+	assert_int_eq(status, AEROSPIKE_ERR_TIMEOUT);
+	assert_string_eq(err.message, expected);
+	assert_bound(elapsed);
+	assert_int_eq(after.open_failures, before.open_failures + 1);
+	assert_int_eq(after.error_rate, before.error_rate + 1);
+	assert_int_eq(accepts_after, accepts);
+}
+
+// Return true if nothing listens at the first n addresses that cw_alias_node() adds for refusals,
+// at port. Otherwise log a skip.
+static bool
+cw_unbound(uint16_t port, uint32_t n)
+{
+	const char* ips[] = {THIRD, FOURTH};
+
+	for (uint32_t i = 0; i < n; i++) {
+		int fd = socket(AF_INET, SOCK_STREAM, 0);
+		struct sockaddr_in addr;
+		cw_addr(&addr, ips[i], port);
+		bool unbound = fd >= 0 && bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0;
+
+		if (fd >= 0) {
+			close(fd);
+		}
+
+		if (!unbound) {
+			info("skipped: %s:%u is in use", ips[i], port);
+			return false;
+		}
+	}
+	return true;
+}
+
+// Connections to the primary address of X and to `refused` more addresses are refused. The
+// connection ends at the live address of b after one open failure per refused address, with no
+// node error and no descriptor left open.
+static void
+cw_refused_fails_over(atf_test_result* __result__, uint32_t refused)
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, a, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	as_node* node = cw_alias_node(&env, &a, &b, refused);
+	assert_not_null(node);
+
+	if (!cw_unbound(a.port, refused)) {
+		as_node_release(node);
+		return;
+	}
+
+	// Nothing listens at the primary address now.
+	fnode_halt(&a);
+
+	cw_counts before;
+	cw_counts after;
+	cw_read(node, &before);
+	as_sleep(100);
+	int fds = discovery_fd_count();
+
+	cw_metrics(env.client->cluster, true);
+	as_error err;
+	as_socket sock;
+	uint64_t begin = cf_getms();
+	as_status status = as_node_get_connection(&err, node, NULL, as_socket_deadline(CW_LONG_MS),
+		&sock, NULL);
+	uint64_t elapsed = cf_getms() - begin;
+	cw_metrics(env.client->cluster, false);
+	cw_close(node, status, &sock);
+	cw_read(node, &after);
+	bool at_b = node_at(node, &b);
+	as_node_release(node);
+	int fds_after = fds < 0 ? fds : settle_fds(fds);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_true(at_b);
+	assert_int_eq(after.open_failures, before.open_failures + 1 + refused);
+	assert_int_eq(after.error_rate, before.error_rate);
+	assert_that(elapsed < CW_CONN_MS, "took %llu ms", (unsigned long long)elapsed);
+
+	// The failed sockets are closed when replaced, and the returned one by the caller.
+	assert_int_eq(fds_after, fds);
+}
+
+TEST(nodes_connect_wait_refused_primary_fails_over,
+	"CLIENT-6258 a primary address that refuses the connect goes on to the next address at once on a fresh socket, without a node error")
+{
+	cw_refused_fails_over(__result__, 0);
+}
+
+TEST(nodes_connect_wait_two_refused_addresses_fail_over,
+	"CLIENT-6258 with two refused addresses before a live one, each counts one open failure and the connection ends at the live one (passes on Linux without fresh sockets too, see the three-address test)")
+{
+	cw_refused_fails_over(__result__, 1);
+}
+
+TEST(nodes_connect_wait_three_refused_addresses_fail_over,
+	"CLIENT-6258 three refused addresses before a live one each get a fresh socket: reusing the failed socket would end the connection in failure")
+{
+	cw_refused_fails_over(__result__, 2);
+}
+
+TEST(nodes_connect_wait_tls_refused_address_renews_socket,
+	"CLIENT-6258 with TLS, an address after a refused one gets a fresh socket and its own handshake, and nothing leaks")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, a, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	as_node* node = cw_alias_node(&env, &a, &b, 0);
+	assert_not_null(node);
+	as_cluster* cluster = env.client->cluster;
+	as_tls_context tls;
+
+	if (!tls_context(&tls)) {
+		as_node_release(node);
+		return;
+	}
+
+	// The primary refuses, which fails its handshake. The fake node b is no TLS server and closes
+	// on the client hello, so its handshake fails too, on a socket that is not the one the refusal
+	// failed: each address counts one handshake failure. On the failed socket, the connect to b
+	// would fail before its handshake.
+	fnode_halt(&a);
+	pthread_mutex_lock(&cluster->tend_lock);
+	as_tls_context* saved = cluster->tls_ctx;
+	cluster->tls_ctx = &tls;
+	node->tls_name = cf_strdup("fake");
+	pthread_mutex_unlock(&cluster->tend_lock);
+
+	cw_counts before;
+	cw_counts after;
+	cw_read(node, &before);
+	uint32_t handshakes = as_load_uint32(&node->conn_tls_handshake_failures);
+	as_sleep(100);
+	int fds = discovery_fd_count();
+
+	cw_metrics(cluster, true);
+	as_error err;
+	as_socket sock;
+	as_status status = as_node_get_connection(&err, node, NULL, as_socket_deadline(CW_LONG_MS),
+		&sock, NULL);
+	cw_metrics(cluster, false);
+	cw_close(node, status, &sock);
+	cw_read(node, &after);
+	uint32_t handshakes_after = as_load_uint32(&node->conn_tls_handshake_failures);
+	int fds_after = fds < 0 ? fds : settle_fds(fds);
+
+	pthread_mutex_lock(&cluster->tend_lock);
+	cluster->tls_ctx = saved;
+	cf_free(node->tls_name);
+	node->tls_name = NULL;
+	pthread_mutex_unlock(&cluster->tend_lock);
+	as_tls_context_destroy(&tls);
+	as_node_release(node);
+
+	assert_int_eq(status, AEROSPIKE_ERR_CONNECTION);
+	assert_int_eq(after.opened, before.opened);
+	assert_int_eq(after.open_failures, before.open_failures + 2);
+	assert_int_eq(handshakes_after, handshakes + 2);
+	assert_int_eq(after.error_rate, before.error_rate + 1);
+	assert_int_eq(fds_after, fds);
+}
+
+TEST(nodes_connect_wait_all_refused_addresses_raise_error_rate,
+	"CLIENT-6258 a connect that every address refuses fails as a connection error, counts one open failure per address and raises the node error rate once")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, a, fnode_stop);
+	DISCOVERY_SCOPED(fnode, b, fnode_stop);
+	as_node* node = cw_alias_node(&env, &a, &b, 2);
+	assert_not_null(node);
+
+	if (!cw_unbound(a.port, 2)) {
+		as_node_release(node);
+		return;
+	}
+	fnode_halt(&a);
+	fnode_halt(&b);
+
+	uint32_t addresses = node->address4_size + node->address6_size;
+	cw_counts before;
+	cw_counts after;
+	cw_read(node, &before);
+	as_sleep(100);
+
+	cw_metrics(env.client->cluster, true);
+	as_error err;
+	as_socket sock;
+	uint64_t begin = cf_getms();
+	as_status status = as_node_get_connection(&err, node, NULL, as_socket_deadline(CW_LONG_MS),
+		&sock, NULL);
+	uint64_t elapsed = cf_getms() - begin;
+	cw_metrics(env.client->cluster, false);
+	cw_close(node, status, &sock);
+	cw_read(node, &after);
+	as_node_release(node);
+	info("%d %s", status, err.message);
+
+	assert_int_eq(status, AEROSPIKE_ERR_CONNECTION);
+	assert_int_eq(after.opened, before.opened);
+	assert_that(after.open_failures >= before.open_failures + addresses,
+		"open failures %u, from %u, %u addresses", after.open_failures, before.open_failures,
+		addresses);
+	assert_int_eq(after.error_rate, before.error_rate + 1);
+	assert_that(elapsed < CW_CONN_MS, "took %llu ms", (unsigned long long)elapsed);
+}
+
+TEST(nodes_connect_wait_failed_connect_keeps_command_deadline,
+	"CLIENT-6258 a command connect with connect_timeout that fails does not credit its time to the command deadline")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	as_node* node = cw_command_node(&env, &n, false);
+	assert_not_null(node);
+	assert_silent(&n, node);
+
+	as_policy_read policy;
+	as_policy_read_init(&policy);
+	policy.base.connect_timeout = CW_CONN_MS;
+	as_command cmd;
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.policy = &policy.base;
+	cmd.deadline_ms = cf_getms() + 5000;
+	uint64_t deadline = cmd.deadline_ms;
+
+	as_error err;
+	as_socket sock;
+	uint64_t begin = cf_getms();
+	as_status status = as_node_get_connection(&err, node, &cmd, cmd.deadline_ms, &sock, NULL);
+	uint64_t elapsed = cf_getms() - begin;
+	cw_close(node, status, &sock);
+	as_node_release(node);
+
+	assert_int_eq(status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(elapsed >= CW_CONN_MS - 10, "took %llu ms", (unsigned long long)elapsed);
+	assert_that(cmd.deadline_ms == deadline, "deadline_ms moved by %lld ms",
+		(long long)(cmd.deadline_ms - deadline));
+}
+
+TEST(nodes_connect_wait_failed_connects_end_within_total_timeout,
+	"CLIENT-6258 a command whose every new connection times out ends with its total timeout, not after retries that each get the connect time back")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	as_node* node = cw_command_node(&env, &n, false);
+	assert_not_null(node);
+	assert_silent(&n, node);
+	as_node_release(node);
+
+	as_policy_read policy;
+	as_policy_read_init(&policy);
+	policy.base.total_timeout = 1000;
+	policy.base.socket_timeout = 0;
+	policy.base.connect_timeout = CW_CONN_MS;
+	policy.base.max_retries = 10;
+	policy.base.sleep_between_retries = 0;
+
+	as_key key;
+	as_key_init(&key, "test", "set", "k");
+	as_record* rec = NULL;
+	as_error err;
+	uint64_t begin = cf_getms();
+	as_status status = aerospike_key_get(env.client, &err, &policy, &key, &rec);
+	uint64_t elapsed = cf_getms() - begin;
+
+	if (rec) {
+		as_record_destroy(rec);
+	}
+	as_key_destroy(&key);
+
+	assert_int_eq(status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(elapsed < 2000, "took %llu ms", (unsigned long long)elapsed);
+}
+
+TEST(nodes_connect_wait_create_and_connect,
+	"CLIENT-6258 as_socket_create_and_connect() times out a connect that hangs, fails a refused one, and waits without limit for none")
+{
+	uint16_t port = free_port();
+	uint16_t closed = free_port();
+	assert_int_ne(port, 0);
+	assert_int_ne(closed, 0);
+	DISCOVERY_SCOPED(fnode, silent, fnode_stop);
+	DISCOVERY_SCOPED(fnode, live, fnode_stop);
+	assert_hung(&silent, FIRST, port);
+	assert_true(fnode_start(&live, MOVE_NODE));
+
+	struct sockaddr_in addr;
+	as_error err;
+	as_socket sock;
+
+	cw_addr(&addr, FIRST, port);
+	uint64_t begin = cf_getms();
+	as_status hung_status = as_socket_create_and_connect(&sock, &err, (struct sockaddr*)&addr,
+		NULL, NULL, cf_getms() + CW_CONN_MS);
+	uint64_t hung_ms = cf_getms() - begin;
+	int hung_fd = sock.fd;
+
+	if (hung_status == AEROSPIKE_OK) {
+		as_socket_close(&sock);
+	}
+	char hung_msg[sizeof(err.message)];
+	snprintf(hung_msg, sizeof(hung_msg), "%s", err.message);
+	char expected[64];
+	snprintf(expected, sizeof(expected), "Socket connect timed out: %s:%u", FIRST, port);
+
+	cw_addr(&addr, FIRST, closed);
+	as_status closed_status = as_socket_create_and_connect(&sock, &err, (struct sockaddr*)&addr,
+		NULL, NULL, cf_getms() + CW_CONN_MS);
+
+	if (closed_status == AEROSPIKE_OK) {
+		as_socket_close(&sock);
+	}
+	char closed_msg[sizeof(err.message)];
+	snprintf(closed_msg, sizeof(closed_msg), "%s", err.message);
+
+	// No deadline is no limit, so a connect that completes is not cut short.
+	cw_addr(&addr, live.host, live.port);
+	begin = cf_getms();
+	as_status live_status = as_socket_create_and_connect(&sock, &err, (struct sockaddr*)&addr,
+		NULL, NULL, 0);
+	uint64_t live_ms = cf_getms() - begin;
+
+	if (live_status == AEROSPIKE_OK) {
+		as_socket_close(&sock);
+	}
+
+	assert_int_eq(hung_status, AEROSPIKE_ERR_TIMEOUT);
+	assert_string_eq(hung_msg, expected);
+	assert_int_eq(hung_fd, -1);
+	assert_that(hung_ms >= CW_CONN_MS - 10 && hung_ms < CW_MAX_MS, "took %llu ms",
+		(unsigned long long)hung_ms);
+	assert_int_eq(closed_status, AEROSPIKE_ERR_CONNECTION);
+	assert_that(strstr(closed_msg, "Socket connect failed"), "%s", closed_msg);
+	assert_int_eq(live_status, AEROSPIKE_OK);
+	assert_that(live_ms < 500, "took %llu ms", (unsigned long long)live_ms);
+}
+
+TEST(nodes_connect_wait_live_node_no_latency,
+	"CLIENT-6258 a connect to a live node, with a deadline or none, completes at once and counts as opened")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	as_node* node = cw_command_node(&env, &n, false);
+	assert_not_null(node);
+
+	uint64_t deadlines[] = {as_socket_deadline(1000), 0};
+	as_status status[2];
+	uint64_t elapsed[2];
+	uint32_t opened[3];
+	opened[0] = as_node_get_sync_conns_opened(node);
+
+	for (int i = 0; i < 2; i++) {
+		as_error err;
+		as_socket sock;
+		uint64_t begin = cf_getms();
+		status[i] = as_node_get_connection(&err, node, NULL, deadlines[i], &sock, NULL);
+		elapsed[i] = cf_getms() - begin;
+		cw_close(node, status[i], &sock);
+		opened[i + 1] = as_node_get_sync_conns_opened(node);
+	}
+	as_node_release(node);
+
+	for (int i = 0; i < 2; i++) {
+		assert_int_eq(status[i], AEROSPIKE_OK);
+		assert_that(elapsed[i] < 500, "took %llu ms", (unsigned long long)elapsed[i]);
+		assert_int_eq(opened[i + 1], opened[i] + 1);
+	}
+}
+
+TEST(nodes_connect_wait_command_connect_timeout_no_deadline,
+	"CLIENT-6258 a command connect with connect_timeout does not turn a command with no deadline into one with a deadline in the past")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	as_node* node = cw_command_node(&env, &n, true);
+	assert_not_null(node);
+
+	// The token authentication of the new connection is answered late, so that creating the
+	// connection takes time: the connect itself is too quick to see on a node that answers.
+	unmute_timer timer;
+
+	if (!unmute_after(&timer, &n, 150)) {
+		as_node_release(node);
+		assert_true(false);
+	}
+
+	as_policy_read policy;
+	as_policy_read_init(&policy);
+	policy.base.connect_timeout = CW_LOGIN_MS;
+	as_command cmd;
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.policy = &policy.base;
+
+	as_error err;
+	as_socket sock;
+	uint64_t begin = cf_getms();
+	as_status status = as_node_get_connection(&err, node, &cmd, cmd.deadline_ms, &sock, NULL);
+	uint64_t elapsed = cf_getms() - begin;
+	unmute_wait(&timer);
+	cw_close(node, status, &sock);
+	as_node_release(node);
+
+	if (elapsed < 100) {
+		info("skipped: creating the connection took %llu ms", (unsigned long long)elapsed);
+		return;
+	}
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_that(cmd.deadline_ms == 0, "deadline_ms %llu", (unsigned long long)cmd.deadline_ms);
+}
+
+TEST(nodes_connect_wait_tls_deadline_unchanged,
+	"CLIENT-6258 a TLS handshake of a command connection keeps the deadline it is given, not the socket timeout")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	as_node* node = cw_command_node(&env, &n, false);
+	assert_not_null(node);
+	as_cluster* cluster = env.client->cluster;
+	as_tls_context tls;
+
+	if (!tls_context(&tls)) {
+		as_node_release(node);
+		return;
+	}
+
+	// The node accepts and never answers the handshake. A TLS name lets the socket wrap.
+	fnode_set_mute(&n, true);
+	pthread_mutex_lock(&cluster->tend_lock);
+	as_tls_context* saved = cluster->tls_ctx;
+	cluster->tls_ctx = &tls;
+	node->tls_name = cf_strdup("fake");
+	pthread_mutex_unlock(&cluster->tend_lock);
+
+	as_policy_read policy;
+	as_policy_read_init(&policy);
+	as_command cmd;
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.policy = &policy.base;
+	cmd.socket_timeout = 200;
+	cmd.deadline_ms = cf_getms() + 1200;
+
+	uint32_t opened = as_node_get_sync_conns_opened(node);
+	as_error err;
+	as_socket sock;
+	uint64_t begin = cf_getms();
+	as_status status = as_node_get_connection(&err, node, &cmd, cmd.deadline_ms, &sock, NULL);
+	uint64_t elapsed = cf_getms() - begin;
+	cw_close(node, status, &sock);
+	uint32_t opened_after = as_node_get_sync_conns_opened(node);
+
+	pthread_mutex_lock(&cluster->tend_lock);
+	cluster->tls_ctx = saved;
+	cf_free(node->tls_name);
+	node->tls_name = NULL;
+	pthread_mutex_unlock(&cluster->tend_lock);
+	as_tls_context_destroy(&tls);
+	as_node_release(node);
+
+	assert_int_eq(status, AEROSPIKE_ERR_CONNECTION);
+	assert_that(elapsed >= 1000 && elapsed < 2500, "took %llu ms", (unsigned long long)elapsed);
+	assert_int_eq(opened_after, opened);
+}
+
 #endif // __linux__
 
 #else
@@ -6331,6 +7299,27 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 	suite_add(nodes_seed_stagger_divided_by_addresses);
 	suite_add(nodes_seed_stagger_silent_login_keeps_login_timeout);
 	suite_add(nodes_seed_stagger_twenty_addresses_floor);
+	suite_add(nodes_connect_wait_tend_login_silent);
+	suite_add(nodes_connect_wait_shm_login_silent);
+	suite_add(nodes_connect_wait_seed_single_address_user);
+	suite_add(nodes_connect_wait_peer_single_address_counters);
+	suite_add(nodes_connect_wait_command_no_user);
+	suite_add(nodes_connect_wait_command_with_user);
+	suite_add(nodes_connect_wait_command_all_zero_2000);
+	suite_add(nodes_connect_wait_command_connect_timeout);
+	suite_add(nodes_connect_wait_min_conns_no_unconnected_socket);
+	suite_add(nodes_connect_wait_multi_address_silent_primary_stops);
+	suite_add(nodes_connect_wait_refused_primary_fails_over);
+	suite_add(nodes_connect_wait_two_refused_addresses_fail_over);
+	suite_add(nodes_connect_wait_three_refused_addresses_fail_over);
+	suite_add(nodes_connect_wait_tls_refused_address_renews_socket);
+	suite_add(nodes_connect_wait_all_refused_addresses_raise_error_rate);
+	suite_add(nodes_connect_wait_failed_connect_keeps_command_deadline);
+	suite_add(nodes_connect_wait_failed_connects_end_within_total_timeout);
+	suite_add(nodes_connect_wait_create_and_connect);
+	suite_add(nodes_connect_wait_live_node_no_latency);
+	suite_add(nodes_connect_wait_command_connect_timeout_no_deadline);
+	suite_add(nodes_connect_wait_tls_deadline_unchanged);
 #endif
 #else
 	suite_add(nodes_fake_servers_skipped);

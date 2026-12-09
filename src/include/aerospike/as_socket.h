@@ -190,9 +190,32 @@ as_socket_connect_fd(as_socket_fd fd, struct sockaddr* addr, socklen_t size)
 
 /**
  * @private
- * Connect to non-blocking socket and perform sync TLS connect if TLS enabled.
+ * Result of as_socket_start_connect().
  */
-bool
+typedef enum as_socket_connect_result_e {
+	/**
+	 * Connect or TLS handshake failed. sock->tls_handshake_failed tells a handshake failure.
+	 */
+	AS_SOCKET_CONNECT_FAILED = 0,
+
+	/**
+	 * Connected: clear text TCP connect completed, or TLS handshake completed.
+	 */
+	AS_SOCKET_CONNECT_OK = 1,
+
+	/**
+	 * Clear text connect did not complete by the deadline. A connect is still in progress on the
+	 * fd, so the socket cannot try another address and must be closed.
+	 */
+	AS_SOCKET_CONNECT_TIMEOUT = 2
+} as_socket_connect_result;
+
+/**
+ * @private
+ * Connect to non-blocking socket. Clear text: wait for the TCP connect to complete, or until
+ * deadline_ms (zero is no deadline). TLS: perform sync TLS handshake.
+ */
+as_socket_connect_result
 as_socket_start_connect(as_socket* sock, struct sockaddr* addr, uint64_t deadline_ms);
 
 /**

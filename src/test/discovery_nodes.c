@@ -7186,6 +7186,95 @@ TEST(nodes_fake_servers_skipped, "node lifecycle tests need POSIX loopback serve
 #endif // DISCOVERY_FAKE_SERVERS
 
 //---------------------------------
+// Portable tests (all platforms, including Windows)
+//---------------------------------
+
+// Set addr to a loopback port that nothing listens at: bind, read the port, close.
+static bool
+free_loopback_port(struct sockaddr_in* addr)
+{
+	memset(addr, 0, sizeof(*addr));
+	addr->sin_family = AF_INET;
+	addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	as_socket_fd fd;
+
+	if (as_socket_create_fd(AF_INET, &fd) != 0) {
+		return false;
+	}
+
+	socklen_t len = sizeof(*addr);
+	bool bound = bind(fd, (struct sockaddr*)addr, sizeof(*addr)) == 0 &&
+		getsockname(fd, (struct sockaddr*)addr, &len) == 0;
+	as_close(fd);
+	return bound;
+}
+
+// On Windows a refused connect is reported in the select error set, and only after the SYN
+// retries (about 2 s), so the deadline is long and the elapsed time is logged.
+TEST(nodes_connect_wait_refused_any_platform,
+	"CLIENT-6258 a refused clear text connect fails as a connection error before its deadline")
+{
+	struct sockaddr_in addr;
+
+	if (!free_loopback_port(&addr)) {
+		info("skipped: no free loopback port");
+		return;
+	}
+
+	as_socket sock;
+	as_error err;
+	uint64_t begin = cf_getms();
+	as_status status = as_socket_create_and_connect(&sock, &err, (struct sockaddr*)&addr, NULL, NULL,
+		cf_getms() + 10000);
+	uint64_t elapsed = cf_getms() - begin;
+	info("refused connect took %llu ms", (unsigned long long)elapsed);
+
+	if (status == AEROSPIKE_OK) {
+		as_socket_close(&sock);
+	}
+
+	assert_int_eq(status, AEROSPIKE_ERR_CONNECTION);
+	assert_log(strstr(err.message, "Socket connect failed") == NULL, "message: %s", err.message);
+	assert_log(elapsed >= 9000, "took %llu ms", (unsigned long long)elapsed);
+}
+
+// Windows reports a refused connect only after its SYN retries, so a short deadline ends the wait
+// first and exercises the timeout branch there. Where the refusal comes first (Linux, macOS) the
+// test is skipped.
+TEST(nodes_connect_wait_deadline_any_platform,
+	"CLIENT-6258 a clear text connect that has not completed by its deadline fails as a connect timeout")
+{
+	struct sockaddr_in addr;
+
+	if (!free_loopback_port(&addr)) {
+		info("skipped: no free loopback port");
+		return;
+	}
+
+	as_socket sock;
+	as_error err;
+	uint64_t begin = cf_getms();
+	as_status status = as_socket_create_and_connect(&sock, &err, (struct sockaddr*)&addr, NULL, NULL,
+		cf_getms() + 300);
+	uint64_t elapsed = cf_getms() - begin;
+
+	if (status == AEROSPIKE_OK) {
+		as_socket_close(&sock);
+	}
+
+	if (status == AEROSPIKE_ERR_CONNECTION) {
+		info("skipped: the refusal came before the deadline, after %llu ms", (unsigned long long)elapsed);
+		return;
+	}
+
+	info("connect timed out after %llu ms", (unsigned long long)elapsed);
+	assert_int_eq(status, AEROSPIKE_ERR_TIMEOUT);
+	assert_log(strstr(err.message, "Socket connect timed out") == NULL, "message: %s", err.message);
+	assert_log(elapsed < 290 || elapsed >= 2000, "took %llu ms", (unsigned long long)elapsed);
+}
+
+//---------------------------------
 // Test Suite
 //---------------------------------
 
@@ -7324,4 +7413,6 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 #else
 	suite_add(nodes_fake_servers_skipped);
 #endif
+	suite_add(nodes_connect_wait_refused_any_platform);
+	suite_add(nodes_connect_wait_deadline_any_platform);
 }

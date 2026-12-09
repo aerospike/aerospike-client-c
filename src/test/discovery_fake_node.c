@@ -194,18 +194,40 @@ fnode_serve(fnode* n, int fd, bool renamed)
 	body[len] = 0;
 
 	if (header[1] == 2) {
-		// Answer a login with the 16 byte admin header, whose result code is byte 1.
+		// The admin command is byte 2 of the 16 byte admin header.
 		pthread_mutex_lock(&n->lock);
-		n->logins++;
+		bool tokens = n->tokens;
+		uint8_t auth_result = n->auth_result;
+		bool login = !tokens || (len >= 16 && body[2] == 20);
+
+		if (login) {
+			n->logins++;
+		}
+		else {
+			n->auths++;
+		}
 		pthread_mutex_unlock(&n->lock);
 
-		uint8_t admin[24];
+		// Answer with the 16 byte admin header, whose result code is byte 1.
+		uint8_t admin[32];
 		memset(admin, 0, sizeof(admin));
 		admin[0] = 2;
 		admin[1] = 2;
 		admin[7] = 16;
-		admin[9] = AEROSPIKE_SECURITY_NOT_ENABLED;
-		return send(fd, admin, sizeof(admin), MSG_NOSIGNAL) == (ssize_t)sizeof(admin);
+		admin[9] = login ? AEROSPIKE_SECURITY_NOT_ENABLED : auth_result;
+
+		if (tokens && login) {
+			// One session token field of 3 bytes.
+			admin[7] = 24;
+			admin[9] = 0;
+			admin[11] = 1;
+			admin[27] = 4;
+			admin[28] = 5;
+			memset(admin + 29, 'T', 3);
+		}
+
+		size_t admin_len = (tokens && login) ? 32 : 24;
+		return send(fd, admin, admin_len, MSG_NOSIGNAL) == (ssize_t)admin_len;
 	}
 
 	pthread_mutex_lock(&n->lock);
@@ -530,6 +552,22 @@ fnode_set_mute(fnode* n, bool mute)
 {
 	pthread_mutex_lock(&n->lock);
 	n->mute = mute;
+	pthread_mutex_unlock(&n->lock);
+}
+
+void
+fnode_set_tokens(fnode* n, bool tokens)
+{
+	pthread_mutex_lock(&n->lock);
+	n->tokens = tokens;
+	pthread_mutex_unlock(&n->lock);
+}
+
+void
+fnode_set_auth_result(fnode* n, uint8_t result)
+{
+	pthread_mutex_lock(&n->lock);
+	n->auth_result = result;
 	pthread_mutex_unlock(&n->lock);
 }
 

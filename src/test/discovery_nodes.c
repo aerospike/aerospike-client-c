@@ -4271,6 +4271,243 @@ TEST(nodes_move_silent_login_within_bound,
 	assert_int_eq(moves, 0);
 }
 
+//---------------------------------
+// Static Functions: token authentication
+//---------------------------------
+
+// Connect as a user to the token mode server n, which is started and not yet connected to, and
+// return its node, or NULL when the node holds no session.
+static as_node*
+auth_connect(move_env* env, fnode* n)
+{
+	fnode_set_tokens(n, true);
+
+	// The connect timeout is far from the login timeout, so the two are told apart.
+	if (!move_connect_user(env, n->host, n->port, 300, "user", 3000)) {
+		return NULL;
+	}
+
+	as_node* node = get_node(env->client->cluster, MOVE_NODE);
+
+	if (node && (!node->session || fnode_get(n, &n->logins) < 1)) {
+		as_node_release(node);
+		return NULL;
+	}
+	return node;
+}
+
+// Close the tend connection of node, so the next tend reconnects and authenticates with the token.
+static bool
+drop_tend_socket(as_cluster* cluster, as_node* node, fnode* n)
+{
+	fail_node(n);
+	tend(cluster);
+	fnode_set_reject(n, false);
+	return node->info_socket.fd < 0 && holds_name(cluster, node);
+}
+
+TEST(nodes_tend_auth_timeout_no_login,
+	"U-18 tendAuthTimeoutNoLogin: when the token authentication of the tend reconnect times out, the refresh fails within conn_timeout_ms and no login is made")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	assert_true(fnode_start(&n, MOVE_NODE));
+	as_node* node = auth_connect(&env, &n);
+	assert_not_null(node);
+	as_cluster* cluster = env.client->cluster;
+	bool dropped = drop_tend_socket(cluster, node, &n);
+
+	fnode_set_mute(&n, true);
+	as_status status;
+	uint64_t elapsed = timed_tend(cluster, &status);
+	uint8_t login = as_load_uint8(&node->perform_login);
+	bool kept = holds_name(cluster, node);
+	as_node_release(node);
+
+	assert_true(dropped);
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_that(elapsed >= 300 - 10 && elapsed < 300 + STAGGER_MARGIN, "the tend took %llu ms",
+		(unsigned long long)elapsed);
+	assert_int_eq(login, 0);
+	assert_true(kept);
+}
+
+TEST(nodes_conn_auth_timeout_keeps_login_flag_clear,
+	"U-18 connAuthTimeoutKeepsLoginFlagClear: a command connection whose token authentication times out does not request a login")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	assert_true(fnode_start(&n, MOVE_NODE));
+	as_node* node = auth_connect(&env, &n);
+	assert_not_null(node);
+
+	fnode_set_mute(&n, true);
+	as_status status = as_node_authenticate_connection(env.client->cluster, as_socket_deadline(300));
+	uint8_t login = as_load_uint8(&node->perform_login);
+	as_node_release(node);
+
+	assert_int_eq(status, AEROSPIKE_ERR_TIMEOUT);
+	assert_int_eq(login, 0);
+}
+
+TEST(nodes_tend_auth_rejected_logs_in,
+	"U-18 tendAuthRejectedLogsIn: when the server rejects the token of the tend reconnect, the tend logs in, for result codes 66 and 9")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	assert_true(fnode_start(&n, MOVE_NODE));
+	as_node* node = auth_connect(&env, &n);
+	assert_not_null(node);
+	as_cluster* cluster = env.client->cluster;
+
+	// A server result code of 9 is also AEROSPIKE_ERR_TIMEOUT, and must still count as a rejection.
+	uint8_t results[] = {AEROSPIKE_EXPIRED_SESSION, AEROSPIKE_ERR_TIMEOUT};
+
+	for (int i = 0; i < 2; i++) {
+		fnode_set_auth_result(&n, results[i]);
+		bool dropped = drop_tend_socket(cluster, node, &n);
+		uint32_t auths = fnode_get(&n, &n.auths);
+		uint32_t logins = fnode_get(&n, &n.logins);
+
+		as_status status = tend(cluster);
+		uint32_t auths_after = fnode_get(&n, &n.auths);
+		uint32_t logins_after = fnode_get(&n, &n.logins);
+		uint8_t login = as_load_uint8(&node->perform_login);
+		bool kept = holds_name(cluster, node);
+
+		assert_true(dropped);
+		assert_int_eq(status, AEROSPIKE_OK);
+		assert_int_eq(auths_after, auths + 1);
+		assert_int_eq(logins_after, logins + 1);
+		assert_int_eq(login, 0);
+		assert_true(kept);
+	}
+	as_node_release(node);
+}
+
+TEST(nodes_conn_auth_rejected_signals_login,
+	"U-18 connAuthRejectedSignalsLogin: a command connection whose token is rejected requests a login, which the tend thread makes")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	assert_true(fnode_start(&n, MOVE_NODE));
+	as_node* node = auth_connect(&env, &n);
+	assert_not_null(node);
+	as_node_release(node);
+
+	fnode_set_auth_result(&n, AEROSPIKE_EXPIRED_SESSION);
+	uint32_t logins = fnode_get(&n, &n.logins);
+
+	// Let the tend thread wait for the signal.
+	as_sleep(100);
+	as_status status = as_node_authenticate_connection(env.client->cluster, as_socket_deadline(1000));
+
+	assert_int_eq(status, AEROSPIKE_EXPIRED_SESSION);
+	assert_that(fnode_wait(&n, &n.logins, logins + 1, 3000), "the tend thread made no login");
+}
+
+TEST(nodes_tend_auth_security_not_enabled_ok,
+	"U-18 tendAuthSecurityNotEnabledOk: a token authentication answered with SECURITY_NOT_ENABLED succeeds, with no login")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	assert_true(fnode_start(&n, MOVE_NODE));
+	as_node* node = auth_connect(&env, &n);
+	assert_not_null(node);
+	as_cluster* cluster = env.client->cluster;
+
+	fnode_set_auth_result(&n, AEROSPIKE_SECURITY_NOT_ENABLED);
+	bool dropped = drop_tend_socket(cluster, node, &n);
+	uint32_t auths = fnode_get(&n, &n.auths);
+	uint32_t logins = fnode_get(&n, &n.logins);
+
+	as_status status = tend(cluster);
+	uint32_t auths_after = fnode_get(&n, &n.auths);
+	uint32_t logins_after = fnode_get(&n, &n.logins);
+	uint8_t login = as_load_uint8(&node->perform_login);
+	bool kept = holds_name(cluster, node);
+	as_status conn_status = as_node_authenticate_connection(cluster, as_socket_deadline(1000));
+	as_node_release(node);
+
+	assert_true(dropped);
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(auths_after, auths + 1);
+	assert_int_eq(logins_after, logins);
+	assert_int_eq(login, 0);
+	assert_true(kept);
+	assert_int_eq(conn_status, AEROSPIKE_OK);
+}
+
+TEST(nodes_conn_auth_timeout_recovery_keeps_socket,
+	"U-18 connAuthTimeoutRecoveryKeepsSocket: a token authentication timeout handed to the recover queue is recovered into the pool, which holds the pool slot once")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	assert_true(fnode_start(&n, MOVE_NODE));
+	as_node* node = auth_connect(&env, &n);
+	assert_not_null(node);
+	as_cluster* cluster = env.client->cluster;
+
+	fnode_set_mute(&n, true);
+	as_socket_context ctx = {
+		.cluster = cluster,
+		.timeout_delay = 5000,
+		.state = AS_READ_STATE_AUTH_HEADER,
+		.is_single = true
+	};
+	as_conn_pool* pool = &node->sync_conn_pools[0];
+	uint32_t total = as_load_uint32(&pool->queue.total);
+	uint32_t closed = as_node_get_sync_conns_closed(node);
+	uint32_t recovered = as_node_get_sync_conns_recovered(node);
+	uint32_t auths = fnode_get(&n, &n.auths);
+
+	as_error err;
+	as_socket sock;
+	as_status status = as_node_get_connection(&err, node, NULL, as_socket_deadline(300), &sock,
+		&ctx);
+	uint32_t held = as_load_uint32(&pool->queue.total);
+	uint32_t closed_held = as_node_get_sync_conns_closed(node);
+
+	// The server answers the authentication that is waiting in the socket, and the next tend
+	// drains the reply.
+	fnode_set_mute(&n, false);
+	bool answered = fnode_wait(&n, &n.auths, auths + 1, 3000);
+	as_sleep(50);
+	uint32_t tends = tend_count(cluster);
+	tend(cluster);
+	bool ran = tend_count(cluster) > tends;
+	uint32_t total_after = as_load_uint32(&pool->queue.total);
+	uint32_t closed_after = as_node_get_sync_conns_closed(node);
+	uint32_t recovered_after = as_node_get_sync_conns_recovered(node);
+
+	// The recovered socket is in the pool, so it is closed once and frees the slot once.
+	as_socket pooled;
+	as_status pooled_status = as_node_get_connection(&err, node, NULL, as_socket_deadline(300),
+		&pooled, NULL);
+	uint32_t closed_pooled = as_node_get_sync_conns_closed(node);
+
+	if (pooled_status == AEROSPIKE_OK) {
+		as_node_close_connection(node, &pooled, pooled.pool);
+	}
+	uint32_t total_end = as_load_uint32(&pool->queue.total);
+	uint32_t closed_end = as_node_get_sync_conns_closed(node);
+	as_node_release(node);
+
+	assert_int_eq(status, AEROSPIKE_ERR_TIMEOUT);
+	assert_true(ctx.in_recovery);
+	assert_int_eq(held, total + 1);
+	assert_int_eq(closed_held, closed);
+	assert_true(answered);
+	assert_true(ran);
+	assert_int_eq(recovered_after, recovered + 1);
+	assert_int_eq(closed_after, closed);
+	assert_int_eq(total_after, total + 1);
+	assert_int_eq(pooled_status, AEROSPIKE_OK);
+	assert_int_eq(closed_pooled, closed);
+	assert_int_eq(total_end, total);
+	assert_int_eq(closed_end, closed + 1);
+}
+
 // The peer path matches only a failing node off loopback, so the node is on a non-loopback
 // address and the hostname's addresses are loopback ones.
 static bool
@@ -6058,6 +6295,12 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 	suite_add(nodes_move_peer_path_not_sooner);
 	suite_add(nodes_move_slow_lookup_on_tend_thread);
 	suite_add(nodes_move_silent_login_within_bound);
+	suite_add(nodes_tend_auth_timeout_no_login);
+	suite_add(nodes_conn_auth_timeout_keeps_login_flag_clear);
+	suite_add(nodes_tend_auth_rejected_logs_in);
+	suite_add(nodes_conn_auth_rejected_signals_login);
+	suite_add(nodes_tend_auth_security_not_enabled_ok);
+	suite_add(nodes_conn_auth_timeout_recovery_keeps_socket);
 	suite_add(nodes_move_loopback_peer_match_no_move);
 	suite_add(nodes_move_loopback_before_address_moves);
 	suite_add(nodes_move_load_balancer_seed_no_move);

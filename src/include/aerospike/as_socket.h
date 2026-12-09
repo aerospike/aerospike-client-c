@@ -156,7 +156,7 @@ as_socket_init(as_socket* sock);
  * Create non-blocking socket.  Family should be AF_INET or AF_INET6.
  * Return zero on success.
  */
-int
+AS_EXTERN int
 as_socket_create_fd(int family, as_socket_fd* fdp);
 
 /**
@@ -222,7 +222,7 @@ as_socket_start_connect(as_socket* sock, struct sockaddr* addr, uint64_t deadlin
  * @private
  * Create non-blocking socket and connect.
  */
-as_status
+AS_EXTERN as_status
 as_socket_create_and_connect(
 	as_socket* sock, as_error* err, struct sockaddr* addr, as_tls_context* tls, const char* tls_name,
 	uint64_t deadline_ms
@@ -232,7 +232,7 @@ as_socket_create_and_connect(
  * @private
  * Close and release resources associated with a as_socket.
  */
-void
+AS_EXTERN void
 as_socket_close(as_socket* sock);
 
 /**

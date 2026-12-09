@@ -69,7 +69,7 @@ jobs:
           echo "enterprise=${ENTERPRISE}" >> "${GITHUB_OUTPUT}"
           echo "layers=${layers}" >> "${GITHUB_OUTPUT}"
       - name: Report skipped layers
-        uses: aerospike/aerospike-client-conformance/.github/actions/report-skipped-layers@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
+        uses: aerospike/aerospike-client-conformance/.github/actions/report-skipped-layers@64965257a0170345f405c2f3377ea816248d19f6 # main
         with:
           layers: ${{ steps.gate.outputs.layers }}
 
@@ -80,14 +80,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       client-repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
       manifest: src/test/l5_driver/l5-aws.manifest
       profile: default
       ako-version: 4.7.0
-      conformance-ref: 82fcfacb4083007d8a6fcad49e8ec39bb62681d2
+      conformance-ref: 64965257a0170345f405c2f3377ea816248d19f6
     secrets:
       FEATURES_CONF: ${{ secrets.AES_FEATURES_CONF }}
 
@@ -98,14 +98,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       client-repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
       manifest: src/test/l5_driver/l5-aws.manifest
       profile: per-node
       ako-version: 4.5.0
-      conformance-ref: 82fcfacb4083007d8a6fcad49e8ec39bb62681d2
+      conformance-ref: 64965257a0170345f405c2f3377ea816248d19f6
     secrets:
       FEATURES_CONF: ${{ secrets.AES_FEATURES_CONF }}
 
@@ -116,14 +116,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       client-repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
       manifest: src/test/l5_driver/l5-aws.manifest
       profile: tls
       ako-version: 4.5.0
-      conformance-ref: 82fcfacb4083007d8a6fcad49e8ec39bb62681d2
+      conformance-ref: 64965257a0170345f405c2f3377ea816248d19f6
     secrets:
       FEATURES_CONF: ${{ secrets.AES_FEATURES_CONF }}
 
@@ -134,7 +134,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       client-repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -143,7 +143,7 @@ jobs:
       ako-version: 4.8.0-dev1
       ako-helm-repo: https://aerospike.github.io/aerospike-kubernetes-operator
       cluster-chart-version: 4.7.0
-      conformance-ref: 82fcfacb4083007d8a6fcad49e8ec39bb62681d2
+      conformance-ref: 64965257a0170345f405c2f3377ea816248d19f6
     secrets:
       FEATURES_CONF: ${{ secrets.AES_FEATURES_CONF }}
 
@@ -154,7 +154,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       client-repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -163,7 +163,7 @@ jobs:
       ako-version: 4.8.0-dev1
       ako-helm-repo: https://aerospike.github.io/aerospike-kubernetes-operator
       cluster-chart-version: 4.7.0
-      conformance-ref: 82fcfacb4083007d8a6fcad49e8ec39bb62681d2
+      conformance-ref: 64965257a0170345f405c2f3377ea816248d19f6
     secrets:
       FEATURES_CONF: ${{ secrets.AES_FEATURES_CONF }}
 
@@ -174,7 +174,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       client-repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -183,7 +183,7 @@ jobs:
       ako-version: 4.8.0-dev1
       ako-helm-repo: https://aerospike.github.io/aerospike-kubernetes-operator
       cluster-chart-version: 4.7.0
-      conformance-ref: 82fcfacb4083007d8a6fcad49e8ec39bb62681d2
+      conformance-ref: 64965257a0170345f405c2f3377ea816248d19f6
     secrets:
       FEATURES_CONF: ${{ secrets.AES_FEATURES_CONF }}
 

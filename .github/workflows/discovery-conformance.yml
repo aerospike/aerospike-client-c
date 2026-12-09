@@ -82,7 +82,7 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           repository: aerospike/aerospike-client-conformance
-          ref: 82fcfacb4083007d8a6fcad49e8ec39bb62681d2
+          ref: 64965257a0170345f405c2f3377ea816248d19f6
           path: conformance
 
       # The collect action and the schema step pip-install into whatever python3 is on PATH, so
@@ -125,7 +125,7 @@ jobs:
 
       - name: Collect conformance report
         if: ${{ !cancelled() && steps.l1.outcome != 'skipped' }}
-        uses: aerospike/aerospike-client-conformance/.github/actions/collect-conformance-report@82fcfacb4083007d8a6fcad49e8ec39bb62681d2 # main
+        uses: aerospike/aerospike-client-conformance/.github/actions/collect-conformance-report@64965257a0170345f405c2f3377ea816248d19f6 # main
         with:
           reports-directory: target/conformance
           fixtures-directory: conformance

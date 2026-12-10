@@ -461,6 +461,12 @@ typedef struct as_policy_base_s {
 	 * If connect, socket and total timeouts are zero, the actual socket connect timeout
 	 * is hard-coded to 2000ms.
 	 *
+	 * A synchronous clear text connection (including the 2000ms default) must complete its TCP
+	 * connect within this bound before authentication or the command is sent. A connect that does
+	 * not complete is reported as AEROSPIKE_ERR_TIMEOUT and retried according to the retry policy.
+	 * A TLS connect is bounded by connect_timeout when greater than zero, otherwise by
+	 * total_timeout. Async commands use their own timers.
+	 *
 	 * connect_timeout is useful when new connection creation is expensive (ie TLS connections)
 	 * and it's acceptable to allow extra time to create a new connection compared to using an
 	 * existing connection from the pool.

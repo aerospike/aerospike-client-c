@@ -181,23 +181,98 @@ as_socket_wrap(
 	return true;
 }
 
-bool
+// Wait until the non-blocking connect of fd ends. deadline_ms zero waits without limit.
+static as_socket_connect_result
+as_socket_wait_connect(as_socket_fd fd, uint64_t deadline_ms)
+{
+#if !defined(_MSC_VER)
+	as_poll poll;
+	as_poll_init(&poll, fd);
+#endif
+
+	as_socket_connect_result result;
+
+	while (true) {
+		uint32_t timeout = 0;
+
+		if (deadline_ms > 0) {
+			// Poll at least once, because a timeout of zero would wait without limit and an
+			// already completed connect must be seen as connected.
+			uint64_t now = cf_getms();
+			uint64_t remaining = (deadline_ms > now)? deadline_ms - now : 1;
+			timeout = (remaining < INT32_MAX)? (uint32_t)remaining : INT32_MAX;
+		}
+
+#if !defined(_MSC_VER)
+		int rv = as_poll_socket(&poll, fd, timeout, false);
+#else
+		// A failed connect is reported in the error set, not the write set.
+		fd_set writes;
+		fd_set errors;
+		FD_ZERO(&writes);
+		FD_ZERO(&errors);
+		FD_SET(fd, &writes);
+		FD_SET(fd, &errors);
+
+		struct timeval tv;
+		struct timeval* tvp = NULL;
+
+		if (timeout > 0) {
+			tv.tv_sec = timeout / 1000;
+			tv.tv_usec = (timeout % 1000) * 1000;
+			tvp = &tv;
+		}
+		int rv = select(0, NULL, &writes, &errors, tvp);
+#endif
+
+		if (rv > 0) {
+			// Writable does not mean connected, because a failed connect is writable too.
+			int e = 0;
+			socklen_t len = sizeof(e);
+
+			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&e, &len) == 0 && e == 0) {
+				result = AS_SOCKET_CONNECT_OK;
+			}
+			else {
+				result = AS_SOCKET_CONNECT_FAILED;
+			}
+			break;
+		}
+
+		if (rv == 0) {
+			result = AS_SOCKET_CONNECT_TIMEOUT;
+			break;
+		}
+
+		if (rv != -1 || as_last_error() != AS_EINTR || as_socket_stop_on_interrupt) {
+			result = AS_SOCKET_CONNECT_FAILED;
+			break;
+		}
+	}
+#if !defined(_MSC_VER)
+	as_poll_destroy(&poll);
+#endif
+	return result;
+}
+
+as_socket_connect_result
 as_socket_start_connect(as_socket* sock, struct sockaddr* addr, uint64_t deadline_ms)
 {
 	sock->tls_handshake_failed = false;
 	socklen_t size = as_address_size(addr);
 
 	if (!as_socket_connect_fd(sock->fd, addr, size)) {
-		return false;
+		return AS_SOCKET_CONNECT_FAILED;
 	}
 
 	if (sock->tls) {
 		if (as_tls_connect(sock, deadline_ms)) {
 			sock->tls_handshake_failed = true;
-			return false;
+			return AS_SOCKET_CONNECT_FAILED;
 		}
+		return AS_SOCKET_CONNECT_OK;
 	}
-	return true;
+	return as_socket_wait_connect(sock->fd, deadline_ms);
 }
 
 as_status
@@ -219,7 +294,16 @@ as_socket_create_and_connect(
 	}
 	
 	// Initiate non-blocking connect.
-	if (! as_socket_start_connect(sock, addr, deadline_ms)) {
+	as_socket_connect_result result = as_socket_start_connect(sock, addr, deadline_ms);
+
+	if (result == AS_SOCKET_CONNECT_TIMEOUT) {
+		as_socket_close(sock);
+		char name[AS_IP_ADDRESS_SIZE];
+		as_address_name(addr, name, sizeof(name));
+		return as_error_update(err, AEROSPIKE_ERR_TIMEOUT, "Socket connect timed out: %s", name);
+	}
+
+	if (result == AS_SOCKET_CONNECT_FAILED) {
 		// Read before the close, which frees the SSL.
 		const char* rejected = sock->tls_handshake_failed ? as_tls_rejected_name(sock->ssl) : NULL;
 		as_socket_close(sock);

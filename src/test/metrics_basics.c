@@ -17,6 +17,7 @@
 
 #include <aerospike/aerospike.h>
 #include <aerospike/aerospike_batch.h>
+#include <aerospike/aerospike_info.h>
 #include <aerospike/aerospike_key.h>
 #include <aerospike/aerospike_query.h>
 #include <aerospike/aerospike_scan.h>
@@ -26,6 +27,7 @@
 #include <aerospike/as_config_file.h>
 #include <aerospike/as_error.h>
 #include <aerospike/as_event.h>
+#include <aerospike/as_info.h>
 #include <aerospike/as_key.h>
 #include <aerospike/as_metrics.h>
 #include <aerospike/as_metrics_internal.h>
@@ -2691,6 +2693,326 @@ TEST(metrics_async_batch_cluster_latency, "an async batch records one cluster la
 	assert_true(after.namespace_batch_latency > before.namespace_batch_latency);
 }
 
+// Defined in aerospike_batch.c.
+uint64_t as_batch_ns_bytes_share(uint64_t total, uint64_t cumulative, uint64_t sum);
+
+TEST(metrics_batch_ns_bytes_share, "the byte shares of a mixed namespace batch add up to the total without overflow")
+{
+	// A 3 to 7 split of 1000 bytes.
+	assert_true(as_batch_ns_bytes_share(1000, 3, 10) == 300);
+	assert_true(as_batch_ns_bytes_share(1000, 10, 10) == 1000);
+
+	// Three equal rows share 10 bytes as 3, 3, and 4.
+	assert_true(as_batch_ns_bytes_share(10, 1, 3) == 3);
+	assert_true(as_batch_ns_bytes_share(10, 2, 3) == 6);
+	assert_true(as_batch_ns_bytes_share(10, 3, 3) == 10);
+
+	// Compression makes the total smaller than the sum of the rows.
+	assert_true(as_batch_ns_bytes_share(5, 100, 200) == 2);
+	assert_true(as_batch_ns_bytes_share(5, 200, 200) == 5);
+
+	// A total or a product beyond 32 bits does not overflow.
+	assert_true(as_batch_ns_bytes_share(UINT64_C(1) << 40, UINT64_C(1) << 19, UINT64_C(1) << 20) ==
+		UINT64_C(1) << 39);
+	assert_true(as_batch_ns_bytes_share(UINT64_MAX, 1, 1) == UINT64_MAX);
+	assert_true(as_batch_ns_bytes_share(0, 5, 10) == 0);
+}
+
+// Copy the name of a namespace other than "test" into name. Return false if the server has none.
+static bool
+metrics_other_namespace(char* name, size_t size)
+{
+	as_error err;
+	char* response = NULL;
+
+	if (aerospike_info_any(as, &err, NULL, "namespaces", &response) != AEROSPIKE_OK) {
+		return false;
+	}
+
+	char* begin = NULL;
+	bool found = false;
+
+	if (as_info_parse_single_response(response, &begin) == AEROSPIKE_OK) {
+		size_t test_len = strlen("test");
+
+		// The names are separated by semicolons.
+		for (const char* item = begin; *item; ) {
+			size_t len = strcspn(item, ";\n");
+
+			if (len > 0 && len < size && (len != test_len || strncmp(item, "test", len) != 0)) {
+				memcpy(name, item, len);
+				name[len] = '\0';
+				found = true;
+				break;
+			}
+
+			item += len;
+
+			if (*item) {
+				item++;
+			}
+		}
+	}
+	cf_free(response);
+	return found;
+}
+
+static as_status
+metrics_put_in_namespace(as_error* err, const char* ns, int64_t key_value)
+{
+	as_key key;
+	as_key_init_int64(&key, ns, "metrics", key_value);
+
+	as_record rec;
+	as_record_init(&rec, 1);
+	as_record_set_int64(&rec, "v", 1);
+
+	as_status status = aerospike_key_put(as, err, NULL, &key, &rec);
+	as_record_destroy(&rec);
+	as_key_destroy(&key);
+	return status;
+}
+
+#define METRICS_MIXED_KEYS 32
+
+// Alternate keys of the "test" namespace and another namespace, so every node sub-batch
+// has keys from both namespaces.
+static void
+metrics_batch_reserve_mixed_reads(as_batch_records* records, const char* other_ns)
+{
+	for (int64_t i = 0; i < METRICS_MIXED_KEYS; i++) {
+		as_batch_read_record* record = as_batch_read_reserve(records);
+		as_key_init_int64(&record->key, "test", "metrics", i);
+		record->read_all_bins = true;
+
+		record = as_batch_read_reserve(records);
+		as_key_init_int64(&record->key, other_ns, "metrics", i);
+		record->read_all_bins = true;
+	}
+}
+
+static as_status
+metrics_put_mixed(as_error* err, const char* other_ns)
+{
+	for (int64_t i = 0; i < METRICS_MIXED_KEYS; i++) {
+		as_status status = metrics_put_in_namespace(err, "test", i);
+
+		if (status != AEROSPIKE_OK) {
+			return status;
+		}
+
+		status = metrics_put_in_namespace(err, other_ns, i);
+
+		if (status != AEROSPIKE_OK) {
+			return status;
+		}
+	}
+	return AEROSPIKE_OK;
+}
+
+typedef struct metrics_namespace_bytes_s {
+	uint64_t bytes_in;
+	uint64_t bytes_out;
+} metrics_namespace_bytes;
+
+typedef struct metrics_mixed_bytes_s {
+	metrics_namespace_bytes test;
+	metrics_namespace_bytes other;
+	// A mixed namespace sub-batch records under the empty namespace.
+	metrics_namespace_bytes empty;
+} metrics_mixed_bytes;
+
+static void
+metrics_add_namespace_bytes(
+	const as_metrics_snapshot* metrics_snapshot, const char* ns, metrics_namespace_bytes* bytes
+	)
+{
+	bytes->bytes_in = 0;
+	bytes->bytes_out = 0;
+
+	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
+		as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
+
+		for (uint32_t j = 0; j < node_snapshot->namespace_count; j++) {
+			as_metrics_namespace_snapshot* namespace_snapshot = &node_snapshot->namespaces[j];
+
+			if (!namespace_snapshot->name || strcmp(namespace_snapshot->name, ns) != 0) {
+				continue;
+			}
+
+			bytes->bytes_in += namespace_snapshot->bytes_in;
+			bytes->bytes_out += namespace_snapshot->bytes_out;
+		}
+	}
+}
+
+static bool
+metrics_read_mixed_bytes(const char* other_ns, metrics_mixed_bytes* bytes)
+{
+	as_error err;
+	as_metrics_snapshot* metrics_snapshot = NULL;
+
+	if (aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot) != AEROSPIKE_OK) {
+		return false;
+	}
+
+	metrics_add_namespace_bytes(metrics_snapshot, "test", &bytes->test);
+	metrics_add_namespace_bytes(metrics_snapshot, other_ns, &bytes->other);
+	metrics_add_namespace_bytes(metrics_snapshot, "", &bytes->empty);
+	as_metrics_snapshot_destroy(metrics_snapshot);
+	return true;
+}
+
+// Each namespace of the batch gets request and response bytes. None go to the empty namespace
+// because every row of the batch is in a namespace.
+static bool
+metrics_mixed_bytes_split(const metrics_mixed_bytes* before, const metrics_mixed_bytes* after)
+{
+	return after->test.bytes_out > before->test.bytes_out &&
+		after->test.bytes_in > before->test.bytes_in &&
+		after->other.bytes_out > before->other.bytes_out &&
+		after->other.bytes_in > before->other.bytes_in &&
+		after->empty.bytes_out == before->empty.bytes_out &&
+		after->empty.bytes_in == before->empty.bytes_in;
+}
+
+TEST(metrics_batch_mixed_namespace_bytes, "a batch across two namespaces records request and response bytes on each namespace")
+{
+	char other_ns[AS_NAMESPACE_MAX_SIZE];
+
+	if (! metrics_other_namespace(other_ns, sizeof(other_ns))) {
+		info("Skip because the server has only one namespace");
+		return;
+	}
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	assert_int_eq(metrics_put_mixed(&err, other_ns), AEROSPIKE_OK);
+
+	metrics_mixed_bytes before;
+	assert_true(metrics_read_mixed_bytes(other_ns, &before));
+
+	as_batch_records records;
+	as_batch_records_inita(&records, METRICS_MIXED_KEYS * 2);
+	metrics_batch_reserve_mixed_reads(&records, other_ns);
+	as_status batch_status = aerospike_batch_read(as, &err, NULL, &records);
+	as_batch_records_destroy(&records);
+
+	metrics_mixed_bytes after;
+	bool bytes_ok = metrics_read_mixed_bytes(other_ns, &after);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(batch_status, AEROSPIKE_OK);
+	assert_true(bytes_ok);
+	assert_true(metrics_mixed_bytes_split(&before, &after));
+}
+
+TEST(metrics_async_batch_mixed_namespace_bytes, "an async batch across two namespaces records request and response bytes on each namespace")
+{
+	if (as_event_loop_size == 0) {
+		info("Skip because no event loops are running");
+		return;
+	}
+
+	char other_ns[AS_NAMESPACE_MAX_SIZE];
+
+	if (! metrics_other_namespace(other_ns, sizeof(other_ns))) {
+		info("Skip because the server has only one namespace");
+		return;
+	}
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	assert_int_eq(metrics_put_mixed(&err, other_ns), AEROSPIKE_OK);
+
+	metrics_mixed_bytes before;
+	assert_true(metrics_read_mixed_bytes(other_ns, &before));
+
+	as_monitor monitor;
+	as_monitor_init(&monitor);
+
+	// The listener destroys records.
+	as_batch_records* records = as_batch_records_create(METRICS_MIXED_KEYS * 2);
+	metrics_batch_reserve_mixed_reads(records, other_ns);
+	as_monitor_begin(&monitor);
+	as_status batch_status = aerospike_batch_read_async(as, &err, NULL, records, metrics_async_batch_listener,
+		&monitor, NULL);
+
+	if (batch_status == AEROSPIKE_OK) {
+		as_monitor_wait(&monitor);
+	}
+	as_monitor_destroy(&monitor);
+
+	metrics_mixed_bytes after;
+	bool bytes_ok = metrics_read_mixed_bytes(other_ns, &after);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(batch_status, AEROSPIKE_OK);
+	assert_true(bytes_ok);
+	assert_true(metrics_mixed_bytes_split(&before, &after));
+}
+
+static bool
+metrics_batch_exists_callback(const as_batch_result* results, uint32_t n, void* udata)
+{
+	return true;
+}
+
+// A key batch sizes and parses its rows separately from a record batch.
+TEST(metrics_batch_keys_mixed_namespace_bytes, "a key batch across two namespaces records request and response bytes on each namespace")
+{
+	char other_ns[AS_NAMESPACE_MAX_SIZE];
+
+	if (! metrics_other_namespace(other_ns, sizeof(other_ns))) {
+		info("Skip because the server has only one namespace");
+		return;
+	}
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	assert_int_eq(metrics_put_mixed(&err, other_ns), AEROSPIKE_OK);
+
+	metrics_mixed_bytes before;
+	assert_true(metrics_read_mixed_bytes(other_ns, &before));
+
+	as_batch batch;
+	as_batch_inita(&batch, METRICS_MIXED_KEYS * 2);
+
+	for (uint32_t i = 0; i < METRICS_MIXED_KEYS; i++) {
+		as_key_init_int64(as_batch_keyat(&batch, i * 2), "test", "metrics", i);
+		as_key_init_int64(as_batch_keyat(&batch, i * 2 + 1), other_ns, "metrics", i);
+	}
+
+	as_status batch_status = aerospike_batch_exists(as, &err, NULL, &batch, metrics_batch_exists_callback, NULL);
+	as_batch_destroy(&batch);
+
+	metrics_mixed_bytes after;
+	bool bytes_ok = metrics_read_mixed_bytes(other_ns, &after);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(batch_status, AEROSPIKE_OK);
+	assert_true(bytes_ok);
+	assert_true(metrics_mixed_bytes_split(&before, &after));
+}
+
 #define METRICS_SAMPLER_CALLS 8
 
 TEST(metrics_scan_query_sample_once, "scan and query node commands reuse the user-call sampler decision")
@@ -3184,6 +3506,10 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_async_batch_single_key);
 	suite_add(metrics_batch_cluster_latency);
 	suite_add(metrics_async_batch_cluster_latency);
+	suite_add(metrics_batch_ns_bytes_share);
+	suite_add(metrics_batch_mixed_namespace_bytes);
+	suite_add(metrics_async_batch_mixed_namespace_bytes);
+	suite_add(metrics_batch_keys_mixed_namespace_bytes);
 	suite_add(metrics_scan_query_sample_once);
 	suite_add(metrics_async_scan_query_sample_once);
 	suite_add(metrics_dynamic_config_export);

@@ -59,6 +59,8 @@ static pthread_mutex_t as_event_lock = PTHREAD_MUTEX_INITIALIZER;
 
 as_status aerospike_library_init(as_error* err);
 int as_batch_retry_async(as_event_command* cmd, bool timeout);
+bool as_batch_async_add_ns_bytes(as_event_command* cmd);
+void as_batch_async_ns_bytes_begin_attempt(as_event_command* cmd);
 void aerospike_destroy_internal(aerospike* as);
 static void as_event_recover_abort(as_event_command* cmd);
 static bool as_event_recover_connection(as_event_command* cmd);
@@ -663,6 +665,7 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 	cmd->metrics = NULL;
 	cmd->bytes_in = 0;
 	cmd->bytes_out = 0;
+	as_batch_async_ns_bytes_begin_attempt(cmd);
 
 	if (cmd->partition) {
 		// If in retry, need to release node from prior attempt.
@@ -1012,15 +1015,27 @@ as_event_total_timeout(as_event_command* cmd)
 	as_event_error_callback(cmd, &err);
 }
 
+static inline void
+as_event_add_bytes(as_event_command* cmd)
+{
+	if (!cmd->metrics) {
+		return;
+	}
+
+	// A batch whose keys are in more than one namespace splits its bytes between them.
+	if (cmd->type == AS_ASYNC_TYPE_BATCH && as_batch_async_add_ns_bytes(cmd)) {
+		return;
+	}
+
+	as_node_add_bytes_out(cmd->metrics, cmd->bytes_out);
+	as_node_add_bytes_in(cmd->metrics, cmd->bytes_in);
+}
+
 bool
 as_event_socket_retry(as_event_command* cmd)
 {
 	as_event_add_conn_failure(cmd);
-
-	if (cmd->metrics) {
-		as_node_add_bytes_out(cmd->metrics, cmd->bytes_out);
-		as_node_add_bytes_in(cmd->metrics, cmd->bytes_in);
-	}
+	as_event_add_bytes(cmd);
 
 	if (cmd->pipe_listener) {
 		return false;
@@ -1167,9 +1182,7 @@ void
 as_event_response_complete(as_event_command* cmd)
 {
 	if (cmd->metrics) {
-		as_node_add_bytes_out(cmd->metrics, cmd->bytes_out);
-		as_node_add_bytes_in(cmd->metrics, cmd->bytes_in);
-
+		as_event_add_bytes(cmd);
 		as_event_add_success_latency(cmd);
 	}
 
@@ -1588,11 +1601,7 @@ as_event_response_error(as_event_command* cmd, as_error* err)
 	// Release resources, make callback and free command.
 	as_event_timer_stop(cmd);
 	as_event_stop_watcher(cmd, cmd->conn);
-
-	if (cmd->metrics) {
-		as_node_add_bytes_out(cmd->metrics, cmd->bytes_out);
-		as_node_add_bytes_in(cmd->metrics, cmd->bytes_in);
-	}
+	as_event_add_bytes(cmd);
 
 	as_async_conn_pool* pool = &cmd->node->async_conn_pools[cmd->event_loop->index];
 
@@ -1900,6 +1909,8 @@ as_event_command_free(as_event_command* cmd)
 	if (cmd->node) {
 		as_node_release(cmd->node);
 	}
+
+	as_batch_async_ns_bytes_destroy(cmd);
 
 	if (cmd->flags & AS_ASYNC_FLAGS_FREE_BUF) {
 		cf_free(cmd->buf);

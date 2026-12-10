@@ -67,6 +67,7 @@ as_latency_gc_init(as_cluster* cluster, as_latency** slot, const as_metrics_poli
 		for (uint8_t k = 0; k < latency->size; k++) {
 			as_store_uint64(&latency->buckets[k], 0);
 		}
+		as_store_uint64(&latency->sum, 0);
 		return;
 	}
 
@@ -109,6 +110,7 @@ as_latency_add(as_latency* latency, uint64_t elapsed_nanos)
 
 	uint8_t index = latency_bucket_index(latency, elapsed);
 	as_incr_uint64(&latency->buckets[index]);
+	as_add_uint64(&latency->sum, (int64_t)elapsed);
 
 	as_latency_release(latency);
 }

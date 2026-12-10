@@ -744,6 +744,7 @@ as_metrics_copy_latency(as_metrics_latency_snapshot* dst, as_latency* latency, u
 		dst->buckets = buckets;
 		dst->bucket_count = size;
 	}
+	dst->sum = as_load_uint64(&latency->sum);
 	as_latency_release(latency);
 }
 
@@ -1142,7 +1143,7 @@ as_metrics_snapshot_clone_nodes_departed(const as_cluster* cluster, as_metrics_s
 }
 
 // Buckets from a different histogram layout cannot be added, so the newer
-// final keeps its own. Copies src buckets when dst has none.
+// final keeps its own. Copies src buckets and sum when dst has no buckets.
 static void
 as_metrics_add_latency_buckets(
 	as_metrics_latency_snapshot* dst, const as_metrics_latency_snapshot* src
@@ -1155,6 +1156,7 @@ as_metrics_add_latency_buckets(
 	if (!dst->buckets) {
 		dst->buckets = as_metrics_clone_latency_buckets(src);
 		dst->bucket_count = src->bucket_count;
+		dst->sum = src->sum;
 		return;
 	}
 
@@ -1165,6 +1167,7 @@ as_metrics_add_latency_buckets(
 	for (uint8_t k = 0; k < dst->bucket_count; k++) {
 		dst->buckets[k] += src->buckets[k];
 	}
+	dst->sum += src->sum;
 }
 
 static void

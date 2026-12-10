@@ -60,6 +60,12 @@ typedef struct as_latency_s {
 	uint8_t shift;
 	uint8_t size;
 	as_metrics_latency_unit unit;
+
+	/**
+	 * Sum of the recorded samples, in the histogram unit. See
+	 * as_metrics_latency_snapshot.
+	 */
+	uint64_t sum;
 	uint64_t buckets[];
 } as_latency;
 

@@ -676,6 +676,23 @@ metrics_identity_ok(const as_metrics_snapshot* metrics_snapshot)
 	return metrics_snapshot->nodes_departed_count == 0 && metrics_snapshot->nodes_departed == NULL;
 }
 
+// Each recorded sample is at least one unit because elapsed time rounds up, so the
+// sum is zero without samples and at least the number of samples otherwise.
+static bool
+metrics_latency_sum_ok(const as_metrics_latency_snapshot* latency_snapshot)
+{
+	uint64_t total = 0;
+
+	for (uint8_t k = 0; k < latency_snapshot->bucket_count; k++) {
+		total += latency_snapshot->buckets[k];
+	}
+
+	if (total == 0) {
+		return latency_snapshot->sum == 0;
+	}
+	return latency_snapshot->sum >= total;
+}
+
 static const as_metrics_node_snapshot*
 metrics_find_node(const as_metrics_snapshot* metrics_snapshot, const char* name)
 {
@@ -1136,6 +1153,47 @@ TEST(metrics_operational_namespace_latency, "operational metrics copy namespace 
 
 	metrics_disable();
 	as_metrics_policy_destroy(&policy);
+}
+
+TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	assert_int_eq(metrics_put(&err, "metrics-sum-1"), AEROSPIKE_OK);
+	assert_int_eq(metrics_put(&err, "metrics-sum-2"), AEROSPIKE_OK);
+
+	as_metrics_snapshot* metrics_snapshot = NULL;
+	assert_int_eq(aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot), AEROSPIKE_OK);
+	metrics_disable();
+
+	const as_metrics_latency_snapshot* command_write =
+		&metrics_snapshot->command_latencies[AS_LATENCY_TYPE_WRITE];
+	bool command_ok = metrics_latency_sum_ok(command_write) && command_write->sum >= 2;
+	bool namespace_ok = true;
+	uint64_t namespace_write_sum = 0;
+
+	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
+		const as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
+
+		for (uint32_t j = 0; j < node_snapshot->namespace_count; j++) {
+			const as_metrics_namespace_snapshot* ns = &node_snapshot->namespaces[j];
+
+			for (uint8_t k = 0; k < AS_LATENCY_TYPE_MAX; k++) {
+				namespace_ok = namespace_ok && metrics_latency_sum_ok(&ns->latencies[k]);
+			}
+			namespace_write_sum += ns->latencies[AS_LATENCY_TYPE_WRITE].sum;
+		}
+	}
+	as_metrics_snapshot_destroy(metrics_snapshot);
+	as_metrics_policy_destroy(&policy);
+
+	assert_true(command_ok);
+	assert_true(namespace_ok);
+	assert_true(namespace_write_sum >= 2);
 }
 
 TEST(metrics_rejoin_leaves_nodes_departed, "a node that rejoins before export leaves nodes_departed and keeps its counters")
@@ -3670,6 +3728,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_export_interval);
 	suite_add(metrics_enable_leaves_operational_off);
 	suite_add(metrics_operational_namespace_latency);
+	suite_add(metrics_latency_sum);
 	suite_add(metrics_rejoin_leaves_nodes_departed);
 	suite_add(metrics_departed_per_exporter);
 	suite_add(metrics_disable_exports_operational_latencies);

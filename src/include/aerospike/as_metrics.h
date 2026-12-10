@@ -118,14 +118,22 @@ typedef struct as_metrics_latency_snapshot_s {
 	 * Heap copy of bucket totals. Owned by the snapshot.
 	 */
 	uint64_t* buckets;
+
+	/**
+	 * Sum of all recorded samples, in the histogram unit. See
+	 * as_metrics_snapshot.latency_unit.
+	 */
+	uint64_t sum;
 } as_metrics_latency_snapshot;
 
 /**
  * Per-namespace counters and histograms copied into a metrics snapshot.
  * Present only when operational metrics are enabled.
- * These counters are the sampled terminal-failure series. They are not
- * `as_node_stats.error_count`, `timeout_count`, or `key_busy_count`, which
- * still count each failed attempt. See as_node_stats.
+ * Each failed attempt of a sampled command increments one of errors,
+ * client_timeouts, server_timeouts, key_busy, record_too_big, or
+ * device_overload, including an attempt that a later retry recovers. These are
+ * not `as_node_stats.error_count`, `timeout_count`, or `key_busy_count`, which
+ * count failed attempts of every command without the split. See as_node_stats.
  */
 typedef struct as_metrics_namespace_snapshot_s {
 	/**

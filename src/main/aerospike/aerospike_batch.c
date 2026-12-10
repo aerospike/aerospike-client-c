@@ -381,7 +381,7 @@ as_batch_ns_bytes_share(uint64_t total, uint64_t cumulative, uint64_t sum)
 // Add the request and response bytes of one attempt of a node command to the namespaces of its
 // rows. Each namespace gets the share of the total that its rows have of all rows, so the
 // namespaces add up to the total even when the command was compressed or has framing bytes.
-// Bytes with no row, such as a failed attempt that got no response row, go to metrics, which are
+// Bytes with no row, such as a response that has only its last message, go to metrics, which are
 // the metrics of the command's own namespace. The response bytes of the tally are consumed. See
 // as_batch_ns_bytes_clear_in().
 static void
@@ -930,6 +930,18 @@ as_batch_add_ns_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, ui
 
 	as_batch_ns_bytes_record(cmd->cluster, node, metrics, task->ns_bytes, cmd->buf_size, bytes_in);
 	return true;
+}
+
+// Forget the response rows of the previous attempt of a sync node command. Only a successful
+// attempt is recorded by as_batch_add_ns_bytes().
+void
+as_batch_ns_bytes_begin_attempt(as_command* cmd)
+{
+	as_batch_task* task = cmd->udata;
+
+	if (task->ns_bytes) {
+		as_batch_ns_bytes_clear_in(task->ns_bytes);
+	}
 }
 
 // Async version of as_batch_add_ns_bytes().

@@ -94,6 +94,9 @@ as_batch_retry(as_command* cmd, as_error* err);
 bool
 as_batch_add_ns_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, uint64_t bytes_in);
 
+void
+as_batch_ns_bytes_begin_attempt(as_command* cmd);
+
 size_t
 as_command_user_key_size(const as_key* key)
 {
@@ -876,6 +879,10 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 		cmd->sent++;
 
 		uint64_t bytes_in = 0;
+
+		if (cmd->flags & AS_COMMAND_FLAGS_BATCH) {
+			as_batch_ns_bytes_begin_attempt(cmd);
+		}
 
 		// Parse results returned by server.
 		if (ctx.is_single) {

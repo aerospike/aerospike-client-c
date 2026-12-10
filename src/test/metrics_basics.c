@@ -2788,8 +2788,6 @@ typedef struct metrics_namespace_bytes_s {
 typedef struct metrics_mixed_bytes_s {
 	metrics_namespace_bytes test;
 	metrics_namespace_bytes other;
-	// A mixed namespace sub-batch records under the empty namespace.
-	metrics_namespace_bytes empty;
 } metrics_mixed_bytes;
 
 static void
@@ -2828,22 +2826,20 @@ metrics_read_mixed_bytes(const char* other_ns, metrics_mixed_bytes* bytes)
 
 	metrics_add_namespace_bytes(metrics_snapshot, "test", &bytes->test);
 	metrics_add_namespace_bytes(metrics_snapshot, other_ns, &bytes->other);
-	metrics_add_namespace_bytes(metrics_snapshot, "", &bytes->empty);
 	as_metrics_snapshot_destroy(metrics_snapshot);
 	return true;
 }
 
-// Each namespace of the batch gets request and response bytes. None go to the empty namespace
-// because every row of the batch is in a namespace.
+// Each namespace of the batch gets request and response bytes. Before the split, a mixed
+// namespace sub-batch recorded all of them under the empty namespace. That namespace is not
+// checked, because the tend thread's info requests also record bytes under it.
 static bool
 metrics_mixed_bytes_split(const metrics_mixed_bytes* before, const metrics_mixed_bytes* after)
 {
 	return after->test.bytes_out > before->test.bytes_out &&
 		after->test.bytes_in > before->test.bytes_in &&
 		after->other.bytes_out > before->other.bytes_out &&
-		after->other.bytes_in > before->other.bytes_in &&
-		after->empty.bytes_out == before->empty.bytes_out &&
-		after->empty.bytes_in == before->empty.bytes_in;
+		after->other.bytes_in > before->other.bytes_in;
 }
 
 TEST(metrics_batch_mixed_namespace_bytes, "a batch across two namespaces records request and response bytes on each namespace")

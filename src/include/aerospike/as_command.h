@@ -882,6 +882,15 @@ as_command_parse_key(uint8_t* p, uint32_t n_fields, as_key* key, uint64_t* bval)
 
 /**
  * @private
+ * Return the share of total that rows of cumulative bytes have of rows of sum bytes. A node
+ * command whose keys are in more than one namespace uses it to split its bytes between the
+ * namespaces. Defined in aerospike_batch.c. Exported for the Windows test link.
+ */
+AS_EXTERN uint64_t
+as_batch_ns_bytes_share(uint64_t total, uint64_t cumulative, uint64_t sum);
+
+/**
+ * @private
  * Return random task id if not specified.
  */
 static inline uint64_t

@@ -93,7 +93,7 @@ static value, not to the code value.
 | `static` | None: the code registration is destroyed and the default static provider over the configured seeds is used, the same as registering nothing. |
 | `dns` | The built-in DNS provider built from the `dns` block, as `as_config_set_dns_seed_provider()` would. |
 | `aws-tags` | The built-in AWS EC2 provider built from the `aws` block, as `as_config_set_aws_seed_provider()` would. |
-| a registered name | The provider returned by the factory registered under that name with `as_config_register_seed_provider()`, called with the block's other keys as options; see [Registered providers and translators](#registered-providers-and-translators). |
+| a registered name | The provider returned by the factory registered under that name with `as_config_register_seed_provider()` or `as_config_register_binding_seed_provider()` (a binding provider), called with the block's other keys as options; see [Registered providers and translators](#registered-providers-and-translators). |
 
 A provider from the file replaces, and destroys, a provider registered in code before
 `aerospike_init()` or `aerospike_new()`, and logs at warning level:
@@ -110,9 +110,10 @@ For what each merge policy and execution mode does, see
 The integers are not range checked in the file. They are checked by `aerospike_connect()`,
 whether they came from the file or from code, and only when the provider needs periodic
 refresh (`dns`, `aws-tags`, or a code provider whose `needs_periodic_refresh` returns true).
-A binding provider (`as_config_set_binding_seed_provider()`, code only) needs `execution_mode:
-thread` and a `refresh_timeout_ms` above 0 even when it is not periodic. `aerospike_connect()`
-then fails with `AEROSPIKE_ERR_PARAM` and one of these messages:
+A binding provider (`as_config_set_binding_seed_provider()`, or a name registered with
+`as_config_register_binding_seed_provider()`) needs `execution_mode: thread` and a
+`refresh_timeout_ms` above 0 even when it is not periodic. `aerospike_connect()` then fails with
+`AEROSPIKE_ERR_PARAM` and one of these messages:
 
 | Rule | Message |
 | --- | --- |
@@ -123,6 +124,7 @@ then fails with `AEROSPIKE_ERR_PARAM` and one of these messages:
 | In `thread`, `refresh_timeout_ms` must be above 0 (also for a non-periodic binding provider) | `Invalid discovery refresh_timeout_ms 0: must be > 0` |
 | In `tend`, the `dns` `timeout_ms` must not exceed `tend_refresh_deadline_ms` | `DNS seed provider timeout_ms 150 exceeds discovery tend_refresh_deadline_ms 100. Lower timeout_ms or use execution_mode thread` |
 | In `thread`, the `dns` or `aws` `timeout_ms` must not exceed `refresh_timeout_ms` | `AWS EC2 seed provider timeout_ms 15000 exceeds discovery refresh_timeout_ms 10000. Lower timeout_ms or raise refresh_timeout_ms` |
+| The same rules apply to the default `timeout_ms` of 0, which is 2000 ms in `thread` and 80 ms in `tend`; the message then marks the default and advises setting it | `DNS seed provider timeout_ms 80 (tend-mode default) exceeds discovery tend_refresh_deadline_ms 79. Set timeout_ms or use execution_mode thread` |
 
 These rules also apply when the provider comes from code and only `execution_mode` comes from
 the file: an `aws-tags` provider registered in code with `execution_mode: tend` in the file is
@@ -138,16 +140,20 @@ name in `names` and returns the addresses as seed hosts. The keys map onto
 | Key | Type | Values | Default |
 | --- | --- | --- | --- |
 | `names` | list of string | one or more DNS names, no duplicates (compared case-insensitively, trailing dot optional), queried as absolute names | required |
-| `record_type` | string | `a` (A and AAAA records), `srv` (SRV records) | `a` |
+| `record_type` | string | `a` (A and AAAA records) or `srv` (SRV records), in any case (`A`, `SRV`, `Srv`) | `a` |
 | `port` | int | 1 to 65535: port set on hosts resolved from A and AAAA records; ignored for `srv`, which uses each record's port | `3000` |
 | `tls_name` | string | TLS name set on every returned host | none (the configured-seed default) |
-| `timeout_ms` | int | at least 1: total milliseconds of one refresh, across every name, record type, SRV target and resolver | `80` |
+| `timeout_ms` | int | at least 1: total milliseconds of one refresh, across every name, record type, SRV target and resolver | `2000` in thread mode, `80` in tend mode |
 | `servers` | list of string | resolver addresses, `ip[:port]`, with an IPv6 address in brackets when a port is given (`"[2001:db8::1]:53"`), tried in order | the system resolvers: the `nameserver` entries of `/etc/resolv.conf`, or the DNS servers of the active network adapters on Windows, read once when the provider is built |
 
 `timeout_ms` must not exceed `tend_refresh_deadline_ms` in `tend` mode, or `refresh_timeout_ms`
-in `thread` mode (checked at connect, see above). With the default tend deadline of 100 ms only
-a local resolver answers reliably in time; in `thread` mode, the default, the 10000 ms
-`refresh_timeout_ms` leaves room for any resolver.
+in `thread` mode (checked at connect, see above). Without the key the mode default applies, so in
+`thread` mode a `refresh_timeout_ms` below 2000 fails `aerospike_connect()` unless `timeout_ms`
+is set. With the default tend deadline of 100 ms only a local resolver answers reliably in time;
+in `thread` mode, the default, the 10000 ms `refresh_timeout_ms` leaves room for any resolver.
+In `thread` mode with the default, an unresponsive resolver makes the first refresh of
+`aerospike_connect()` take up to about 2000 ms before the client falls back to the configured
+seeds, and `aerospike_close()` can wait as long for a refresh in flight.
 
 Every returned host is a numeric IP address. When some names resolve, their hosts are returned
 and each failed name is logged at warning level. When no name yields a host, the refresh fails
@@ -175,6 +181,9 @@ region; it does not discover Aerospike Cloud clusters. The keys map onto
 | `timeout_ms` | int | at least 1: total milliseconds of one refresh, credentials and every page included | `5000` |
 | `init_timeout_ms` | int | at least 1. Validated, logged at info and ignored: the first refresh is bounded by `refresh_timeout_ms` | ignored |
 | `endpoint` | string | EC2 endpoint URL, `http` or `https`, such as a VPC interface endpoint | `https://ec2.<region>.amazonaws.com` (`.com.cn` for `cn-*` regions) |
+
+With no configured seed, an empty result at initialization (no running instance matches the
+filters) fails `aerospike_connect()` with `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED`.
 
 `aws-tags` runs in `thread` mode only. With `execution_mode: tend`, `aerospike_connect()` fails
 before any request is sent (see above). `timeout_ms` must not exceed `refresh_timeout_ms`.
@@ -217,7 +226,7 @@ balancer; see [Deployment limits](discovery-plugin-guide.md#deployment-limits-aw
 | Value | Behaviour |
 | --- | --- |
 | `pass_through` (default) | Connect to the advertised endpoint unchanged. |
-| `strict` | Drop the endpoint. A peer left without an endpoint is not added: the miss is logged at warning level as an `AEROSPIKE_ERR_TRANSLATION_MISS` (-25) message and the peer is retried on every tend. |
+| `strict` | Drop the endpoint. A peer left without an endpoint is not added: the miss is logged at warning level as an `AEROSPIKE_ERR_TRANSLATION_MISS` (-25) message and the peer is retried on every tend. A seed whose own advertised addresses all miss is not used: the miss is logged at warning level as `Seed <host> <port> failed: ...` and the next seed is tried; `aerospike_connect()` fails with -25 only when no seed is left and `fail_if_not_connected` is true. |
 
 `port_map` keys and values: an IPv6 host is written in brackets, and a bracketed key must be
 quoted, because `[` starts a YAML flow sequence: `"[2001:db8::1]:3000": "lb.example.com:30001"`.
@@ -266,10 +275,19 @@ static:
   (`merge_policy`, `execution_mode`, the discovery integers, `on_miss`) are applied to the client
   as usual and passed in the options too.
 - **When the factory runs.** Once, while the file is loaded, on the thread that calls
-  `aerospike_init()` or `aerospike_new()`. A sync `aerospike_close()` destroys the instance and
+  `aerospike_init()` or `aerospike_new()` (a binding factory in `tend` mode is the exception,
+  below). A sync `aerospike_close()` destroys the instance and
   `aerospike_connect()` calls the factory again with the same options. The `static` section is
   not reloaded, so the factory is not called again when the file changes; changed options need a
   new client.
+- **Binding providers.** A provider implemented by a language binding (Python, Node.js) is
+  registered with `as_config_register_binding_seed_provider()` under a name from the same set.
+  The file selects it as any registered name, and the instance follows the binding rules of the
+  [plugin guide](discovery-plugin-guide.md#language-bindings): every call runs on the discovery
+  thread, bounded by `refresh_timeout_ms`. With `execution_mode: tend` the file is still accepted
+  and its other keys apply, but the factory is not called: `aerospike_connect()` fails with
+  `Binding seed provider requires thread execution mode`. After the mode is set to `thread` in
+  code, connect calls the factory, so a factory error shows there and not at init.
 - **Option errors.** A value the client cannot type (below) makes the file invalid only under a
   registered name, and the error names its full path:
   `Invalid static.client.discovery.x.a[1].b: 'z' is not a valid !!int`. With a built-in provider
@@ -360,7 +378,8 @@ registrations set in code. Code registrations are not destroyed.
 - An unknown enum value, for example
   `Invalid static.client.discovery.execution_mode: background. valid values: thread, tend`. The
   same applies to `provider`, `merge_policy`, `dns.record_type`, `aws.address_field`,
-  `translation.provider` and `translation.on_miss`.
+  `translation.provider` and `translation.on_miss`. Enum values are matched case-sensitively,
+  except `dns.record_type`.
 - A known key with a value of the wrong kind, for example `discovery: static`, `ip_map: 10.0.0.1`
   or `dns.port: [1]`: `Invalid static.client.discovery: expected a map, not a scalar`. A list
   element or map value that is not a scalar, and a filter that is not a map, are reported the
@@ -389,7 +408,8 @@ registrations set in code. Code registrations are not destroyed.
 - With a registered name: a factory that fails
   (`Invalid static.client.discovery.provider: consul. factory failed: <message>`) or returns an
   invalid table (`... factory returned an invalid provider`, or `translator`), and an option
-  value the client cannot type (see [Option values](#option-values)).
+  value the client cannot type (see [Option values](#option-values)). A binding factory is not
+  called in `tend` mode, so its errors show at `aerospike_connect()` instead.
 
 Example error:
 

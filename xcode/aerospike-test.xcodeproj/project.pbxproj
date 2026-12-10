@@ -31,6 +31,9 @@
 		BF8123042F10000800000001 /* discovery_aws_stub.c in Sources */ = {isa = PBXBuildFile; fileRef = BF8123042F10000800000002 /* discovery_aws_stub.c */; };
 		BF8123042F10000A00000001 /* discovery_config_file.c in Sources */ = {isa = PBXBuildFile; fileRef = BF8123042F10000A00000002 /* discovery_config_file.c */; };
 		BF998A25307821E2004E6915 /* metrics_basics.c in Sources */ = {isa = PBXBuildFile; fileRef = BF998A24307821E2004E6915 /* metrics_basics.c */; };
+		BFA5A5B530ACDCD4001AC5FB /* query_topk.c in Sources */ = {isa = PBXBuildFile; fileRef = BFA5A5B430ACDCD4001AC5FB /* query_topk.c */; };
+		BFA5A5B930ACDE00001AC5FB /* query_guardrails.c in Sources */ = {isa = PBXBuildFile; fileRef = BFA5A5B830ACDE00001AC5FB /* query_guardrails.c */; };
+		BFA5A5B730ACDD19001AC5FB /* vector.c in Sources */ = {isa = PBXBuildFile; fileRef = BFA5A5B630ACDD19001AC5FB /* vector.c */; };
 		BFB5EBE522BC26B400CE6E43 /* bit.c in Sources */ = {isa = PBXBuildFile; fileRef = BFB5EBE422BC26B400CE6E43 /* bit.c */; };
 		BFB8A5E21D0F4DB4007B4E22 /* map_index.c in Sources */ = {isa = PBXBuildFile; fileRef = BFB8A5E11D0F4DB4007B4E22 /* map_index.c */; };
 		BFC25E551E4E80D600FD7756 /* libcrypto.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = BFC25E541E4E80D600FD7756 /* libcrypto.dylib */; };
@@ -67,6 +70,10 @@
 		BFC65C611C9227860079DF5A /* query_geospatial.c in Sources */ = {isa = PBXBuildFile; fileRef = BFC65C601C9227860079DF5A /* query_geospatial.c */; };
 		BFCBC2E32FD08CE5001FA365 /* shm_second_client.c in Sources */ = {isa = PBXBuildFile; fileRef = BFCBC2E22FD08CE5001FA365 /* shm_second_client.c */; };
 		BFCF5E9C302383C9004A0E7A /* config_basics.c in Sources */ = {isa = PBXBuildFile; fileRef = BFCF5E9B302383C9004A0E7A /* config_basics.c */; };
+		BF8123042F10000C00000001 /* tls_setup.c in Sources */ = {isa = PBXBuildFile; fileRef = BF8123042F10000C00000002 /* tls_setup.c */; };
+		BF8123042F10000D00000001 /* tls_node.c in Sources */ = {isa = PBXBuildFile; fileRef = BF8123042F10000D00000002 /* tls_node.c */; };
+		BF8123042F10000F00000001 /* tls_r17.c in Sources */ = {isa = PBXBuildFile; fileRef = BF8123042F10000F00000002 /* tls_r17.c */; };
+		BF8123042F10001000000001 /* tls_version.c in Sources */ = {isa = PBXBuildFile; fileRef = BF8123042F10001000000002 /* tls_version.c */; };
 		BFD74AE11CFE699800D79E15 /* map_basics_async.c in Sources */ = {isa = PBXBuildFile; fileRef = BFD74AE01CFE699800D79E15 /* map_basics_async.c */; };
 		BFD74AE61CFE6E4B00D79E15 /* map_udf.c in Sources */ = {isa = PBXBuildFile; fileRef = BFD74AE51CFE6E4B00D79E15 /* map_udf.c */; };
 		BFD8C86F18D7E3A300CB8B6D /* libaerospike.a in Frameworks */ = {isa = PBXBuildFile; fileRef = BFD8C86C18D7E37800CB8B6D /* libaerospike.a */; };
@@ -134,6 +141,9 @@
 		BF8123042F10000900000002 /* discovery_aws_stub.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = discovery_aws_stub.h; path = ../src/test/discovery_aws_stub.h; sourceTree = SOURCE_ROOT; };
 		BF8123042F10000A00000002 /* discovery_config_file.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = discovery_config_file.c; path = ../src/test/discovery_config_file.c; sourceTree = SOURCE_ROOT; };
 		BF998A24307821E2004E6915 /* metrics_basics.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = metrics_basics.c; path = ../src/test/metrics_basics.c; sourceTree = SOURCE_ROOT; };
+		BFA5A5B430ACDCD4001AC5FB /* query_topk.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = query_topk.c; path = ../src/test/aerospike_query/query_topk.c; sourceTree = SOURCE_ROOT; };
+		BFA5A5B830ACDE00001AC5FB /* query_guardrails.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = query_guardrails.c; path = ../src/test/aerospike_query/query_guardrails.c; sourceTree = SOURCE_ROOT; };
+		BFA5A5B630ACDD19001AC5FB /* vector.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = vector.c; path = ../src/test/vector.c; sourceTree = SOURCE_ROOT; };
 		BFB5EBE422BC26B400CE6E43 /* bit.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = bit.c; path = ../src/test/aerospike_bit/bit.c; sourceTree = "<group>"; };
 		BFB7BC6E18CAA88000F0D4A0 /* aerospike-test */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "aerospike-test"; sourceTree = BUILT_PRODUCTS_DIR; };
 		BFB8A5E11D0F4DB4007B4E22 /* map_index.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = map_index.c; path = ../src/test/aerospike_map/map_index.c; sourceTree = "<group>"; };
@@ -190,6 +200,11 @@
 		BFC65C601C9227860079DF5A /* query_geospatial.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = query_geospatial.c; path = ../src/test/aerospike_geo/query_geospatial.c; sourceTree = "<group>"; };
 		BFCBC2E22FD08CE5001FA365 /* shm_second_client.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = shm_second_client.c; path = ../src/test/aerospike_shm/shm_second_client.c; sourceTree = SOURCE_ROOT; };
 		BFCF5E9B302383C9004A0E7A /* config_basics.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = config_basics.c; path = ../src/test/config_basics.c; sourceTree = "<group>"; };
+		BF8123042F10000C00000002 /* tls_setup.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = tls_setup.c; path = ../src/test/tls_setup.c; sourceTree = SOURCE_ROOT; };
+		BF8123042F10000D00000002 /* tls_node.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = tls_node.c; path = ../src/test/tls_node.c; sourceTree = SOURCE_ROOT; };
+		BF8123042F10000E00000002 /* tls_node.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = tls_node.h; path = ../src/test/tls_node.h; sourceTree = SOURCE_ROOT; };
+		BF8123042F10000F00000002 /* tls_r17.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = tls_r17.c; path = ../src/test/tls_r17.c; sourceTree = SOURCE_ROOT; };
+		BF8123042F10001000000002 /* tls_version.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = tls_version.c; path = ../src/test/tls_version.c; sourceTree = SOURCE_ROOT; };
 		BFD74AE01CFE699800D79E15 /* map_basics_async.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = map_basics_async.c; path = ../src/test/aerospike_map/map_basics_async.c; sourceTree = "<group>"; };
 		BFD74AE51CFE6E4B00D79E15 /* map_udf.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = map_udf.c; path = ../src/test/aerospike_map/map_udf.c; sourceTree = "<group>"; };
 		BFED8ED11F704B0B000BCBBE /* index_util.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = index_util.c; path = ../src/test/util/index_util.c; sourceTree = "<group>"; };
@@ -304,6 +319,11 @@
 				BF8123042F10000A00000002 /* discovery_config_file.c */,
 				BF998A24307821E2004E6915 /* metrics_basics.c */,
 				BFCF5E9B302383C9004A0E7A /* config_basics.c */,
+				BF8123042F10000C00000002 /* tls_setup.c */,
+				BF8123042F10000D00000002 /* tls_node.c */,
+				BF8123042F10000E00000002 /* tls_node.h */,
+				BF8123042F10000F00000002 /* tls_r17.c */,
+				BF8123042F10001000000002 /* tls_version.c */,
 				BFC65BFD1C92250B0079DF5A /* aerospike_test.h */,
 				BF7EBCC625D4B20800D5DFE9 /* exp_operate.c */,
 				BF5FDD6B2C937420000CACBB /* transaction.c */,
@@ -311,6 +331,7 @@
 				BF65C9C9252D33400026D9E2 /* filter_exp.c */,
 				BFC65C011C92250B0079DF5A /* test.c */,
 				BFC65C021C92250B0079DF5A /* test.h */,
+				BFA5A5B630ACDD19001AC5FB /* vector.c */,
 			);
 			name = src;
 			sourceTree = "<group>";
@@ -390,6 +411,8 @@
 				BFC65C3C1C9226C90079DF5A /* query_async.c */,
 				BFC65C3D1C9226C90079DF5A /* query_background.c */,
 				BFC65C3E1C9226C90079DF5A /* query_foreach.c */,
+				BFA5A5B830ACDE00001AC5FB /* query_guardrails.c */,
+				BFA5A5B430ACDCD4001AC5FB /* query_topk.c */,
 			);
 			name = aerospike_query;
 			sourceTree = "<group>";
@@ -561,6 +584,7 @@
 				BFC65C411C9226C90079DF5A /* query_foreach.c in Sources */,
 				BF3F7D47259BDD2B0092D808 /* map_sort.c in Sources */,
 				BFC65C1D1C9225AB0079DF5A /* udf.c in Sources */,
+				BFA5A5B730ACDD19001AC5FB /* vector.c in Sources */,
 				BF8123032F00000200000001 /* string.c in Sources */,
 				BFF344C81CEA8FD200FD1976 /* map_basics.c in Sources */,
 				BFC65C0A1C92256A0079DF5A /* batch.c in Sources */,
@@ -578,6 +602,10 @@
 				BF998A25307821E2004E6915 /* metrics_basics.c in Sources */,
 				BFC65C1C1C9225AB0079DF5A /* test_aerospike.c in Sources */,
 				BFCF5E9C302383C9004A0E7A /* config_basics.c in Sources */,
+				BF8123042F10000C00000001 /* tls_setup.c in Sources */,
+				BF8123042F10000D00000001 /* tls_node.c in Sources */,
+				BF8123042F10000F00000001 /* tls_r17.c in Sources */,
+				BF8123042F10001000000001 /* tls_version.c in Sources */,
 				BFC65C051C92250B0079DF5A /* test.c in Sources */,
 				BFC65C091C92256A0079DF5A /* batch_async.c in Sources */,
 				BFD74AE11CFE699800D79E15 /* map_basics_async.c in Sources */,
@@ -592,6 +620,8 @@
 				BF6927792FD37C2300CD9453 /* error_detail.c in Sources */,
 				BF69277A2FD37C2300CD9453 /* error_detail_integration.c in Sources */,
 				BFC65C571C9227260079DF5A /* key_operate.c in Sources */,
+				BFA5A5B530ACDCD4001AC5FB /* query_topk.c in Sources */,
+				BFA5A5B930ACDE00001AC5FB /* query_guardrails.c in Sources */,
 				BFC65C581C9227260079DF5A /* key_pipeline.c in Sources */,
 				BFC2E7682CA35F9E00263F2B /* transaction_async.c in Sources */,
 				BFC65C531C9227260079DF5A /* key_apply.c in Sources */,

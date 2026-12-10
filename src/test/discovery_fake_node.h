@@ -47,9 +47,11 @@ struct fnode_s {
 	bool running;
 	char name[32];
 
-	// Name that connections accepted after fnode_set_new_name() answer, when renamed is true.
+	// Name that connections accepted after fnode_set_new_name() answer, when renamed is true, or
+	// from accept number rename_at on, when that is not zero (fnode_set_name_after()).
 	char new_name[32];
 	bool renamed;
+	uint32_t rename_at;
 
 	// IPv4 address the node listens on.
 	char host[32];
@@ -88,8 +90,15 @@ struct fnode_s {
 	uint32_t accepts;
 
 	// Admin logins, answered with AEROSPIKE_SECURITY_NOT_ENABLED, which the client takes as a
-	// successful login.
+	// successful login, unless tokens is set.
 	uint32_t logins;
+
+	// Answer a login with a session token and answer token authentication with auth_result.
+	bool tokens;
+	uint8_t auth_result;
+
+	// Token authentications, counted only when tokens is set.
+	uint32_t auths;
 
 	// cf_getus() at the first accept.
 	uint64_t first_accept_us;
@@ -137,9 +146,15 @@ fnode_set_partitions(fnode* n, bool partitions);
 
 // Connections accepted from now on answer node with name. Established connections keep the
 // name they were accepted with, like a load balancer address that reaches another node on each
-// new connection.
+// new connection. Replaces any earlier fnode_set_name_after().
 void
 fnode_set_new_name(fnode* n, const char* name);
+
+// Like fnode_set_new_name(), but only connections accepted after the next count accepts answer
+// name, so the next count connections still answer the current name. Replaces any earlier
+// fnode_set_new_name().
+void
+fnode_set_name_after(fnode* n, uint32_t count, const char* name);
 
 // Stop or resume accepting. A silent node fills its accept backlog, so the kernel drops further
 // SYNs and a connect to it hangs until its deadline (Linux). Return false when silent and no
@@ -149,6 +164,13 @@ fnode_set_silent(fnode* n, bool silent);
 
 void
 fnode_set_mute(fnode* n, bool mute);
+
+void
+fnode_set_tokens(fnode* n, bool tokens);
+
+// Set the result code of the token authentication replies. Zero, the default, accepts the token.
+void
+fnode_set_auth_result(fnode* n, uint8_t result);
 
 void
 fnode_set_empty_alt(fnode* n, bool empty_alt);

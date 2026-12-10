@@ -959,7 +959,11 @@ SUITE(key_basics, "aerospike_key basic tests") {
 	suite_add(key_basics_exists);
 	suite_add(key_basics_notexists);
 	suite_add(key_basics_remove_generation);
-	suite_add(key_basics_put_generation);
+
+	if (g_has_ttl) {
+		suite_add(key_basics_put_generation);
+	}
+
 	suite_add(key_basics_put);
 	suite_add(key_basics_get);
 	suite_add(key_basics_select);

@@ -31,20 +31,10 @@ extern "C" {
  * TYPES
  *****************************************************************************/
 
-typedef struct as_peers_collided_s {
-	char name[AS_NODE_NAME_SIZE]; // Actual name of a node that a colliding peer resolved to.
-	char peer[AS_NODE_NAME_SIZE]; // Advertised name of that peer.
-} as_peers_collided;
-
 typedef struct as_peers_s {
 	as_vector /* as_node* */ nodes;
 	as_vector /* as_node */ nodes_to_remove;
 	as_vector /* as_host */ invalid_hosts;
-
-	// Collisions found after validation in this tend, so a later peer that resolves to the same
-	// node is rejected too.
-	as_vector /* as_peers_collided */ collided;
-
 	uint32_t refresh_count;
 	bool gen_changed;
 
@@ -52,7 +42,8 @@ typedef struct as_peers_s {
 	bool view_changed;
 
 	// First translation, collision or alternate address error of this tend, replaced once by the
-	// first alternate address error. Valid when has_topology_error is true.
+	// first alternate address error of a peer that failed its own validation (a peer missing from
+	// the alternate list is only logged). Valid when has_topology_error is true.
 	bool has_topology_error;
 	bool alternate_missing;
 	as_error topology_error;
@@ -102,14 +93,25 @@ void
 as_peers_move_node(as_peers* peers, struct as_cluster_s* cluster, struct as_node_s* node);
 
 /**
- * Return true if the status is a translation or collision error that initialization should
- * report instead of a generic connection failure. A missing alternate address is reported too,
- * but it is recognized by the alternate_missing flag of as_lookup_node(), not by its status.
+ * Return true if the node could still move to another address of its hostname: its last refresh
+ * failed, it meets the other conditions of as_peers_move_node(), and the number of addresses of
+ * its hostname other than the node's own is greater than the number of addresses it has tried
+ * since its last successful refresh (each as_peers_move_node() try counts). A failed lookup
+ * returns false. The lookup runs on the tend thread, like the move's.
+ */
+bool
+as_peers_has_move_candidate(struct as_node_s* node);
+
+/**
+ * Return true if the status is a translation, collision or missing alternate address error that
+ * initialization should report instead of a generic connection failure.
  */
 static inline bool
 as_peers_is_topology_error(as_status status)
 {
-	return status == AEROSPIKE_ERR_TRANSLATION_MISS || status == AEROSPIKE_ERR_TRANSLATION_COLLISION;
+	return status == AEROSPIKE_ERR_TRANSLATION_MISS ||
+		status == AEROSPIKE_ERR_TRANSLATION_COLLISION ||
+		status == AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING;
 }
 
 bool

@@ -520,6 +520,10 @@ PLAN(aerospike_test)
 	plan_after(after);
 
 	plan_add(config_basics);
+	plan_add(tls_setup);
+	plan_add(tls_rejection);
+	plan_add(tls_pool);
+	plan_add(tls_version);
 	plan_add(discovery_config_file);
 	plan_add(discovery_contract);
 	plan_add(discovery_translation);
@@ -555,6 +559,7 @@ PLAN(aerospike_test)
 	plan_add(index_basics);
 	plan_add(query_foreach);
 	plan_add(query_topk);
+	plan_add(query_guardrails);
 	plan_add(query_background);
 	plan_add(query_geospatial);
 	plan_add(scan_basics);
@@ -586,5 +591,7 @@ PLAN(aerospike_test)
 	plan_add(query_async);
 	plan_add(transaction_async);
 	plan_add(error_detail_async);
+	plan_add(tls_rejection_async);
+	plan_add(tls_version_async);
 #endif
 }

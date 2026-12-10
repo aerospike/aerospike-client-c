@@ -2241,18 +2241,10 @@ parse_uint32_strict(
 }
 
 static bool
-as_parse_enum(
-	as_yaml* yaml, const char* path, const char* value, const char* const* names, uint32_t size,
-	uint32_t* out
+as_enum_error(
+	as_yaml* yaml, const char* path, const char* value, const char* const* names, uint32_t size
 	)
 {
-	for (uint32_t i = 0; i < size; i++) {
-		if (strcmp(value, names[i]) == 0) {
-			*out = i;
-			return true;
-		}
-	}
-
 	as_string_builder sb;
 	as_string_builder_inita(&sb, 256, false);
 
@@ -2266,6 +2258,36 @@ as_parse_enum(
 	as_error_update(&yaml->err, AEROSPIKE_ERR_PARAM, "Invalid %s: %s. valid values: %s",
 		path, value, sb.data);
 	return false;
+}
+
+static bool
+as_parse_enum(
+	as_yaml* yaml, const char* path, const char* value, const char* const* names, uint32_t size,
+	uint32_t* out
+	)
+{
+	for (uint32_t i = 0; i < size; i++) {
+		if (strcmp(value, names[i]) == 0) {
+			*out = i;
+			return true;
+		}
+	}
+	return as_enum_error(yaml, path, value, names, size);
+}
+
+static bool
+as_parse_enum_nocase(
+	as_yaml* yaml, const char* path, const char* value, const char* const* names, uint32_t size,
+	uint32_t* out
+	)
+{
+	for (uint32_t i = 0; i < size; i++) {
+		if (strcasecmp(value, names[i]) == 0) {
+			*out = i;
+			return true;
+		}
+	}
+	return as_enum_error(yaml, path, value, names, size);
 }
 
 static void
@@ -3972,7 +3994,7 @@ as_parse_dns_field(as_yaml* yaml, const char* path, const char* name)
 	bool rv = true;
 
 	if (strcmp(name, "record_type") == 0) {
-		if ((rv = as_parse_enum(yaml, key, value, as_yaml_record_types,
+		if ((rv = as_parse_enum_nocase(yaml, key, value, as_yaml_record_types,
 				AS_YAML_COUNT(as_yaml_record_types), &v))) {
 			d->dns.record_type = (as_dns_record_type)v;
 		}
@@ -5847,8 +5869,15 @@ as_config_file_apply_discovery(aerospike* as, as_yaml_discovery* d, as_error* er
 	as_seed_provider provider;
 	memset(&provider, 0, sizeof(provider));
 	bool registered_provider = d->provider == AS_YAML_PROVIDER_REGISTERED;
-	bool has_provider = d->provider == AS_YAML_PROVIDER_DNS ||
-		d->provider == AS_YAML_PROVIDER_AWS || registered_provider;
+
+	// The file has already set execution_mode. Outside thread mode aerospike_connect() fails
+	// before it builds a binding provider, so only its recipe is kept and the factory, which
+	// enters the binding runtime, is not called.
+	bool deferred_provider = registered_provider &&
+		as_plugin_registry_binding(config->discovery.registry, d->provider_index) &&
+		config->discovery.execution_mode != AS_DISCOVERY_EXECUTION_THREAD;
+	bool has_provider = (d->provider == AS_YAML_PROVIDER_DNS ||
+		d->provider == AS_YAML_PROVIDER_AWS || registered_provider) && !deferred_provider;
 	char* provider_name = NULL;
 	as_plugin_recipe* provider_recipe = NULL;
 
@@ -5865,16 +5894,19 @@ as_config_file_apply_discovery(aerospike* as, as_yaml_discovery* d, as_error* er
 	if (registered_provider) {
 		as_error local;
 
-		if (as_plugin_build_seed_provider(&local, config->discovery.registry, d->provider_index,
-				d->provider_options, &provider) != AEROSPIKE_OK) {
-			return as_apply_error(err, path, "Invalid static.client.discovery.provider: %s. %s",
-				d->provider_name, local.message);
+		if (has_provider) {
+			if (as_plugin_build_seed_provider(&local, config->discovery.registry,
+					d->provider_index, d->provider_options, &provider) != AEROSPIKE_OK) {
+				return as_apply_error(err, path,
+					"Invalid static.client.discovery.provider: %s. %s", d->provider_name,
+					local.message);
+			}
+			// The build copied the name.
+			provider_name = (char*)provider.name;
 		}
-		// The build copied the name.
-		provider_name = (char*)provider.name;
 
-		if (!(provider_recipe = as_plugin_recipe_factory(d->provider_index, d->provider_options,
-				false))) {
+		if (!(provider_recipe = as_plugin_recipe_factory(config->discovery.registry,
+				d->provider_index, d->provider_options, false))) {
 			status = as_apply_error(err, path, "Failed to allocate seed provider recipe");
 			goto Release;
 		}
@@ -5899,8 +5931,8 @@ as_config_file_apply_discovery(aerospike* as, as_yaml_discovery* d, as_error* er
 		has_translator = true;
 		registered_translator = true;
 		translator_name = (char*)translator.name;
-		translator_recipe = as_plugin_recipe_factory(d->translator_index, d->translator_options,
-			true);
+		translator_recipe = as_plugin_recipe_factory(config->translation.registry,
+			d->translator_index, d->translator_options, true);
 	}
 	else if (d->translator == AS_YAML_TRANSLATOR_PORT_MAP) {
 		as_error local;

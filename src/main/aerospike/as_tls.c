@@ -32,6 +32,13 @@
 #include <pthread.h>
 #include <signal.h>
 
+// Verify result of a certificate rejected for its TLS name.
+#if defined(X509_V_ERR_HOSTNAME_MISMATCH)
+#define AS_TLS_NAME_REJECTED X509_V_ERR_HOSTNAME_MISMATCH
+#else
+#define AS_TLS_NAME_REJECTED X509_V_ERR_APPLICATION_VERIFICATION
+#endif
+
 static void* cert_blacklist_read(const char * path);
 static bool cert_blacklist_check(void* cert_blacklist,
 								 const char* snhex,
@@ -45,6 +52,16 @@ static pthread_mutex_t s_tls_init_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int s_ex_name_index = -1;
 static int s_ex_ctxt_index = -1;
 
+// TLS 1.3 needs OpenSSL 1.1.1 (SSL_OP_NO_TLSv1_3, SSL_CTX_set_ciphersuites).
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L && defined(SSL_OP_NO_TLSv1_3) && \
+	!defined(OPENSSL_NO_TLS1_3) && !defined(LIBRESSL_VERSION_NUMBER)
+#define AS_TLS_HAS_TLS13 1
+#define AS_TLS_TLS13_BIT (1<<5)
+#else
+#define AS_TLS_HAS_TLS13 0
+#define AS_TLS_TLS13_BIT 0
+#endif
+
 typedef enum as_tls_protocol_e {
 	// SSLv2 is always disabled per RFC 6176, we maintain knowledge of
 	// it so we can give helpful error messages ...
@@ -54,34 +71,54 @@ typedef enum as_tls_protocol_e {
 	AS_TLS_PROTOCOL_TLSV1	= (1<<2),
 	AS_TLS_PROTOCOL_TLSV1_1	= (1<<3),
 	AS_TLS_PROTOCOL_TLSV1_2	= (1<<4),
+	AS_TLS_PROTOCOL_TLSV1_3	= (1<<5),
 
 	AS_TLS_PROTOCOL_NONE	= 0x00,
 
-	AS_TLS_PROTOCOL_ALL		= (AS_TLS_PROTOCOL_TLSV1 |
+	// TLS versions before 1.3.
+	AS_TLS_PROTOCOL_LEGACY	= (AS_TLS_PROTOCOL_TLSV1 |
 							   AS_TLS_PROTOCOL_TLSV1_1 |
 							   AS_TLS_PROTOCOL_TLSV1_2),
 
-	AS_TLS_PROTOCOL_DEFAULT	= (AS_TLS_PROTOCOL_TLSV1_2),
+	// "all" and the default only contain TLS 1.3 when OpenSSL supports it.
+	AS_TLS_PROTOCOL_ALL		= (AS_TLS_PROTOCOL_LEGACY | AS_TLS_TLS13_BIT),
+
+	AS_TLS_PROTOCOL_DEFAULT	= (AS_TLS_PROTOCOL_TLSV1_2 | AS_TLS_TLS13_BIT),
 	
 } as_tls_protocol;
 
-static as_status
-protocols_parse(as_config_tls* tlscfg, uint16_t* oprotocols, as_error* errp)
-{
-	// In case we don't make it all the way through ...
-	*oprotocols = AS_TLS_PROTOCOL_NONE;
-	
-	// If no protocol_spec is provided, use a default value.
-	if (! tlscfg->protocols) {
-		*oprotocols = AS_TLS_PROTOCOL_DEFAULT;
-		return AEROSPIKE_OK;
-	}
+typedef struct as_tls_protocol_info_s {
+	// Selected protocols (as_tls_protocol bits).
+	uint16_t protocols;
 
+	// TLSv1 and TLSv1.1 named explicitly (not through "all" or "-").
+	uint16_t explicit_old;
+
+	// TLSv1.3 was named in the protocols string (not only supplied by "all" or the default).
+	bool explicit_13;
+
+	// TLS 1.3 came only from "all" and was dropped because "missing" lies
+	// between it and an older selected version.
+	bool dropped_13;
+	const char* missing;
+} as_tls_protocol_info;
+
+// OpenSSL's cipher list separators.
+#define AS_TLS_CIPHER_DELIM ": ,;"
+
+// Parses a copy of the protocols string (strtok_r writes into its input).
+static as_status
+protocols_parse_copy(char* copy, const char* original, as_tls_protocol_info* info,
+					 as_error* errp)
+{
 	uint16_t protocols = AS_TLS_PROTOCOL_NONE;
-	
-	char const* delim = " \t";
+	uint16_t explicit_old = AS_TLS_PROTOCOL_NONE;
+	bool explicit_13 = false;
+
+	// Versions can be separated by spaces, tabs or commas.
+	char const* delim = " \t,";
 	char* saveptr = NULL;
-	for (char* tok = strtok_r(tlscfg->protocols, delim, &saveptr);
+	for (char* tok = strtok_r(copy, delim, &saveptr);
 		 tok != NULL;
 		 tok = strtok_r(NULL, delim, &saveptr)) {
 		char act = '\0';
@@ -110,12 +147,30 @@ protocols_parse(as_config_tls* tlscfg, uint16_t* oprotocols, as_error* errp)
 		else if (strcasecmp(tok, "TLSv1.2") == 0) {
 			current = AS_TLS_PROTOCOL_TLSV1_2;
 		}
+		else if (strcasecmp(tok, "TLSv1.3") == 0) {
+#if ! AS_TLS_HAS_TLS13
+			// Removing TLS 1.3 is a no-op when it can't be selected anyway.
+			if (act != '-') {
+				return as_error_update(errp, AEROSPIKE_ERR_TLS_ERROR,
+									   "TLSv1.3 requires OpenSSL 1.1.1 or later built with "
+									   "TLS 1.3 support; this client was built with %s",
+									   OPENSSL_VERSION_TEXT);
+			}
+#endif
+			current = AS_TLS_PROTOCOL_TLSV1_3;
+			explicit_13 = (act != '-');
+		}
 		else if (strcasecmp(tok, "all") == 0) {
 			current = AS_TLS_PROTOCOL_ALL;
 		}
 		else {
 			return as_error_update(errp, AEROSPIKE_ERR_TLS_ERROR,
 								   "unknown TLS protocol %s", tok);
+		}
+
+		if (act != '-' &&
+			(current == AS_TLS_PROTOCOL_TLSV1 || current == AS_TLS_PROTOCOL_TLSV1_1)) {
+			explicit_old |= current;
 		}
 
 		if (act == '-') {
@@ -135,8 +190,84 @@ protocols_parse(as_config_tls* tlscfg, uint16_t* oprotocols, as_error* errp)
 		}
 	}
 
-	*oprotocols = protocols;
+	// Nothing selected, for example "", "-all" or "-TLSv1.3": every handshake would fail.
+	if (protocols == AS_TLS_PROTOCOL_NONE) {
+		return as_error_update(errp, AEROSPIKE_ERR_TLS_ERROR,
+				"TLS protocols '%s' select no protocol version - name at least one "
+				"(for example TLSv1.2 or TLSv1.3), or leave protocols unset (NULL) "
+				"for the default", original);
+	}
+
+	// A version that was added and then removed is not selected.
+	explicit_old &= protocols;
+	explicit_13 = explicit_13 && (protocols & AS_TLS_PROTOCOL_TLSV1_3) != 0;
+
+	info->dropped_13 = false;
+	info->missing = NULL;
+
+	// TLS 1.3 together with an older version needs every version in between.
+	if ((protocols & AS_TLS_PROTOCOL_TLSV1_3) && (protocols & AS_TLS_PROTOCOL_LEGACY)) {
+		static const struct {
+			uint16_t bit;
+			const char* name;
+		} older[] = {
+			{AS_TLS_PROTOCOL_TLSV1, "TLSv1"},
+			{AS_TLS_PROTOCOL_TLSV1_1, "TLSv1.1"},
+			{AS_TLS_PROTOCOL_TLSV1_2, "TLSv1.2"},
+		};
+
+		const char* missing = NULL;
+		bool found_lowest = false;
+
+		for (uint32_t i = 0; i < sizeof(older) / sizeof(older[0]); i++) {
+			if (protocols & older[i].bit) {
+				found_lowest = true;
+			}
+			else if (found_lowest) {
+				missing = older[i].name;
+				break;
+			}
+		}
+
+		if (missing) {
+			if (explicit_13) {
+				return as_error_update(errp, AEROSPIKE_ERR_TLS_ERROR,
+						"TLS protocols '%s' allow TLSv1.3 and an older version but not "
+						"%s between them - add %s or remove the older version",
+						original, missing, missing);
+			}
+
+			// TLS 1.3 only came from "all" (for example "all -TLSv1.2"): keep
+			// offering the versions that earlier client releases offered.
+			protocols &= ~AS_TLS_PROTOCOL_TLSV1_3;
+			info->dropped_13 = true;
+			info->missing = missing;
+		}
+	}
+
+	info->protocols = protocols;
+	info->explicit_old = explicit_old;
+	info->explicit_13 = explicit_13;
 	return AEROSPIKE_OK;
+}
+
+static as_status
+protocols_parse(const as_config_tls* tlscfg, as_tls_protocol_info* info, as_error* errp)
+{
+	// In case we don't make it all the way through ...
+	memset(info, 0, sizeof(*info));
+	info->protocols = AS_TLS_PROTOCOL_NONE;
+
+	// If no protocol_spec is provided, use a default value.
+	if (! tlscfg->protocols) {
+		info->protocols = AS_TLS_PROTOCOL_DEFAULT;
+		return AEROSPIKE_OK;
+	}
+
+	char* copy = cf_strdup(tlscfg->protocols);
+	as_status status = protocols_parse_copy(copy, tlscfg->protocols, info, errp);
+	cf_free(copy);
+	return status;
 }
 
 static int
@@ -634,14 +765,15 @@ static int verify_callback(int preverify_ok, X509_STORE_CTX* ctx)
 
 		bool matched = as_tls_match_identity(cert, hostname) != AS_TLS_MATCH_NONE;
 
-		if (matched) {
-			as_log_debug("TLS name '%s' matches", hostname);
-		}
-		else {
-			as_log_warn("TLS name '%s' mismatch", hostname);
+		if (! matched) {
+			// Marks the rejection for as_tls_rejected_name().
+			X509_STORE_CTX_set_error(ctx, AS_TLS_NAME_REJECTED);
+			as_log_warn("Invalid TLS name: %s", hostname);
+			return 0;
 		}
 
-		return matched ? 1 : 0;
+		as_log_debug("TLS name '%s' matches", hostname);
+		return 1;
 	}
 
 	// If we make it here we are a root or chain cert and are not
@@ -842,6 +974,283 @@ as_tls_read_private_key_file(as_config_tls* tlscfg, as_tls_context* ctx, as_erro
 	return status;
 }
 
+static void
+protocols_log_warnings(const as_config_tls* tlscfg, const as_tls_protocol_info* pinfo)
+{
+	const char* spec = tlscfg->protocols;
+
+	if (pinfo->dropped_13) {
+		as_log_warn("TLS protocols '%s' include TLSv1.3 only through 'all' and leave out %s "
+					"between it and the older versions, so TLSv1.3 is not offered (the "
+					"offered versions are the same as in earlier client releases) - "
+					"add %s to offer TLSv1.3",
+					spec, pinfo->missing, pinfo->missing);
+	}
+
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+	// OpenSSL only uses the lowest contiguous run of enabled versions.
+	if (pinfo->protocols == (AS_TLS_PROTOCOL_TLSV1 | AS_TLS_PROTOCOL_TLSV1_2)) {
+		as_log_warn("TLS protocols '%s' skip TLSv1.1, so OpenSSL uses only the lowest "
+					"contiguous run of enabled versions (TLSv1, unless the system OpenSSL "
+					"configuration sets a higher minimum)", spec);
+	}
+#endif
+
+	if (pinfo->explicit_old) {
+		bool both = pinfo->explicit_old == (AS_TLS_PROTOCOL_TLSV1 | AS_TLS_PROTOCOL_TLSV1_1);
+		const char* names = both ? "TLSv1 and TLSv1.1" :
+			(pinfo->explicit_old == AS_TLS_PROTOCOL_TLSV1 ? "TLSv1" : "TLSv1.1");
+
+		as_log_warn("TLS protocols '%s' name %s, which %s deprecated and will be removed in "
+					"a future major release", spec, names, both ? "are" : "is");
+	}
+}
+
+// TLS 1.3 suite names start with "TLS_" (case-insensitive, like the server), optionally
+// behind a '!', '-' or '+' that only cipher list rules use.
+static bool
+is_tls13_name(const char* tok, bool* prefixed)
+{
+	*prefixed = (*tok == '!' || *tok == '-' || *tok == '+');
+
+	if (*prefixed) {
+		tok++;
+	}
+	return strncasecmp(tok, "TLS_", 4) == 0;
+}
+
+static void
+append_name(char* dst, const char* name)
+{
+	if (*dst != '\0') {
+		strcat(dst, ":");
+	}
+	strcat(dst, name);
+}
+
+static void
+warn_default_tls13_suites(void)
+{
+	as_log_warn("TLS cipher_suite names no TLS 1.3 suite, so TLS 1.3 uses "
+				"OpenSSL's default suites");
+}
+
+#if AS_TLS_HAS_TLS13
+// Accepts a TLS 1.3 suite only if OpenSSL takes it and lists it. The check is needed because
+// OpenSSL 3.x ignores unknown names in a list.
+static bool
+tls13_suite_usable(SSL_CTX* ssl_ctx, const char* name)
+{
+	bool usable = false;
+
+	if (SSL_CTX_set_ciphersuites(ssl_ctx, name) == 1) {
+		STACK_OF(SSL_CIPHER)* ciphers = SSL_CTX_get_ciphers(ssl_ctx);
+		int n = sk_SSL_CIPHER_num(ciphers);
+
+		for (int i = 0; i < n; i++) {
+			const SSL_CIPHER* c = sk_SSL_CIPHER_value(ciphers, i);
+
+			if (strcmp(SSL_CIPHER_get_version(c), "TLSv1.3") == 0 &&
+				strcmp(SSL_CIPHER_get_name(c), name) == 0) {
+				usable = true;
+				break;
+			}
+		}
+	}
+
+	// Failed calls leave entries in the thread's error queue.
+	ERR_clear_error();
+	return usable;
+}
+
+// Joins the TLS 1.3 suites of the context, in order, with ':'.
+static void
+tls13_suites_get(SSL_CTX* ssl_ctx, char* buf, size_t size)
+{
+	STACK_OF(SSL_CIPHER)* ciphers = SSL_CTX_get_ciphers(ssl_ctx);
+	int n = sk_SSL_CIPHER_num(ciphers);
+	size_t len = 0;
+	buf[0] = '\0';
+
+	for (int i = 0; i < n; i++) {
+		const SSL_CIPHER* c = sk_SSL_CIPHER_value(ciphers, i);
+
+		if (strcmp(SSL_CIPHER_get_version(c), "TLSv1.3") == 0) {
+			len += (size_t)snprintf(buf + len, size - len, "%s%s", len > 0 ? ":" : "",
+									SSL_CIPHER_get_name(c));
+
+			if (len >= size) {
+				break;
+			}
+		}
+	}
+}
+
+// Applies the TLS 1.3 names of list. When TLSv1.3 is named in protocols (strict), prefixed names
+// and a list without any usable suite are errors, as in the server. When TLS 1.3 comes only from
+// "all" or the default, such names are ignored with a warning and OpenSSL's default TLS 1.3
+// suites stay in use, so that cipher_suite strings that predate TLS 1.3 support keep working.
+static as_status
+tls13_suites_setup(SSL_CTX* ssl_ctx, const char* list, bool strict, as_error* errp)
+{
+	char* copy = cf_strdup(list);
+	char* valid = cf_malloc(strlen(list) + 1);
+	valid[0] = '\0';
+
+	// Probing replaces the context's TLS 1.3 suites, so keep the defaults for the fallback.
+	char defaults[512];
+	tls13_suites_get(ssl_ctx, defaults, sizeof(defaults));
+
+	char* saveptr = NULL;
+	for (char* tok = strtok_r(copy, AS_TLS_CIPHER_DELIM, &saveptr);
+		 tok != NULL;
+		 tok = strtok_r(NULL, AS_TLS_CIPHER_DELIM, &saveptr)) {
+		bool prefixed;
+
+		if (! is_tls13_name(tok, &prefixed)) {
+			continue;
+		}
+
+		if (prefixed) {
+			if (strict) {
+				as_status status = as_error_update(errp, AEROSPIKE_ERR_TLS_ERROR,
+						"TLS cipher_suite: TLS 1.3 suite '%s' has a '!', '-', or '+' prefix, "
+						"which TLS 1.3 suites don't take - list the TLS 1.3 suites to allow, "
+						"in order of preference", tok);
+				cf_free(valid);
+				cf_free(copy);
+				return status;
+			}
+
+			as_log_warn("TLS cipher_suite: ignoring TLS 1.3 name '%s', which has a '!', '-', "
+						"or '+' prefix that TLS 1.3 suites don't take - list the TLS 1.3 "
+						"suites to allow, in order of preference", tok);
+			continue;
+		}
+
+		if (tls13_suite_usable(ssl_ctx, tok)) {
+			append_name(valid, tok);
+		}
+		else {
+			as_log_warn("TLS cipher_suite: ignoring TLS 1.3 suite '%s', which OpenSSL does "
+						"not know or cannot use here", tok);
+		}
+	}
+
+	as_status status = AEROSPIKE_OK;
+
+	if (valid[0] == '\0') {
+		if (strict) {
+			status = as_error_set_message(errp, AEROSPIKE_ERR_TLS_ERROR,
+					"TLS cipher_suite: no usable TLS 1.3 cipher suite");
+		}
+		else {
+			// Same as a cipher_suite without TLS 1.3 names.
+			if (SSL_CTX_set_ciphersuites(ssl_ctx, defaults) != 1) {
+				ERR_clear_error();
+				status = as_error_set_message(errp, AEROSPIKE_ERR_TLS_ERROR,
+						"TLS cipher_suite: bad TLS 1.3 cipher suites");
+			}
+			else {
+				warn_default_tls13_suites();
+			}
+		}
+	}
+	else if (SSL_CTX_set_ciphersuites(ssl_ctx, valid) != 1) {
+		ERR_clear_error();
+		status = as_error_set_message(errp, AEROSPIKE_ERR_TLS_ERROR,
+				"TLS cipher_suite: bad TLS 1.3 cipher suites");
+	}
+
+	cf_free(valid);
+	cf_free(copy);
+	return status;
+}
+#endif
+
+// Applies cipher_suite: TLS 1.3 names go to SSL_CTX_set_ciphersuites() and the rest to
+// SSL_CTX_set_cipher_list(), because each only understands its own kind of names.
+static as_status
+cipher_suite_setup(const as_config_tls* tlscfg, SSL_CTX* ssl_ctx, uint16_t protocols,
+				   bool explicit_13, as_error* errp)
+{
+	const char* cipher_suite = tlscfg->cipher_suite;
+	bool tls13_selected = (protocols & AS_TLS_PROTOCOL_TLSV1_3) != 0;
+	size_t len = strlen(cipher_suite);
+
+	// Split the names. Without TLS 1.3 names the string goes to OpenSSL unchanged.
+	char* copy = cf_strdup(cipher_suite);
+	char* legacy = cf_malloc(len + 1);
+	legacy[0] = '\0';
+	uint32_t n13 = 0;
+
+	char* saveptr = NULL;
+	for (char* tok = strtok_r(copy, AS_TLS_CIPHER_DELIM, &saveptr);
+		 tok != NULL;
+		 tok = strtok_r(NULL, AS_TLS_CIPHER_DELIM, &saveptr)) {
+		bool prefixed;
+
+		if (is_tls13_name(tok, &prefixed)) {
+			n13++;
+		}
+		else {
+			append_name(legacy, tok);
+		}
+	}
+	cf_free(copy);
+
+	as_status status = AEROSPIKE_OK;
+
+	if (n13 == 0) {
+		if (SSL_CTX_set_cipher_list(ssl_ctx, cipher_suite) != 1) {
+			status = as_error_set_message(errp, AEROSPIKE_ERR_TLS_ERROR,
+										  "no compatible cipher found");
+		}
+		else if (tls13_selected) {
+			warn_default_tls13_suites();
+		}
+		cf_free(legacy);
+		return status;
+	}
+
+	if (! tls13_selected) {
+#if AS_TLS_HAS_TLS13
+		as_log_warn("TLS cipher_suite has TLS 1.3 names that have no effect because "
+					"protocols excludes TLSv1.3");
+#else
+		as_log_warn("TLS cipher_suite has TLS 1.3 names that have no effect because "
+					"this OpenSSL build (%s) does not support TLS 1.3", OPENSSL_VERSION_TEXT);
+#endif
+	}
+#if AS_TLS_HAS_TLS13
+	else {
+		status = tls13_suites_setup(ssl_ctx, cipher_suite, explicit_13, errp);
+
+		if (status != AEROSPIKE_OK) {
+			cf_free(legacy);
+			return status;
+		}
+	}
+#endif
+
+	if (legacy[0] == '\0') {
+		// Only TLS 1.3 names: fine if TLS 1.3 is the only version, otherwise
+		// TLS 1.2 and older would have no cipher.
+		if (protocols & AS_TLS_PROTOCOL_LEGACY) {
+			status = as_error_set_message(errp, AEROSPIKE_ERR_TLS_ERROR,
+					"TLS cipher_suite names no cipher for TLS 1.2 or older, which protocols "
+					"allow - add one, or remove those versions from protocols");
+		}
+	}
+	else if (SSL_CTX_set_cipher_list(ssl_ctx, legacy) != 1) {
+		status = as_error_set_message(errp, AEROSPIKE_ERR_TLS_ERROR,
+									  "no compatible cipher found");
+	}
+
+	cf_free(legacy);
+	return status;
+}
+
 as_status
 as_tls_context_setup(as_config_tls* tlscfg, as_tls_context* ctx, as_error* errp)
 {
@@ -867,12 +1276,15 @@ as_tls_context_setup(as_config_tls* tlscfg, as_tls_context* ctx, as_error* errp)
 		}
 	}
 	
-	uint16_t protocols = AS_TLS_PROTOCOL_NONE;
-	as_status status = protocols_parse(tlscfg, &protocols, errp);
+	as_tls_protocol_info pinfo;
+	as_status status = protocols_parse(tlscfg, &pinfo, errp);
 
 	if (status != AEROSPIKE_OK) {
 		return status;
 	}
+
+	uint16_t protocols = pinfo.protocols;
+	protocols_log_warnings(tlscfg, &pinfo);
 
 	const SSL_METHOD* method = NULL;
 
@@ -932,10 +1344,10 @@ as_tls_context_setup(as_config_tls* tlscfg, as_tls_context* ctx, as_error* errp)
 		SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_NO_TLSv1_2);
 	}
 
-// Disable TLSv1.3 for now as the server does not currently support it.
-// TODO Support TLSv1.3 in the future.
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-	SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_NO_TLSv1_3);
+#if AS_TLS_HAS_TLS13
+	if (! (protocols & AS_TLS_PROTOCOL_TLSV1_3)) {
+		SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_NO_TLSv1_3);
+	}
 #endif
 
 	if (tlscfg->cafile || tlscfg->capath) {
@@ -1007,12 +1419,12 @@ as_tls_context_setup(as_config_tls* tlscfg, as_tls_context* ctx, as_error* errp)
 	}
 
 	if (tlscfg->cipher_suite) {
-		int rv = SSL_CTX_set_cipher_list(ctx->ssl_ctx, tlscfg->cipher_suite);
+		status = cipher_suite_setup(tlscfg, ctx->ssl_ctx, protocols, pinfo.explicit_13, errp);
 
-		if (rv != 1) {
-			return as_error_set_message(errp, AEROSPIKE_ERR_TLS_ERROR,
-										"no compatible cipher found");
+		if (status != AEROSPIKE_OK) {
+			return status;
 		}
+
 		// It's bogus that we have to create an SSL just to get the
 		// cipher list, but SSL_CTX_get_ciphers doesn't appear to
 		// exist ...
@@ -1150,6 +1562,15 @@ as_tls_wrap(as_tls_context* ctx, as_socket* sock, const char* tls_name)
 	return 0;
 }
 
+const char*
+as_tls_rejected_name(SSL* ssl)
+{
+	if (! ssl || SSL_get_verify_result(ssl) != AS_TLS_NAME_REJECTED) {
+		return NULL;
+	}
+	return SSL_get_ex_data(ssl, s_ex_name_index);
+}
+
 void
 as_tls_set_name(as_socket* sock, const char* tls_name)
 {
@@ -1170,6 +1591,8 @@ log_session_info(as_socket* sock)
 	if (! sock->tls->log_session_info)
 		return;
 	
+	as_log_info("TLS version: %s", SSL_get_version(sock->ssl));
+
 	SSL_CIPHER const* cipher = SSL_get_current_cipher(sock->ssl);
 	if (cipher) {
 		char desc[1024];
@@ -1323,8 +1746,14 @@ as_tls_read_pending(as_socket* sock)
 int
 as_tls_read_once(as_socket* sock, void* buf, size_t len)
 {
+	if (! sock->tls_received) {
+		// A stale entry of this thread must not be classified as a rejection.
+		ERR_clear_error();
+	}
+
 	int rv = SSL_read(sock->ssl, buf, (int)len);
 	if (rv > 0) {
+		sock->tls_received = true;
 		return rv;
 	}
 	else {
@@ -1341,6 +1770,12 @@ as_tls_read_once(as_socket* sock, void* buf, size_t len)
 			errcode = ERR_get_error();
 			ERR_error_string_n(errcode, errbuf, sizeof(errbuf));
 			as_log_warn("SSL_read_once failed: %s", errbuf);
+
+			// A rejection alert before any application data: see as_tls_rejection_alert().
+			if (! sock->tls_received) {
+				sock->tls_alert = as_tls_rejection_alert(errcode);
+			}
+			ERR_clear_error();
 			return -3;
 		case SSL_ERROR_SYSCALL:
 			errcode = ERR_get_error();
@@ -1376,9 +1811,15 @@ as_tls_read(
 	uint8_t* buf = (uint8_t*)bufp;
 	size_t pos = 0;
 
+	if (! sock->tls_received) {
+		// A stale entry of this thread must not be classified as a rejection.
+		ERR_clear_error();
+	}
+
 	while (true) {
 		int rv = SSL_read(sock->ssl, buf + pos, (int)(len - pos));
 		if (rv > 0) {
+			sock->tls_received = true;
 			pos += rv;
 			if (pos >= len) {
 				return 0;
@@ -1422,6 +1863,12 @@ as_tls_read(
 				errcode = ERR_get_error();
 				ERR_error_string_n(errcode, errbuf, sizeof(errbuf));
 				as_log_warn("SSL_read failed: %s", errbuf);
+
+				// A rejection alert before any application data: see as_tls_rejection_alert().
+				if (! sock->tls_received) {
+					sock->tls_alert = as_tls_rejection_alert(errcode);
+				}
+				ERR_clear_error();
 				return -1;
 			case SSL_ERROR_SYSCALL:
 				errcode = ERR_get_error();
@@ -1456,6 +1903,7 @@ as_tls_read_non_blocking(as_socket* sock, void* bufp, size_t len)
 	while (true) {
 		int rv = SSL_read(sock->ssl, buf + pos, (int)(len - pos));
 		if (rv > 0) {
+			sock->tls_received = true;
 			pos += rv;
 			if (pos >= len) {
 				return pos;
@@ -1477,10 +1925,95 @@ as_tls_read_non_blocking(as_socket* sock, void* bufp, size_t len)
 			case SSL_ERROR_WANT_WRITE:
 				return pos;
 			default:
+				ERR_clear_error();
 				return -1;
 			}
 		}
 	}
+}
+
+uint8_t
+as_tls_rejection_alert(unsigned long errcode)
+{
+	// With TLS 1.3 the client finishes its handshake before the server verifies the client
+	// certificate. A rejection arrives as a fatal alert on the first read. OpenSSL reports a
+	// received alert as an SSL library error with reason SSL_AD_REASON_OFFSET (1000) + alert number.
+	if (errcode == 0 || ERR_GET_LIB(errcode) != ERR_LIB_SSL) {
+		return 0;
+	}
+
+	int reason = ERR_GET_REASON(errcode) - 1000;
+
+	switch (reason) {
+	case 40: // handshake_failure
+	case 42: // bad_certificate
+	case 43: // unsupported_certificate
+	case 44: // certificate_revoked
+	case 45: // certificate_expired
+	case 46: // certificate_unknown
+	case 48: // unknown_ca
+	case 49: // access_denied
+	case 116: // certificate_required
+		return (uint8_t)reason;
+
+	default:
+		// internal_error, decrypt_error, close_notify and everything else are not a certificate
+		// rejection.
+		return 0;
+	}
+}
+
+const char*
+as_tls_alert_name(uint8_t alert)
+{
+	switch (alert) {
+	case 40: return "handshake_failure";
+	case 42: return "bad_certificate";
+	case 43: return "unsupported_certificate";
+	case 44: return "certificate_revoked";
+	case 45: return "certificate_expired";
+	case 46: return "certificate_unknown";
+	case 48: return "unknown_ca";
+	case 49: return "access_denied";
+	case 116: return "certificate_required";
+	default: return "";
+	}
+}
+
+bool
+as_tls_validate(as_socket* sock)
+{
+	// Process pending protocol records (TLS 1.3 NewSessionTicket, KeyUpdate) without consuming
+	// application data: SSL_peek leaves application bytes for the next SSL_read.
+	char b;
+	ERR_clear_error();
+
+	int rv = SSL_peek(sock->ssl, &b, 1);
+
+	if (rv > 0) {
+		// Unexpected application data on an idle connection.
+		return false;
+	}
+
+	int sslerr = SSL_get_error(sock->ssl, rv);
+
+	if (sslerr == SSL_ERROR_WANT_READ || sslerr == SSL_ERROR_WANT_WRITE) {
+		ERR_clear_error();
+
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(LIBRESSL_VERSION_NUMBER)
+		// A partly received record is not an idle connection.
+		if (SSL_has_pending(sock->ssl)) {
+			return false;
+		}
+#endif
+		return true;
+	}
+
+	if (sslerr == SSL_ERROR_SSL && ! sock->tls_received) {
+		sock->tls_alert = as_tls_rejection_alert(ERR_peek_error());
+	}
+	ERR_clear_error();
+	return false;
 }
 
 int

@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include <aerospike/aerospike.h>
+#include <aerospike/aerospike_info.h>
 #include <aerospike/aerospike_key.h>
 #include <aerospike/as_cluster.h>
 #include <aerospike/as_config.h>
@@ -378,6 +379,7 @@ TEST(discovery_status_codes, "U-1 discovery status values and strings are fixed"
 	assert_int_eq(AEROSPIKE_ERR_TRANSLATION_MISS, -25);
 	assert_int_eq(AEROSPIKE_ERR_TRANSLATION_COLLISION, -26);
 	assert_int_eq(AEROSPIKE_ERR_SEED_DISCOVERY_FAILED, -27);
+	assert_int_eq(AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING, -28);
 	assert_int_eq(AEROSPIKE_METRICS_CONFLICT, -20);
 	assert_string_eq(as_error_string(AEROSPIKE_ERR_TRANSLATION_MISS),
 		"AEROSPIKE_ERR_TRANSLATION_MISS");
@@ -385,6 +387,8 @@ TEST(discovery_status_codes, "U-1 discovery status values and strings are fixed"
 		"AEROSPIKE_ERR_TRANSLATION_COLLISION");
 	assert_string_eq(as_error_string(AEROSPIKE_ERR_SEED_DISCOVERY_FAILED),
 		"AEROSPIKE_ERR_SEED_DISCOVERY_FAILED");
+	assert_string_eq(as_error_string(AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING),
+		"AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING");
 }
 
 TEST(discovery_topology_neutral_names, "U-11 public discovery surface has no topology-specific names")
@@ -937,15 +941,31 @@ TEST(discovery_conformance_merge, "L1 merge rows publish one snapshot per discov
 	hosts_destroy(empty);
 }
 
-// The cluster's collision message for name2 colliding with the earlier owner name1.
+// The cluster's collision message for peer, whose shared hosts and their owners are list (Java
+// collisionMessage). The pre-connect check never stops on a socket, so nothing is "Not tried".
 static const char*
-collision_text(char* buf, size_t size, const char* translator, const char* name1,
-	const char* name2, const char* host, uint16_t port)
+collision_text(char* buf, size_t size, const char* translator, const char* peer,
+	const char* list)
 {
-	snprintf(buf, size, "Address translator %s translated nodes %s and %s to the same address "
-		"%s:%u. Give each node its own reachable address or mapping", translator, name1, name2,
-		host, (unsigned)port);
+	snprintf(buf, size, "Address translator %s left node %s with no address of its own: %s. "
+		"Give each node its own reachable address or mapping", translator, peer, list);
 	return buf;
+}
+
+static bool
+collision_nodes_are(const as_conformance_collisions* out, const char* const* names,
+	uint32_t size)
+{
+	if (out->nodes_size != size) {
+		return false;
+	}
+
+	for (uint32_t i = 0; i < size; i++) {
+		if (strcmp(out->nodes[i], names[i]) != 0) {
+			return false;
+		}
+	}
+	return true;
 }
 
 static uint32_t
@@ -988,11 +1008,11 @@ TEST(discovery_conformance_collision, "L1 collision rows report every colliding 
 	assert_int_eq(out.nodes_size, 1);
 	assert_string_eq(out.nodes[0], "C");
 	assert_int_eq(out.errors_size, 2);
-	// One message per colliding peer, each naming the other peer first, as the cluster logs.
+	// One message per colliding peer, naming the other peer as the owner, as the cluster logs.
 	assert_string_eq(out.errors[0],
-		collision_text(text, sizeof(text), "static-map", "B", "A", "203.0.113.1", 3000));
+		collision_text(text, sizeof(text), "static-map", "A", "203.0.113.1:3000 is used by B"));
 	assert_string_eq(out.errors[1],
-		collision_text(text, sizeof(text), "static-map", "A", "B", "203.0.113.1", 3000));
+		collision_text(text, sizeof(text), "static-map", "B", "203.0.113.1:3000 is used by A"));
 	as_conformance_collisions_destroy(&out);
 	assert_null(out.nodes);
 	assert_null(out.errors);
@@ -1029,9 +1049,9 @@ TEST(discovery_conformance_collision, "L1 collision rows report every colliding 
 	assert_int_eq(out.nodes_size, 0);
 	assert_int_eq(out.errors_size, 2);
 	assert_string_eq(out.errors[0],
-		collision_text(text, sizeof(text), "port-map", "B", "A", "lb.example.com", 30001));
+		collision_text(text, sizeof(text), "port-map", "A", "lb.example.com:30001 is used by B"));
 	assert_string_eq(out.errors[1],
-		collision_text(text, sizeof(text), "port-map", "A", "B", "lb.example.com", 30001));
+		collision_text(text, sizeof(text), "port-map", "B", "lb.example.com:30001 is used by A"));
 	as_conformance_collisions_destroy(&out);
 
 	// Same host, distinct ports: no collision.
@@ -1095,13 +1115,42 @@ TEST(discovery_conformance_collision, "L1 collision rows report every colliding 
 	assert_null(out.errors);
 	assert_int_eq(out.errors_size, 0);
 
+	// Consecutive endpoints of one name are one peer; a name after another peer is a repeat.
 	as_endpoint repeated[] = {
 		{.node_name = "A", .host = "10.0.0.1", .port = 3000},
-		{.node_name = "A", .host = "10.0.0.2", .port = 3000}
+		{.node_name = "B", .host = "10.0.0.2", .port = 3000},
+		{.node_name = "A", .host = "10.0.0.3", .port = 3000}
 	};
-	assert_int_eq(as_discovery_conformance_collision(&err, &translation, repeated, 2, &out),
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, repeated, 3, &out),
 		AEROSPIKE_ERR_PARAM);
 	assert_not_null(strstr(err.message, "repeat node name A"));
+	assert_null(out.nodes);
+
+	as_endpoint two_tls[] = {
+		{.node_name = "A", .tls_name = "a1", .host = "10.0.0.1", .port = 3000},
+		{.node_name = "A", .tls_name = "a2", .host = "10.0.0.2", .port = 3000}
+	};
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, two_tls, 2, &out),
+		AEROSPIKE_ERR_PARAM);
+	assert_not_null(strstr(err.message, "peer A has more than one TLS name"));
+	two_tls[1].tls_name = NULL;
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, two_tls, 2, &out),
+		AEROSPIKE_ERR_PARAM);
+
+	// A host repeated within a peer, also when only the case differs.
+	as_endpoint repeated_host[] = {
+		{.node_name = "A", .host = "node-a.example", .port = 3000},
+		{.node_name = "A", .host = "Node-A.example", .port = 3000}
+	};
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, repeated_host, 2, &out),
+		AEROSPIKE_ERR_PARAM);
+	assert_not_null(strstr(err.message, "peer A repeats host Node-A.example:3000"));
+	repeated_host[1].port = 3001;
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, repeated_host, 2, &out),
+		AEROSPIKE_OK);
+	assert_int_eq(out.nodes_size, 1);
+	assert_int_eq(out.errors_size, 0);
+	as_conformance_collisions_destroy(&out);
 
 	ports[1].host = NULL;
 	assert_int_eq(as_discovery_conformance_collision(&err, &translation, ports, 2, &out),
@@ -1124,6 +1173,194 @@ TEST(discovery_conformance_collision, "L1 collision rows report every colliding 
 	assert_int_eq(as_discovery_conformance_collision(&err, &translation, peers, 2, NULL),
 		AEROSPIKE_ERR_PARAM);
 	as_conformance_collisions_destroy(NULL);
+}
+
+TEST(discovery_conformance_collision_hosts, "FR-46 collision peers with several hosts skip shared hosts and keep their own")
+{
+	char text[512];
+	as_error err;
+	as_conformance_collisions out;
+	as_conformance_translation translation = {
+		.kind = AS_TRANSLATOR_PASS_THROUGH,
+		.on_miss = AS_TRANSLATION_PASS_THROUGH
+	};
+
+	// Partial overlap: each peer keeps its other host, for every translator.
+	as_endpoint partial[] = {
+		{.node_name = "A", .host = "h", .port = 31001},
+		{.node_name = "A", .host = "h", .port = 31002},
+		{.node_name = "B", .host = "h", .port = 31001},
+		{.node_name = "B", .host = "h", .port = 31003}
+	};
+	const char* both[] = {"A", "B"};
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, partial, 4, &out),
+		AEROSPIKE_OK);
+	assert_true(collision_nodes_are(&out, both, 2));
+	assert_int_eq(out.errors_size, 0);
+	as_conformance_collisions_destroy(&out);
+
+	as_addr_map port_entries[] = {
+		{"10.0.0.1:3000", "lb.example.com:30001"}, {"10.0.0.2:3000", "lb.example.com:30001"},
+		{"10.0.0.3:3000", "lb.example.com:30003"}, {"10.0.0.4:3000", "lb.example.com:30004"}
+	};
+	as_endpoint mapped[] = {
+		{.node_name = "A", .host = "10.0.0.1", .port = 3000},
+		{.node_name = "A", .host = "10.0.0.3", .port = 3000},
+		{.node_name = "B", .host = "10.0.0.2", .port = 3000},
+		{.node_name = "B", .host = "10.0.0.4", .port = 3000}
+	};
+	translation.kind = AS_TRANSLATOR_PORT_MAP;
+	translation.map = port_entries;
+	translation.map_size = 4;
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, mapped, 4, &out),
+		AEROSPIKE_OK);
+	assert_true(collision_nodes_are(&out, both, 2));
+	assert_int_eq(out.errors_size, 0);
+	as_conformance_collisions_destroy(&out);
+
+	// One side overlap through static-map: only the peer left without a host collides.
+	as_addr_map ip_entries[] = {
+		{"10.0.0.1", "203.0.113.1"}, {"10.0.0.2", "203.0.113.1"}, {"10.0.0.3", "203.0.113.3"}
+	};
+	as_endpoint one_side[] = {
+		{.node_name = "A", .host = "10.0.0.1", .port = 3000},
+		{.node_name = "A", .host = "10.0.0.3", .port = 3000},
+		{.node_name = "B", .host = "10.0.0.2", .port = 3000}
+	};
+	const char* only_a[] = {"A"};
+	translation.kind = AS_TRANSLATOR_STATIC_MAP;
+	translation.map = ip_entries;
+	translation.map_size = 3;
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, one_side, 3, &out),
+		AEROSPIKE_OK);
+	assert_true(collision_nodes_are(&out, only_a, 1));
+	assert_int_eq(out.errors_size, 1);
+	assert_string_eq(out.errors[0],
+		collision_text(text, sizeof(text), "static-map", "B", "203.0.113.1:3000 is used by A"));
+	as_conformance_collisions_destroy(&out);
+
+	// Shared hosts are all found before any peer is validated: B shares :31001 with A and :31002
+	// with C, so B and C have nothing left while A keeps :31003.
+	as_endpoint before_removal[] = {
+		{.node_name = "A", .host = "h", .port = 31001},
+		{.node_name = "A", .host = "h", .port = 31003},
+		{.node_name = "B", .host = "h", .port = 31001},
+		{.node_name = "B", .host = "h", .port = 31002},
+		{.node_name = "C", .host = "h", .port = 31002}
+	};
+	translation.kind = AS_TRANSLATOR_PASS_THROUGH;
+	translation.map = NULL;
+	translation.map_size = 0;
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, before_removal, 5, &out),
+		AEROSPIKE_OK);
+	assert_true(collision_nodes_are(&out, only_a, 1));
+	assert_int_eq(out.errors_size, 2);
+	assert_string_eq(out.errors[0], collision_text(text, sizeof(text), "pass-through", "B",
+		"h:31001 is used by A, h:31002 is used by C"));
+	assert_string_eq(out.errors[1],
+		collision_text(text, sizeof(text), "pass-through", "C", "h:31002 is used by B"));
+	as_conformance_collisions_destroy(&out);
+
+	// A chain shares every host, and B's message names both of its owners.
+	as_endpoint chain[] = {
+		{.node_name = "A", .host = "h", .port = 31001},
+		{.node_name = "B", .host = "h", .port = 31001},
+		{.node_name = "B", .host = "h", .port = 31002},
+		{.node_name = "C", .host = "h", .port = 31002}
+	};
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, chain, 4, &out),
+		AEROSPIKE_OK);
+	assert_int_eq(out.nodes_size, 0);
+	assert_int_eq(out.errors_size, 3);
+	assert_string_eq(out.errors[1], collision_text(text, sizeof(text), "pass-through", "B",
+		"h:31001 is used by A, h:31002 is used by C"));
+	as_conformance_collisions_destroy(&out);
+
+	// Every host shared: one message per peer, listing both hosts.
+	as_endpoint every[] = {
+		{.node_name = "A", .host = "h", .port = 31001},
+		{.node_name = "A", .host = "h", .port = 31002},
+		{.node_name = "B", .host = "h", .port = 31001},
+		{.node_name = "B", .host = "h", .port = 31002}
+	};
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, every, 4, &out),
+		AEROSPIKE_OK);
+	assert_int_eq(out.nodes_size, 0);
+	assert_int_eq(out.errors_size, 2);
+	assert_string_eq(out.errors[0], collision_text(text, sizeof(text), "pass-through", "A",
+		"h:31001 is used by B, h:31002 is used by B"));
+	assert_string_eq(out.errors[1], collision_text(text, sizeof(text), "pass-through", "B",
+		"h:31001 is used by A, h:31002 is used by A"));
+	as_conformance_collisions_destroy(&out);
+
+	// Hostnames compare case-insensitively, and a peer is reported on its own spelling.
+	as_endpoint cased[] = {
+		{.node_name = "A", .host = "AS.Priv.Example.com", .port = 31001},
+		{.node_name = "B", .host = "as.priv.example.com", .port = 31001},
+		{.node_name = "B", .host = "as.priv.example.com", .port = 31002}
+	};
+	const char* only_b[] = {"B"};
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, cased, 3, &out),
+		AEROSPIKE_OK);
+	assert_true(collision_nodes_are(&out, only_b, 1));
+	assert_int_eq(out.errors_size, 1);
+	assert_string_eq(out.errors[0], collision_text(text, sizeof(text), "pass-through", "A",
+		"AS.Priv.Example.com:31001 is used by B"));
+	as_conformance_collisions_destroy(&out);
+
+	// Five shared hosts: the first three are listed, then how many more.
+	as_endpoint many[] = {
+		{.node_name = "A", .host = "h", .port = 1},
+		{.node_name = "A", .host = "h", .port = 2},
+		{.node_name = "A", .host = "h", .port = 3},
+		{.node_name = "A", .host = "h", .port = 4},
+		{.node_name = "A", .host = "h", .port = 5},
+		{.node_name = "B", .host = "h", .port = 1},
+		{.node_name = "C", .host = "h", .port = 2},
+		{.node_name = "D", .host = "h", .port = 3},
+		{.node_name = "E", .host = "h", .port = 4},
+		{.node_name = "F", .host = "h", .port = 5}
+	};
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, many, 10, &out),
+		AEROSPIKE_OK);
+	assert_int_eq(out.nodes_size, 0);
+	assert_int_eq(out.errors_size, 6);
+	assert_string_eq(out.errors[0], collision_text(text, sizeof(text), "pass-through", "A",
+		"h:1 is used by B, h:2 is used by C, h:3 is used by D and 2 more"));
+	assert_int_eq(collision_errors_naming(&out, "Not tried"), 0);
+	as_conformance_collisions_destroy(&out);
+
+	// A strict miss drops only that host: A keeps 203.0.113.3. M misses on every host, so it is
+	// neither a node nor a collision.
+	as_endpoint miss[] = {
+		{.node_name = "A", .host = "10.0.0.9", .port = 3000},
+		{.node_name = "A", .host = "10.0.0.3", .port = 3000},
+		{.node_name = "M", .host = "10.0.0.8", .port = 3000},
+		{.node_name = "M", .host = "10.0.0.9", .port = 3000},
+		{.node_name = "B", .host = "10.0.0.1", .port = 3000},
+		{.node_name = "C", .host = "10.0.0.2", .port = 3000}
+	};
+	translation.kind = AS_TRANSLATOR_STATIC_MAP;
+	translation.on_miss = AS_TRANSLATION_STRICT;
+	translation.map = ip_entries;
+	translation.map_size = 3;
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, miss, 6, &out),
+		AEROSPIKE_OK);
+	assert_true(collision_nodes_are(&out, only_a, 1));
+	assert_int_eq(out.errors_size, 2);
+	assert_int_eq(collision_errors_naming(&out, "left node M "), 0);
+	assert_int_eq(collision_errors_naming(&out, "used by M"), 0);
+	as_conformance_collisions_destroy(&out);
+
+	// The strict miss leaves A only the shared host, so A collides too.
+	miss[1].host = "10.0.0.1";
+	assert_int_eq(as_discovery_conformance_collision(&err, &translation, miss, 6, &out),
+		AEROSPIKE_OK);
+	assert_int_eq(out.nodes_size, 0);
+	assert_int_eq(out.errors_size, 3);
+	assert_string_eq(out.errors[0],
+		collision_text(text, sizeof(text), "static-map", "A", "203.0.113.1:3000 is used by B"));
+	as_conformance_collisions_destroy(&out);
 }
 
 //---------------------------------
@@ -1412,6 +1649,7 @@ typedef struct binding_ctx_s {
 	uint32_t instance_destroyed;
 	uint32_t udata_destroyed;
 	bool periodic;
+	bool deadline;
 	bool invalid;
 	as_status fail;
 	uint32_t options_size;
@@ -1419,6 +1657,13 @@ typedef struct binding_ctx_s {
 
 static bool
 binding_periodic(void* udata)
+{
+	(void)udata;
+	return true;
+}
+
+static bool
+binding_deadline(void* udata)
 {
 	(void)udata;
 	return true;
@@ -1439,6 +1684,10 @@ binding_factory(as_error* err, const as_map* options, as_seed_provider* provider
 
 	if (ctx->periodic) {
 		provider->needs_periodic_refresh = binding_periodic;
+	}
+
+	if (ctx->deadline) {
+		provider->supports_deadline = binding_deadline;
 	}
 	return AEROSPIKE_OK;
 }
@@ -1464,6 +1713,21 @@ live_config(as_config* config)
 	as_config_set_user(config, as->config.user, as->config.password);
 	config->use_services_alternate = as->config.use_services_alternate;
 	config->auth_mode = as->config.auth_mode;
+}
+
+// Release a client that is not connected, in every event-loop mode.
+static void
+binding_client_release(aerospike* client)
+{
+	if (as_event_loop_size > 0 && !as_event_single_thread) {
+		// aerospike_destroy() does nothing in async mode, so close releases the registration.
+		as_error err;
+		aerospike_close(client, &err);
+		as_config_destroy(&client->config);
+	}
+	else {
+		aerospike_destroy(client);
+	}
 }
 
 TEST(discovery_binding_mode, "U-1 binding seed callbacks are thread mode only")
@@ -1518,16 +1782,8 @@ TEST(discovery_binding_mode, "U-1 binding seed callbacks are thread mode only")
 	assert_int_eq(ctx.udata_destroyed, 1);
 	assert_false(client.config.discovery.binding_provider);
 
-	if (as_event_loop_size > 0 && !as_event_single_thread) {
-		// aerospike_destroy() does nothing in async mode, so close releases the registration.
-		aerospike_close(&client, &err);
-		assert_int_eq(other, 1);
-		as_config_destroy(&client.config);
-	}
-	else {
-		aerospike_destroy(&client);
-		assert_int_eq(other, 1);
-	}
+	binding_client_release(&client);
+	assert_int_eq(other, 1);
 	assert_int_eq(ctx.instance_destroyed, 1);
 	assert_int_eq(ctx.udata_destroyed, 1);
 }
@@ -1647,14 +1903,241 @@ TEST(discovery_binding_reconnect, "U-1 sync close destroys the binding instance,
 	assert_int_eq(ctx.instance_destroyed, 2);
 	assert_int_eq(ctx.udata_destroyed, 0);
 
-	// Tend mode is still rejected for the rebuilt binding provider.
+	// Tend mode is still rejected for the rebuilt binding provider, before the factory is called.
 	client->config.discovery.execution_mode = AS_DISCOVERY_EXECUTION_TEND;
 	assert_int_eq(aerospike_connect(client, &err), AEROSPIKE_ERR_PARAM);
 	assert_message(err, "Binding seed provider requires thread execution mode");
 	assert_null(client->cluster);
-	assert_int_eq(ctx.factory_calls, 4);
+	assert_int_eq(ctx.factory_calls, 3);
+	assert_int_eq(ctx.instance_destroyed, 2);
+	assert_false(client->config.discovery.provider_registered);
+
+	aerospike_destroy(client);
+	assert_int_eq(ctx.instance_destroyed, 2);
+	assert_int_eq(ctx.udata_destroyed, 1);
+}
+
+static as_status
+binding_register_named(as_config* config, const char* name, binding_ctx* ctx, as_error* err)
+{
+	return as_config_register_binding_seed_provider(config, name, binding_factory,
+		binding_udata_destroy, ctx, err);
+}
+
+TEST(discovery_binding_registered, "U-1 a binding factory registered under a name builds nothing, shares the names, and is selected in thread mode only as a binding provider")
+{
+	as_config config;
+	as_error err;
+	binding_ctx ctx = {0};
+	binding_ctx regular = {0};
+	binding_ctx rejected = {0};
+	char needle[64];
+
+	as_config_init(&config);
+
+	static const char* const providers[] = {"static", "dns", "aws-tags"};
+
+	for (uint32_t i = 0; i < 3; i++) {
+		assert_int_eq(binding_register_named(&config, providers[i], &rejected, &err),
+			AEROSPIKE_ERR_PARAM);
+		snprintf(needle, sizeof(needle), "'%s': built-in name", providers[i]);
+		assert_message(err, needle);
+	}
+
+	assert_int_eq(binding_register_named(&config, NULL, &rejected, &err), AEROSPIKE_ERR_PARAM);
+	assert_int_eq(binding_register_named(&config, "", &rejected, &err), AEROSPIKE_ERR_PARAM);
+	assert_int_eq(binding_register_named(NULL, "py", &rejected, &err), AEROSPIKE_ERR_PARAM);
+	assert_int_eq(as_config_register_binding_seed_provider(&config, "py", NULL,
+		binding_udata_destroy, &rejected, &err), AEROSPIKE_ERR_PARAM);
+	assert_message(err, "Invalid seed provider factory for 'py': null");
+
+	assert_int_eq(binding_register_named(&config, "py", &ctx, &err), AEROSPIKE_OK);
+	assert_int_eq(as_config_register_seed_provider(&config, "regular", binding_factory,
+		binding_udata_destroy, &regular, &err), AEROSPIKE_OK);
+
+	// Binding and other factories share one set of names.
+	assert_int_eq(binding_register_named(&config, "py", &rejected, &err), AEROSPIKE_ERR_PARAM);
+	assert_message(err, "Invalid seed provider name 'py': already registered");
+	assert_int_eq(binding_register_named(&config, "regular", &rejected, &err),
+		AEROSPIKE_ERR_PARAM);
+	assert_message(err, "Invalid seed provider name 'regular': already registered");
+	assert_int_eq(as_config_register_seed_provider(&config, "py", binding_factory,
+		binding_udata_destroy, &rejected, &err), AEROSPIKE_ERR_PARAM);
+	assert_message(err, "Invalid seed provider name 'py': already registered");
+
+	// Registering builds nothing, and a failed registration leaves udata with the caller.
+	assert_int_eq(ctx.factory_calls, 0);
+	assert_int_eq(rejected.factory_calls, 0);
+	assert_int_eq(rejected.udata_destroyed, 0);
+	assert_false(config.discovery.provider_registered);
+
+	// In tend mode the select fails before the factory is called.
+	config.discovery.execution_mode = AS_DISCOVERY_EXECUTION_TEND;
+	assert_int_eq(as_config_select_seed_provider(&config, "py", NULL, &err), AEROSPIKE_ERR_PARAM);
+	assert_string_eq(err.message,
+		"Invalid seed provider 'py': Binding seed provider requires thread execution mode");
+	assert_int_eq(ctx.factory_calls, 0);
+	assert_false(config.discovery.provider_registered);
+	assert_null(config.discovery.recipe);
+
+	config.discovery.execution_mode = AS_DISCOVERY_EXECUTION_THREAD;
+	assert_int_eq(as_config_select_seed_provider(&config, "py", NULL, &err), AEROSPIKE_OK);
+	assert_int_eq(ctx.factory_calls, 1);
+	assert_true(config.discovery.provider_registered);
+	assert_true(config.discovery.binding_provider);
+	assert_true(config.discovery.recipe->binding);
+	assert_string_eq(config.discovery.provider.name, "binding");
+
+	// A failed select in tend mode keeps the selected binding provider.
+	config.discovery.execution_mode = AS_DISCOVERY_EXECUTION_TEND;
+	assert_int_eq(as_config_select_seed_provider(&config, "py", NULL, &err), AEROSPIKE_ERR_PARAM);
+	assert_int_eq(ctx.factory_calls, 1);
+	assert_int_eq(ctx.instance_destroyed, 0);
+	assert_true(config.discovery.binding_provider);
+	config.discovery.execution_mode = AS_DISCOVERY_EXECUTION_THREAD;
+
+	// A regular name replaces it and clears the flag.
+	assert_int_eq(as_config_select_seed_provider(&config, "regular", NULL, &err), AEROSPIKE_OK);
+	assert_int_eq(regular.factory_calls, 1);
+	assert_int_eq(ctx.instance_destroyed, 1);
+	assert_false(config.discovery.binding_provider);
+	assert_false(config.discovery.recipe->binding);
+
+	assert_int_eq(as_config_select_seed_provider(&config, "py", NULL, &err), AEROSPIKE_OK);
+	assert_int_eq(ctx.factory_calls, 2);
+	assert_int_eq(regular.instance_destroyed, 1);
+	assert_true(config.discovery.binding_provider);
+
+	as_config_destroy(&config);
+	assert_int_eq(ctx.instance_destroyed, 2);
+	assert_int_eq(ctx.udata_destroyed, 1);
+	assert_int_eq(regular.instance_destroyed, 1);
+	assert_int_eq(regular.udata_destroyed, 1);
+	assert_int_eq(rejected.udata_destroyed, 0);
+}
+
+TEST(discovery_binding_registered_deadline, "U-1 FR-2 a named binding provider that is periodic and supports a deadline is still thread mode only")
+{
+	as_config config;
+	as_error err;
+	binding_ctx ctx = {.periodic = true, .deadline = true};
+
+	as_config_init(&config);
+	as_config_add_host(&config, "127.0.0.1", 3000);
+	assert_int_eq(binding_register_named(&config, "py", &ctx, &err), AEROSPIKE_OK);
+
+	config.discovery.execution_mode = AS_DISCOVERY_EXECUTION_TEND;
+	assert_int_eq(as_config_select_seed_provider(&config, "py", NULL, &err), AEROSPIKE_ERR_PARAM);
+	assert_message(err, "Binding seed provider requires thread execution mode");
+	assert_int_eq(ctx.factory_calls, 0);
+
+	config.discovery.execution_mode = AS_DISCOVERY_EXECUTION_THREAD;
+	assert_int_eq(as_config_select_seed_provider(&config, "py", NULL, &err), AEROSPIKE_OK);
+	assert_true(config.discovery.binding_provider);
+	assert_true(config.discovery.provider.needs_periodic_refresh(NULL));
+	assert_true(config.discovery.provider.supports_deadline(NULL));
+
+	// Switching to tend after the selection fails connect before any cluster work.
+	config.discovery.execution_mode = AS_DISCOVERY_EXECUTION_TEND;
+
+	aerospike client;
+	aerospike_init(&client, &config);
+	assert_int_eq(aerospike_connect(&client, &err), AEROSPIKE_ERR_PARAM);
+	assert_message(err, "Binding seed provider requires thread execution mode");
+	assert_null(client.cluster);
+	assert_int_eq(ctx.factory_calls, 1);
+	assert_int_eq(ctx.instance_destroyed, 0);
+
+	binding_client_release(&client);
+	assert_int_eq(ctx.instance_destroyed, 1);
+	assert_int_eq(ctx.udata_destroyed, 1);
+}
+
+TEST(discovery_binding_registered_tend_contrast, "U-1 FR-2 the same periodic factory with a deadline, registered as a regular one, passes the binding check and connects in tend mode")
+{
+	if (as->config.tls.enable) {
+		info("skipped: lifecycle test does not copy TLS configuration");
+		return;
+	}
+
+	as_config config;
+	as_error err;
+	binding_ctx regular = {.periodic = true, .deadline = true};
+	live_config(&config);
+	assert_int_eq(as_config_register_seed_provider(&config, "regular", binding_factory,
+		binding_udata_destroy, &regular, &err), AEROSPIKE_OK);
+	config.discovery.execution_mode = AS_DISCOVERY_EXECUTION_TEND;
+	assert_int_eq(as_config_select_seed_provider(&config, "regular", NULL, &err),
+		AEROSPIKE_OK);
+	assert_false(config.discovery.binding_provider);
+
+	aerospike* live = aerospike_new(&config);
+	assert_int_eq(aerospike_connect(live, &err), AEROSPIKE_OK);
+	assert_not_null(live->cluster);
+	assert_int_eq(regular.factory_calls, 1);
+	aerospike_close(live, &err);
+
+	if (as_event_loop_size == 0 || as_event_single_thread) {
+		aerospike_destroy(live);
+	}
+	assert_int_eq(regular.instance_destroyed, 1);
+	assert_int_eq(regular.udata_destroyed, 1);
+}
+
+TEST(discovery_binding_registered_reconnect, "U-1 a named binding provider is rebuilt as a binding provider by reconnect, and tend mode fails reconnect before the factory")
+{
+	if (as->config.tls.enable) {
+		info("skipped: lifecycle test does not copy TLS configuration");
+		return;
+	}
+
+	if (as_event_loop_size > 0 && !as_event_single_thread) {
+		info("skipped: async close does not keep the registration");
+		return;
+	}
+
+	as_config config;
+	as_error err;
+	binding_ctx ctx = {0};
+
+	live_config(&config);
+	assert_int_eq(binding_register_named(&config, "py", &ctx, &err), AEROSPIKE_OK);
+	assert_int_eq(as_config_select_seed_provider(&config, "py", NULL, &err), AEROSPIKE_OK);
+	assert_int_eq(ctx.factory_calls, 1);
+
+	aerospike* client = aerospike_new(&config);
+	assert_int_eq(aerospike_connect(client, &err), AEROSPIKE_OK);
+	assert_true(client->config.discovery.binding_provider);
+	assert_int_eq(ctx.factory_calls, 1);
+
+	aerospike_close(client, &err);
+	assert_int_eq(ctx.instance_destroyed, 1);
+	assert_false(client->config.discovery.binding_provider);
+	assert_true(client->config.discovery.recipe->binding);
+
+	assert_int_eq(aerospike_connect(client, &err), AEROSPIKE_OK);
+	assert_int_eq(ctx.factory_calls, 2);
+	assert_true(client->config.discovery.binding_provider);
+	assert_string_eq(client->config.discovery.provider.name, "binding");
+
+	aerospike_close(client, &err);
 	assert_int_eq(ctx.instance_destroyed, 2);
 
+	// Tend mode after close fails the connect without a factory call or an installed instance.
+	client->config.discovery.execution_mode = AS_DISCOVERY_EXECUTION_TEND;
+	assert_int_eq(aerospike_connect(client, &err), AEROSPIKE_ERR_PARAM);
+	assert_message(err, "Binding seed provider requires thread execution mode");
+	assert_null(client->cluster);
+	assert_int_eq(ctx.factory_calls, 2);
+	assert_false(client->config.discovery.provider_registered);
+
+	// Back in thread mode the next connect builds it again.
+	client->config.discovery.execution_mode = AS_DISCOVERY_EXECUTION_THREAD;
+	assert_int_eq(aerospike_connect(client, &err), AEROSPIKE_OK);
+	assert_int_eq(ctx.factory_calls, 3);
+	assert_true(client->config.discovery.binding_provider);
+
+	aerospike_close(client, &err);
 	aerospike_destroy(client);
 	assert_int_eq(ctx.instance_destroyed, 3);
 	assert_int_eq(ctx.udata_destroyed, 1);
@@ -1777,7 +2260,7 @@ connect_on_miss(as_translation_miss_policy on_miss, as_error* err, bool* connect
 	return status;
 }
 
-TEST(discovery_on_miss_range, "U-2 FR-44 an on_miss other than pass-through or strict fails connect with AEROSPIKE_ERR_PARAM")
+TEST(discovery_on_miss_range, "U-2 FR-44 an on_miss other than pass-through or strict fails connect with AEROSPIKE_ERR_PARAM, and strict with no map rejects the seed with -25")
 {
 	if (as->config.tls.enable) {
 		info("skipped: on_miss test does not copy TLS configuration");
@@ -1800,8 +2283,37 @@ TEST(discovery_on_miss_range, "U-2 FR-44 an on_miss other than pass-through or s
 
 	assert_int_eq(connect_on_miss(AS_TRANSLATION_PASS_THROUGH, &err, &connected), AEROSPIKE_OK);
 	assert_true(connected);
-	assert_int_eq(connect_on_miss(AS_TRANSLATION_STRICT, &err, &connected), AEROSPIKE_OK);
-	assert_true(connected);
+
+	// With no translator or map every address misses, so strict rejects the seed. A server that
+	// advertises no service address has nothing to miss and keeps the seed.
+	const char* service = as->config.use_services_alternate ? "service-clear-alt" : "service-clear-std";
+	char* response = NULL;
+	assert_int_eq(aerospike_info_any(as, &err, NULL, service, &response), AEROSPIKE_OK);
+	char* value = response ? strchr(response, '\t') : NULL;
+	bool advertised = value && value[1] != 0 && value[1] != '\n';
+	free(response);
+
+	as_status status = connect_on_miss(AS_TRANSLATION_STRICT, &err, &connected);
+
+	if (! advertised) {
+		if (as->config.use_services_alternate) {
+			// An empty alternate list is the alternate-address failure, not a miss.
+			assert_int_eq(status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
+			assert_false(connected);
+		}
+		else {
+			assert_int_eq(status, AEROSPIKE_OK);
+			assert_true(connected);
+		}
+		return;
+	}
+
+	assert_int_eq(status, AEROSPIKE_ERR_TRANSLATION_MISS);
+	assert_false(connected);
+	assert_not_null(strstr(err.message, "static-map"));
+	assert_not_null(strstr(err.message,
+		as->config.use_services_alternate ? "alternate" : "standard"));
+	assert_not_null(strstr(err.message, "pass_through"));
 }
 
 //---------------------------------
@@ -2742,6 +3254,7 @@ SUITE(discovery_contract, "pluggable discovery contract tests")
 	suite_add(discovery_conformance_translate);
 	suite_add(discovery_conformance_merge);
 	suite_add(discovery_conformance_collision);
+	suite_add(discovery_conformance_collision_hosts);
 	suite_add(discovery_provider_validation);
 	suite_add(discovery_translator_validation);
 	suite_add(discovery_registration_ownership);
@@ -2751,6 +3264,10 @@ SUITE(discovery_contract, "pluggable discovery contract tests")
 	suite_add(discovery_binding_factory_errors);
 	suite_add(discovery_binding_unconnected_release);
 	suite_add(discovery_binding_reconnect);
+	suite_add(discovery_binding_registered);
+	suite_add(discovery_binding_registered_deadline);
+	suite_add(discovery_binding_registered_tend_contrast);
+	suite_add(discovery_binding_registered_reconnect);
 	suite_add(discovery_live_lifecycle);
 	suite_add(discovery_on_miss_range);
 	suite_add(discovery_factory_registration);

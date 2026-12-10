@@ -72,9 +72,19 @@ extern "C" {
 #define AS_DNS_DEFAULT_PORT 3000
 
 /**
- * Default total time in milliseconds of one DNS seed provider refresh.
+ * Total time in milliseconds of one DNS seed provider refresh when
+ * as_dns_seed_provider_config.timeout_ms is 0 and discovery runs with
+ * AS_DISCOVERY_EXECUTION_THREAD, or when the provider is called directly before
+ * any aerospike_connect() has validated it.
  */
-#define AS_DNS_DEFAULT_TIMEOUT_MS 80
+#define AS_DNS_DEFAULT_THREAD_TIMEOUT_MS 2000
+
+/**
+ * Total time in milliseconds of one DNS seed provider refresh when
+ * as_dns_seed_provider_config.timeout_ms is 0 and discovery runs with
+ * AS_DISCOVERY_EXECUTION_TEND.
+ */
+#define AS_DNS_DEFAULT_TEND_TIMEOUT_MS 80
 
 /**
  * Default port of a DNS resolver.
@@ -110,6 +120,11 @@ typedef enum as_endpoint_source_e {
 /**
  * How configured (static) seeds and discovered seeds are combined. Duplicate
  * hosts (same name and port) are removed, keeping the first occurrence.
+ *
+ * For every policy an empty merged list at initialization is a discovery
+ * failure (AEROSPIKE_ERR_SEED_DISCOVERY_FAILED), whether the provider failed
+ * or returned no hosts, except for an empty answer from the built-in static
+ * provider.
  *
  * Default: AS_SEED_MERGE
  *
@@ -159,10 +174,20 @@ typedef enum as_translation_miss_policy_e {
 	 * endpoints. A peer that cannot be added is not created: the miss is logged
 	 * at warning level as an AEROSPIKE_ERR_TRANSLATION_MISS message naming the
 	 * translator, the node, the advertised host:port and the source list, and
-	 * the peer is retried on every tend. A miss alone does not fail
-	 * aerospike_connect(). When initialization fails for another reason, such
-	 * as no reachable seed, a recorded translation error is returned instead of
-	 * the generic connection error.
+	 * the peer is retried on every tend. A miss on a peer address alone does not
+	 * fail aerospike_connect(). When initialization fails for another reason,
+	 * such as no reachable seed, a recorded translation error is returned
+	 * instead of the generic connection error.
+	 *
+	 * A seed whose own advertised addresses all miss is not used, also when the
+	 * seed is a local address: the miss is logged at warning level as
+	 * "Seed <host> <port> failed: <message>" on every seed attempt and the next
+	 * seed is tried. aerospike_connect() fails with
+	 * AEROSPIKE_ERR_TRANSLATION_MISS only when no seed is left and
+	 * fail_if_not_connected is true; force_single_node returns it directly. A
+	 * seed with at least one translated address keeps working, a server that
+	 * returns no service address is kept, and AS_TRANSLATION_PASS_THROUGH never
+	 * rejects a seed.
 	 */
 	AS_TRANSLATION_STRICT
 } as_translation_miss_policy;
@@ -195,11 +220,13 @@ typedef enum as_discovery_execution_mode_e {
 	 * tends, after that tend's reseed attempt. Only providers whose
 	 * supports_deadline returns true are eligible. The deadline is measured, not
 	 * enforced: a refresh that takes longer than tend_refresh_deadline_ms, counted
-	 * in whole milliseconds, delays that tend and its result is discarded. After
-	 * three consecutive overruns the provider is no longer refreshed and the
-	 * initialization seeds are restored until the client is recreated. An on-time
-	 * refresh resets the count. Allowed for the DNS provider, whose timeout_ms must
-	 * then not exceed tend_refresh_deadline_ms, and for custom providers whose
+	 * in whole milliseconds, delays that tend. A late call that succeeded is still
+	 * published, a warning is logged and the overrun is counted; a late call that
+	 * returns an error keeps the previous seeds. After three consecutive overruns
+	 * the provider is no longer refreshed and the last published seeds are kept
+	 * until the client is recreated. An on-time refresh resets the count; a late
+	 * one does not. Allowed for the DNS provider, whose timeout_ms must then not
+	 * exceed tend_refresh_deadline_ms, and for custom providers whose
 	 * supports_deadline returns true.
 	 */
 	AS_DISCOVERY_EXECUTION_TEND
@@ -291,13 +318,26 @@ typedef struct as_dns_seed_provider_config_s {
 
 	/**
 	 * Total time in milliseconds of one refresh, across every name, record type,
-	 * SRV target, resolver and UDP or TCP exchange. Must be > 0. It must not
-	 * exceed discovery.tend_refresh_deadline_ms with AS_DISCOVERY_EXECUTION_TEND,
-	 * or discovery.refresh_timeout_ms with AS_DISCOVERY_EXECUTION_THREAD;
+	 * SRV target, resolver and UDP or TCP exchange. 0 (default) selects the mode
+	 * default: 2000 (AS_DNS_DEFAULT_THREAD_TIMEOUT_MS) in thread mode, 80
+	 * (AS_DNS_DEFAULT_TEND_TIMEOUT_MS) in tend mode. The mode default is
+	 * resolved at each aerospike_connect() whose discovery settings pass
+	 * validation, for that client's mode, even if the connect fails later, for
+	 * example because no seed answers. A connect that fails the validation, with
+	 * AEROSPIKE_ERR_PARAM, leaves it unchanged. A provider called directly uses
+	 * 2000 until a connect has resolved it; after that it keeps the mode
+	 * default of the last connect that did.
+	 * A built provider belongs to one as_config. Registering it in two configs
+	 * is not supported. The value must not exceed
+	 * discovery.tend_refresh_deadline_ms with AS_DISCOVERY_EXECUTION_TEND, or
+	 * discovery.refresh_timeout_ms with AS_DISCOVERY_EXECUTION_THREAD;
 	 * otherwise aerospike_connect() fails with AEROSPIKE_ERR_PARAM. With the
 	 * default tend deadline of 100 ms only a local resolver answers reliably in
 	 * time.
-	 * Default: AS_DNS_DEFAULT_TIMEOUT_MS
+	 * In thread mode with the default, an unresponsive resolver holds the first
+	 * refresh of aerospike_connect(), and aerospike_close() while a refresh is
+	 * in flight, for up to about 2000 ms.
+	 * Default: 0 (mode default)
 	 */
 	uint32_t timeout_ms;
 
@@ -661,7 +701,9 @@ typedef struct as_seed_provider_s {
 	 * for a configured seed returned as given. An error at
 	 * initialization falls back to the configured seeds;
 	 * aerospike_connect() fails with AEROSPIKE_ERR_SEED_DISCOVERY_FAILED only
-	 * when none are configured. Later errors are logged and never stop tend.
+	 * when none are configured. An empty result at initialization with no
+	 * configured seed fails the same way, except for the built-in static
+	 * provider. Later errors are logged and never stop tend.
 	 *
 	 * Context: a non-binding provider whose needs_periodic_refresh returns false
 	 * runs once, at initialization, on the application thread that connects.
@@ -671,6 +713,8 @@ typedef struct as_seed_provider_s {
 	 * refresh_timeout_ms for the initial result. In AS_DISCOVERY_EXECUTION_TEND
 	 * the initial call runs on the connecting thread and later calls on the
 	 * tend thread, where it must return within tend_refresh_deadline_ms.
+	 * A call on the connecting thread has no time limit: aerospike_connect()
+	 * returns only after refresh does, and refresh_timeout_ms does not apply.
 	 *
 	 * Within one aerospike object no two refresh calls ever overlap, including
 	 * across close, re-registration (same or different udata) and reconnect. A
@@ -834,14 +878,17 @@ typedef struct as_address_translator_s {
 } as_address_translator;
 
 /**
- * Seed provider factory registered under a name with as_config_register_seed_provider(), or
- * set without a name with as_config_set_seed_provider_factory() or
- * as_config_set_binding_seed_provider(), which call it at once with an empty options map.
+ * Seed provider factory registered under a name with as_config_register_seed_provider() or
+ * as_config_register_binding_seed_provider(), or set without a name with
+ * as_config_set_seed_provider_factory() or as_config_set_binding_seed_provider(), which call it
+ * at once with an empty options map.
  * A named factory is called when the name is selected, from code with
  * as_config_select_seed_provider() or in the config file with
  * static.client.discovery.provider, on the thread that selects it or loads the file. A sync
  * aerospike_close() destroys the instance; aerospike_connect() then calls the factory again,
- * with the same options, on the thread that connects.
+ * with the same options, on the thread that connects. A binding factory selected by the file
+ * in tend mode is first called by aerospike_connect() in thread mode; see
+ * as_config_register_binding_seed_provider().
  *
  * Fill provider, which the client zeroes before the call, with a function table as for
  * as_config_set_seed_provider(), and return AEROSPIKE_OK. The client validates and copies the
@@ -933,7 +980,8 @@ typedef struct as_discovery_config_s {
 	 * logged. Must be > 0 when a discovery thread runs: for a provider that
 	 * needs periodic refresh in AS_DISCOVERY_EXECUTION_THREAD, and for every
 	 * binding provider. With the built-in DNS or AWS EC2 seed provider it must be
-	 * >= that provider's timeout_ms.
+	 * >= that provider's timeout_ms. It does not bound a call on the connecting
+	 * thread, such as the single call to a non-periodic, non-binding provider.
 	 * Default: 10000
 	 */
 	uint32_t refresh_timeout_ms;
@@ -961,8 +1009,12 @@ typedef struct as_discovery_config_s {
 	bool provider_released;
 
 	/**
-	 * True when the registered provider is a binding seed callback, which is
-	 * restricted to AS_DISCOVERY_EXECUTION_THREAD. Do not set directly.
+	 * True when the registered provider is a binding seed callback, set by
+	 * as_config_set_binding_seed_provider() or selected by name from a factory
+	 * registered with as_config_register_binding_seed_provider(), from code or
+	 * the config file. Restricted to AS_DISCOVERY_EXECUTION_THREAD. False while
+	 * no instance is built: after a sync aerospike_close(), or after the config
+	 * file selected the name in tend mode. Do not set directly.
 	 */
 	bool binding_provider;
 
@@ -981,15 +1033,17 @@ typedef struct as_discovery_config_s {
 
 	/**
 	 * @private
-	 * Seed provider factories registered with as_config_register_seed_provider(). Released by
-	 * as_config_destroy(). Do not set directly.
+	 * Seed provider factories registered with as_config_register_seed_provider() or
+	 * as_config_register_binding_seed_provider(). Released by as_config_destroy(). Do not set
+	 * directly.
 	 */
 	struct as_plugin_registry_s* registry;
 
 	/**
 	 * @private
 	 * How aerospike_connect() builds the provider again after a sync aerospike_close() released
-	 * it: set by the built-in setters, the config file and as_config_select_seed_provider(),
+	 * it, or builds a binding provider the config file selected in tend mode: set by the
+	 * built-in setters, the config file and as_config_select_seed_provider(),
 	 * NULL for a provider registered as an instance. Do not set directly.
 	 */
 	struct as_plugin_recipe_s* recipe;
@@ -1217,8 +1271,11 @@ as_discovery_pass_through_translator(as_address_translator* translator);
 
 /**
  * Initialize a DNS seed provider configuration with its defaults: no names,
- * AS_DNS_RECORD_A, AS_DNS_DEFAULT_PORT, no TLS name, AS_DNS_DEFAULT_TIMEOUT_MS
- * and the system resolvers.
+ * AS_DNS_RECORD_A, AS_DNS_DEFAULT_PORT, no TLS name, timeout_ms 0 and the
+ * system resolvers. A timeout_ms of 0 selects the mode default: 2000 in thread
+ * mode, 80 in tend mode. In thread mode an unresponsive resolver then holds the
+ * first refresh, and aerospike_close() while a refresh is in flight, for up to
+ * about 2000 ms.
  *
  * @ingroup discovery_api
  */
@@ -1300,9 +1357,10 @@ as_aws_seed_provider_config_init(as_aws_seed_provider_config* config);
  * pagination. It returns one host per instance with a non-empty address_field, with port and
  * tls_name, sorted by address and deduplicated. Instances without that field, or whose value is
  * longer than 255 bytes or contains whitespace or control characters, are skipped and counted
- * at debug level. An empty result is a success. Any failed page, HTTP error, timeout, response
- * whose root element is not DescribeInstancesResponse or allocation failure fails the refresh
- * with AEROSPIKE_ERR_CLIENT and a message that starts with
+ * at debug level. An empty result is a success; at initialization with no configured seed,
+ * aerospike_connect() then fails with AEROSPIKE_ERR_SEED_DISCOVERY_FAILED. Any failed page, HTTP
+ * error, timeout, response whose root element is not DescribeInstancesResponse or allocation
+ * failure fails the refresh with AEROSPIKE_ERR_CLIENT and a message that starts with
  * "AWS EC2 seed provider: " and includes the AWS error code and request id when EC2 returns
  * them; the client then keeps its previous seeds. Seeds returned by a seed provider are used as
  * returned, unless one equals a configured seed by name and port, so rewriting provider seeds
@@ -1455,7 +1513,8 @@ as_aws_credentials_set(as_aws_credentials* credentials, const char* access_key_i
  * mapped is false it is a miss: AS_TRANSLATION_PASS_THROUGH uses the advertised
  * host and port, AS_TRANSLATION_STRICT returns AEROSPIKE_ERR_TRANSLATION_MISS
  * naming translator_name, the node, the advertised host:port and the source
- * list.
+ * list. The cluster rejects a seed under strict when every address it
+ * advertises misses.
  *
  * On AEROSPIKE_OK, out receives a copy of the effective host and port with a
  * copy of endpoint->tls_name; the caller destroys it with as_host_destroy().
@@ -1517,27 +1576,35 @@ as_discovery_conformance_merge(as_error* err, as_seed_merge_policy policy,
 
 /**
  * Conformance entry point for one collision row: peers is the ordered list of
- * peers advertised in one peers reply, each translated as by
+ * endpoints advertised in one peers reply, each translated as by
  * as_discovery_conformance_translate() and then checked by the same collision
- * code and message the cluster uses when it parses a peers reply.
+ * code and message the cluster uses when it parses a peers reply. Consecutive
+ * endpoints with the same node_name are the hosts of one peer, in order, and
+ * share its tls_name.
  *
- * Each peer whose translated host and port is also the translated endpoint of
- * another peer collides and does not become a node. Each colliding peer is
- * reported once, with an AEROSPIKE_ERR_TRANSLATION_COLLISION message naming
- * the translator, the other peer, the colliding peer and the shared host:port,
- * so two peers on one endpoint give two messages, one naming each peer first.
- * A peer with a strict miss has no endpoint, so it is neither a node nor in a
- * collision. Every peer is a newcomer: collisions with the refreshing node,
- * live nodes and nodes validated earlier in a tend are not modeled.
+ * A translated host and port that another peer also has is shared: hostnames
+ * compare case-insensitively and nothing is resolved. Every shared host of the
+ * reply is found before any peer is checked. A shared host is never used, so a peer
+ * that still has a host of its own becomes a node, and a peer whose every host
+ * is shared collides and does not. Each colliding peer is reported once, with
+ * an AEROSPIKE_ERR_TRANSLATION_COLLISION message naming the peer, its shared
+ * hosts as it advertised them after translation with the peer that owns each
+ * (the first three, then how many more) and the translator. A strict miss
+ * drops only that host, and a peer left without hosts is neither a node nor in
+ * a collision. Every peer is a newcomer: collisions with the refreshing node,
+ * live nodes and nodes validated earlier in a tend, and hosts that answer as
+ * another node after connect, are not modeled.
  *
  * On AEROSPIKE_OK, out receives copies of the node names and messages; release
  * them with as_conformance_collisions_destroy(). On error out is zeroed and
  * nothing is left allocated.
  *
- * Returns AEROSPIKE_ERR_PARAM for invalid input: NULL arguments, no peers, a
- * peer without a node name or host, repeated node names, peers from both the
- * standard and alternate lists, or an invalid translation (including an
- * invalid port-map entry). Returns AEROSPIKE_ERR_CLIENT on allocation failure.
+ * Returns AEROSPIKE_ERR_PARAM for invalid input: NULL arguments, no peers, an
+ * endpoint without a node name or host, a node name repeated after another
+ * peer, two TLS names or a host and port repeated (hostnames compared
+ * case-insensitively) within one peer, endpoints from both the standard and
+ * alternate lists, or an invalid translation (including an invalid port-map
+ * entry). Returns AEROSPIKE_ERR_CLIENT on allocation failure.
  *
  * @ingroup discovery_api
  */

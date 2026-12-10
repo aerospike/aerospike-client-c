@@ -278,7 +278,37 @@ typedef struct as_config_tls_s {
 	 * This format is the same as Apache's SSLProtocol documented
 	 * at https://httpd.apache.org/docs/current/mod/mod_ssl.html#sslprotocol
 	 *
-	 * If not specified (NULL) the client will use "-all +TLSv1.2".
+	 * Versions can be separated by spaces, tabs or commas, for example
+	 * "TLSv1.2,+TLSv1.3". The names are TLSv1, TLSv1.1, TLSv1.2, TLSv1.3 and
+	 * all (TLS 1.0 to 1.3). SSLv2 and SSLv3 are rejected.
+	 * A string that selects no version (empty, only spaces or commas, "-all",
+	 * "-TLSv1.3", "TLSv1.2 -TLSv1.2", ...) fails with AEROSPIKE_ERR_TLS_ERROR when
+	 * the cluster is created. Use NULL for the default.
+	 *
+	 * If not specified (NULL) the client will use "-all +TLSv1.2 +TLSv1.3".
+	 * Built with OpenSSL older than 1.1.1, the default is TLS 1.2 only.
+	 *
+	 * TLS 1.3 requires OpenSSL 1.1.1 or later. With an older OpenSSL, "all" and
+	 * the default quietly leave TLS 1.3 out, while naming TLSv1.3 fails with an
+	 * error when the cluster is created.
+	 *
+	 * When TLSv1.3 is named together with an older version, every version in
+	 * between must be selected too (for example "TLSv1.2,+TLSv1.3", not
+	 * "TLSv1,+TLSv1.3"); otherwise the cluster fails to start. When TLS 1.3
+	 * comes only from "all" and an older selected version does not connect to
+	 * it (for example "all -TLSv1.2"), TLS 1.3 is not offered and a warning is
+	 * logged; the offered versions are then the same as in earlier client
+	 * releases. Two older versions with a version missing between them (for
+	 * example "-all +TLSv1 +TLSv1.2") keep OpenSSL's behavior of using only
+	 * the lowest contiguous run of versions, with a warning.
+	 *
+	 * TLSv1 and TLSv1.1 are deprecated and will be removed in a future major
+	 * release. A warning is logged when they are named explicitly (not when
+	 * they only come from "all").
+	 *
+	 * A server that requires TLS 1.3 works only once every node and client of
+	 * that TLS port supports it. For strong-consistency namespaces, upgrade
+	 * the clients before enabling TLS 1.3 on the servers.
 	 *
 	 * If you are not sure what protocols to select this option is
 	 * best left unspecified (NULL).
@@ -290,11 +320,36 @@ typedef struct as_config_tls_s {
 	/**
 	 * Specifies enabled cipher suites.
 	 *
-	 * The format is the same as OpenSSL's Cipher List Format documented
-	 * at https://www.openssl.org/docs/manmaster/apps/ciphers.html
+	 * One string holds the names for both kinds of cipher suites, separated by
+	 * colons (commas, spaces and semicolons also work):
+	 *
+	 * - TLS 1.2 and older: the format is the same as OpenSSL's Cipher List
+	 *   Format documented at https://www.openssl.org/docs/manmaster/apps/ciphers.html
+	 * - TLS 1.3: names that start with "TLS_", for example
+	 *   "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256". These take no
+	 *   '!', '-' or '+' prefix and the order sets the preference. TLS 1.3
+	 *   names need OpenSSL 1.1.1 or later.
 	 *
 	 * If not specified the OpenSSL default cipher suite described in
 	 * the ciphers documentation will be used.
+	 *
+	 * If the string names no TLS 1.3 suite while TLS 1.3 is enabled, TLS 1.3
+	 * uses OpenSSL's default suites and a warning is logged. To restrict
+	 * TLS 1.3, name the suites to allow. If the string names only TLS 1.3
+	 * suites while TLS 1.2 or older is enabled, creating the cluster fails;
+	 * add a cipher for the older versions or remove them from protocols.
+	 * TLS 1.3 names are ignored, with a warning, when TLS 1.3 is not enabled.
+	 *
+	 * Unknown TLS 1.3 names are ignored with a warning. TLS 1.3 names with a
+	 * '!', '-' or '+' prefix are ignored with a warning, unless "TLSv1.3" is
+	 * named in protocols, where they fail the cluster creation. If no usable
+	 * TLS 1.3 suite is left:
+	 * - when "TLSv1.3" is named in protocols, creating the cluster fails (the
+	 *   server does the same);
+	 * - when TLS 1.3 is only enabled by the default or by "all", so that
+	 *   strings written before TLS 1.3 support keep working, the cluster is
+	 *   created, a warning is logged and TLS 1.3 uses OpenSSL's default suites
+	 *   as if the string named no TLS 1.3 suite.
 	 *
 	 * If you are not sure what cipher suite to select this option
 	 * is best left unspecified (NULL).
@@ -681,14 +736,19 @@ typedef struct as_config_s {
 	uint32_t conn_pools_per_node;
 
 	/**
-	 * Cluster tend info command timeout in milliseconds.
+	 * Cluster tend info command timeout in milliseconds. Also bounds the TCP connect of a clear text
+	 * tend or seed connection before login (login uses login_timeout_ms). A new peer connection is
+	 * bounded by conn_timeout_ms, or by login_timeout_ms when a user is set, and by tender_interval.
 	 *
 	 * Default: 1000
 	 */
 	uint32_t conn_timeout_ms;
 
 	/**
-	 * Node login timeout in milliseconds.
+	 * Node login timeout in milliseconds. The login of a new peer also ends within
+	 * tender_interval, so with fail_if_not_connected, a cluster whose logins take longer
+	 * than tender_interval can fail to connect, because only the seed's login keeps this
+	 * timeout. Raise tender_interval in that case.
 	 * Default: 5000
 	 */
 	uint32_t login_timeout_ms;
@@ -854,13 +914,17 @@ typedef struct as_config_s {
 	 *
 	 * When true, every node must have an alternate address:
 	 * - A seed whose service-*-alt reply is empty is not used. If no seed is
-	 *   usable, aerospike_connect() fails with AEROSPIKE_ERR_INVALID_NODE when
-	 *   fail_if_not_connected is true; otherwise it logs a warning and connects
-	 *   with no nodes.
+	 *   usable, aerospike_connect() fails with
+	 *   AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING when fail_if_not_connected is
+	 *   true; otherwise it logs a warning and connects with no nodes. Each such
+	 *   seed host is logged once at warning level on every seed attempt.
 	 * - A peer that is missing from the alternate peers list, or listed with no
-	 *   hosts, is not added. It is logged at error level on every tend until it
-	 *   is fixed. During aerospike_connect() with fail_if_not_connected, when only
-	 *   the seed node is found, connect fails with AEROSPIKE_ERR_INVALID_NODE.
+	 *   hosts, is not added. It is logged at warning level on every tend until it
+	 *   is fixed. It does not fail aerospike_connect(), even when
+	 *   fail_if_not_connected is true.
+	 * - A peer that answers but has no alternate service address is an
+	 *   unreachable peer: with fail_if_not_connected, when only the seed node is
+	 *   found, connect fails with AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING.
 	 *
 	 * Each such error names use_services_alternate and alternate-access-address.
 	 *
@@ -1234,7 +1298,9 @@ as_config_set_aws_seed_provider(as_config* config, const as_aws_seed_provider_co
  *   thread, which also completes the destroy.
  * - Python: release the GIL around connect, close and destroy.
  *
- * A binding translate callback is not supported.
+ * A binding translate callback is not supported. To let the config file or
+ * as_config_select_seed_provider() select a binding provider by name, register its factory with
+ * as_config_register_binding_seed_provider() instead.
  *
  * Returns what as_config_set_seed_provider_factory() returns, and AEROSPIKE_ERR_PARAM in tend
  * mode. On failure the previous registration is unchanged.
@@ -1265,10 +1331,57 @@ as_config_set_binding_seed_provider(as_config* config, as_seed_provider_factory 
  * registered ("... '<name>': already registered"), a NULL factory, or while a client created
  * from this config is connected.
  *
+ * A factory implemented by a language binding is registered with
+ * as_config_register_binding_seed_provider() instead.
+ *
  * @relates as_config
  */
 AS_EXTERN as_status
 as_config_register_seed_provider(as_config* config, const char* name,
+	as_seed_provider_factory factory, void (*destroy)(void* udata), void* udata, as_error* err);
+
+/**
+ * Register a seed provider factory implemented by a language binding (Python, Node.js) under
+ * name, so that static.client.discovery.provider in the config file or
+ * as_config_select_seed_provider() can select it. Name, ownership and error rules are those of
+ * as_config_register_seed_provider(); binding and other factories share one set of names.
+ * Registering does not call the factory.
+ *
+ * A selected instance is a binding provider (as_discovery_config.binding_provider) and follows
+ * the threading, blocking and timeout rules of as_config_set_binding_seed_provider(): every
+ * refresh call, including the initial one, runs on the client-owned discovery thread, periodic
+ * or not, and never on the connecting or tend thread; aerospike_connect() waits at most
+ * discovery.refresh_timeout_ms for the initial result, which must be > 0. A sync
+ * aerospike_close() destroys the instance and the rebuilt instance is a binding provider too.
+ *
+ * The provider is only valid with AS_DISCOVERY_EXECUTION_THREAD, and the factory is never called
+ * in AS_DISCOVERY_EXECUTION_TEND. Registration does not check execution_mode, since the config
+ * file sets it after the registration. In tend mode:
+ * - as_config_select_seed_provider() fails with AEROSPIKE_ERR_PARAM.
+ * - The config file keeps the selection without building it, and its other keys apply.
+ *   aerospike_connect() fails with AEROSPIKE_ERR_PARAM ("Binding seed provider requires thread
+ *   execution mode"). After execution_mode is set to AS_DISCOVERY_EXECUTION_THREAD, connect
+ *   calls the factory, so a factory error shows there and not at init.
+ * - aerospike_connect() fails the same way when execution_mode is changed to tend after a
+ *   selection, also after a sync aerospike_close().
+ *
+ * The factory may enter the runtime the way refresh does. It is called on the thread that calls
+ * as_config_select_seed_provider(), on the thread that calls aerospike_init() or
+ * aerospike_new() when the config file selects it in thread mode, and on the thread that calls
+ * aerospike_connect() after each sync aerospike_close() or after a selection by the file in
+ * tend mode:
+ * - Python: aerospike_connect() runs with the GIL released, so the factory acquires it.
+ * - Node.js: with async event loops aerospike_close() ends the registration, so only connect
+ *   after a selection by the file in tend mode calls the factory, on the connecting worker
+ *   thread. A factory called from aerospike_new() or a select on the JS main thread runs on
+ *   that thread, so it must not wait for it.
+ *
+ * Returns what as_config_register_seed_provider() returns.
+ *
+ * @relates as_config
+ */
+AS_EXTERN as_status
+as_config_register_binding_seed_provider(as_config* config, const char* name,
 	as_seed_provider_factory factory, void (*destroy)(void* udata), void* udata, as_error* err);
 
 /**
@@ -1302,7 +1415,11 @@ as_config_register_address_translator(as_config* config, const char* name,
  * factory, or while a client created from this config is connected; a factory error returns
  * the factory's status. The message names the selected name. On failure the previous
  * registration is unchanged. Built-in requirements such as the thread execution mode of the
- * AWS provider do not apply here; aerospike_connect() validates every provider.
+ * AWS provider do not apply here; aerospike_connect() validates every provider. The exception
+ * is a factory registered with as_config_register_binding_seed_provider(): in
+ * AS_DISCOVERY_EXECUTION_TEND the selection fails with AEROSPIKE_ERR_PARAM ("Invalid seed
+ * provider '<name>': Binding seed provider requires thread execution mode") before the factory
+ * is called.
  *
  * @relates as_config
  */

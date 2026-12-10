@@ -1572,6 +1572,10 @@ typedef struct as_policy_info_s {
 	/**
 	 * Maximum time in milliseconds to wait for the operation to complete.
 	 *
+	 * If timeout is zero, there is no time limit, except that the TCP connect of a new clear text
+	 * connection to a cluster node is limited to 2000ms. The 2000ms limit does not apply to
+	 * aerospike_info_host(), aerospike_info_socket_address(), async info commands or TLS connections.
+	 *
 	 * Default: 1000
 	 */
 	uint32_t timeout;

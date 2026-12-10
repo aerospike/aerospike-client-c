@@ -653,16 +653,19 @@ as_node_create_socket(
 	return AEROSPIKE_OK;
 }
 
-// Documented as the connect timeout of a command with no timeouts. See as_policy_base.connect_timeout.
+// Documented as the connect timeout of a command with no timeouts (see as_policy_base.connect_timeout)
+// and of a sync info command to a node with timeout zero (see as_policy_info.timeout).
 #define AS_CONNECT_DEFAULT_TIMEOUT_MS 2000
 
 // Return the deadline of the clear text TCP connect of a new connection: the earlier of deadline_ms
-// and now + socket_timeout. A command with neither gets AS_CONNECT_DEFAULT_TIMEOUT_MS. Zero is no
-// deadline. A TLS socket keeps deadline_ms, because it is also the deadline of the TLS handshake.
+// and now + socket_timeout. A connection with neither gets AS_CONNECT_DEFAULT_TIMEOUT_MS, so a clear
+// text connect always has a deadline. Commands with no timeouts and sync info commands with timeout
+// zero get here with neither. Min connections, connection balancing, the shared memory rack reset and
+// admin commands do only with a timeout above INT32_MAX, because conn_timeout_ms and the admin
+// timeout map zero to a default. A TLS socket keeps deadline_ms, because it is also the deadline of
+// the TLS handshake.
 static uint64_t
-as_node_connect_deadline(
-	as_cluster* cluster, uint32_t socket_timeout, uint64_t deadline_ms, bool is_command
-	)
+as_node_connect_deadline(as_cluster* cluster, uint32_t socket_timeout, uint64_t deadline_ms)
 {
 	if (as_socket_get_tls_context(cluster->tls_ctx)) {
 		return deadline_ms;
@@ -678,7 +681,7 @@ as_node_connect_deadline(
 		}
 	}
 
-	if (deadline == 0 && is_command) {
+	if (deadline == 0) {
 		deadline = cf_getms() + AS_CONNECT_DEFAULT_TIMEOUT_MS;
 	}
 	return deadline;
@@ -701,7 +704,7 @@ as_node_create_connection(
 		begin = cf_getns();
 	}
 	
-	uint64_t connect_deadline = as_node_connect_deadline(node->cluster, socket_timeout, deadline_ms, is_command);
+	uint64_t connect_deadline = as_node_connect_deadline(node->cluster, socket_timeout, deadline_ms);
 	as_status status = as_node_create_socket(err, node, pool, sock, connect_deadline);
 
 	if (status) {

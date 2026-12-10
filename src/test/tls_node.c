@@ -50,6 +50,7 @@ typedef struct tnode_conn_s {
 	int verify_error;
 	bool auth;
 	uint32_t reply_delay_ms;
+	int version;
 } tnode_conn;
 
 static int tnode_conn_index = -1;
@@ -543,6 +544,13 @@ tnode_conn_run(void* arg)
 	SSL_set_fd(ssl, c->fd);
 	SSL_set_ex_data(ssl, tnode_conn_index, c);
 
+	if (c->version) {
+		// Clear the maximum first, so the minimum never exceeds it.
+		SSL_set_max_proto_version(ssl, 0);
+		SSL_set_min_proto_version(ssl, c->version);
+		SSL_set_max_proto_version(ssl, c->version);
+	}
+
 	if (c->mode == TNODE_REQUIRE_CERT) {
 		SSL_set_verify(ssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
 	}
@@ -615,6 +623,7 @@ tnode_run(void* arg)
 		c->verify_error = n->verify_error;
 		c->auth = n->auth;
 		c->reply_delay_ms = n->reply_delay_ms;
+		c->version = n->version;
 
 		int slot = -1;
 
@@ -758,6 +767,14 @@ tnode_set_mode(tnode* n, tnode_mode mode, int x509_error)
 	pthread_mutex_lock(&n->lock);
 	n->mode = mode;
 	n->verify_error = x509_error;
+	pthread_mutex_unlock(&n->lock);
+}
+
+void
+tnode_set_version(tnode* n, int version)
+{
+	pthread_mutex_lock(&n->lock);
+	n->version = version;
 	pthread_mutex_unlock(&n->lock);
 }
 

@@ -191,6 +191,9 @@
     <ClCompile Include="..\..\src\test\tls_r17.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\src\test\tls_version.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\src\test\discovery_aws.c">
       <Filter>Source Files</Filter>
     </ClCompile>

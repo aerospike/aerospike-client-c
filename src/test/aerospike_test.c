@@ -523,6 +523,7 @@ PLAN(aerospike_test)
 	plan_add(tls_setup);
 	plan_add(tls_rejection);
 	plan_add(tls_pool);
+	plan_add(tls_version);
 	plan_add(discovery_config_file);
 	plan_add(discovery_contract);
 	plan_add(discovery_translation);
@@ -591,5 +592,6 @@ PLAN(aerospike_test)
 	plan_add(transaction_async);
 	plan_add(error_detail_async);
 	plan_add(tls_rejection_async);
+	plan_add(tls_version_async);
 #endif
 }

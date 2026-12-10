@@ -107,6 +107,7 @@ struct tnode_s {
 	int verify_error;
 	bool auth;
 	uint32_t reply_delay_ms;
+	int version;
 	uint32_t counters[TNODE_COUNTER_MAX];
 
 	// Connection fds still served, -1 for a free slot, and the number of serving threads.
@@ -128,6 +129,11 @@ tnode_stop(tnode* n);
 // reports in TNODE_REJECT mode and selects the TLS alert the client sees.
 void
 tnode_set_mode(tnode* n, tnode_mode mode, int x509_error);
+
+// Applies to connections accepted from now on: accept only this TLS version (TLS1_2_VERSION or
+// TLS1_3_VERSION) instead of the one given to tnode_start(). Zero restores that one.
+void
+tnode_set_version(tnode* n, int version);
 
 // Delay in milliseconds before a record request is answered.
 void

@@ -190,6 +190,14 @@ protocols_parse_copy(char* copy, const char* original, as_tls_protocol_info* inf
 		}
 	}
 
+	// Nothing selected, for example "", "-all" or "-TLSv1.3": every handshake would fail.
+	if (protocols == AS_TLS_PROTOCOL_NONE) {
+		return as_error_update(errp, AEROSPIKE_ERR_TLS_ERROR,
+				"TLS protocols '%s' select no protocol version - name at least one "
+				"(for example TLSv1.2 or TLSv1.3), or leave protocols unset (NULL) "
+				"for the default", original);
+	}
+
 	// A version that was added and then removed is not selected.
 	explicit_old &= protocols;
 	explicit_13 = explicit_13 && (protocols & AS_TLS_PROTOCOL_TLSV1_3) != 0;

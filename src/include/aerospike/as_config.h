@@ -281,6 +281,9 @@ typedef struct as_config_tls_s {
 	 * Versions can be separated by spaces, tabs or commas, for example
 	 * "TLSv1.2,+TLSv1.3". The names are TLSv1, TLSv1.1, TLSv1.2, TLSv1.3 and
 	 * all (TLS 1.0 to 1.3). SSLv2 and SSLv3 are rejected.
+	 * A string that selects no version (empty, only spaces or commas, "-all",
+	 * "-TLSv1.3", "TLSv1.2 -TLSv1.2", ...) fails with AEROSPIKE_ERR_TLS_ERROR when
+	 * the cluster is created. Use NULL for the default.
 	 *
 	 * If not specified (NULL) the client will use "-all +TLSv1.2 +TLSv1.3".
 	 * Built with OpenSSL older than 1.1.1, the default is TLS 1.2 only.

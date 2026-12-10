@@ -303,6 +303,54 @@ fresh_defaults(tls_run* d)
 		"expected %d warning(s) containing '%s', found %u", (int)(COUNT), NEEDLE, \
 		log_count(AS_LOG_LEVEL_WARN, NEEDLE))
 
+//---------------------------------
+// Tests: protocols that select no version
+//---------------------------------
+
+TEST(tls_proto_empty_selection_errors, "protocols that select no version fail setup and quote the string")
+{
+	const char* list[] = {
+		"", " ", "\t", ",", " , ,",
+		"-TLSv1.3", "-all", "all -all", "-all -TLSv1.3",
+		"TLSv1.2 -TLSv1.2", "-all +TLSv1.2 -TLSv1.2", "-TLSv1.2 -TLSv1.3",
+		"all -TLSv1 -TLSv1.1 -TLSv1.2 -TLSv1.3",
+#if TLS_TEST_HAS_TLS13
+		"TLSv1.3 -TLSv1.3",
+#endif
+	};
+
+	for (uint32_t i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
+		char needle[128];
+		snprintf(needle, sizeof(needle), "TLS protocols '%s' select no protocol version", list[i]);
+
+		tls_run r;
+		run(&r, list[i], NULL);
+		assert_run_err(r, list[i], NULL, needle);
+		assert_warns("TLS protocols", 0);
+	}
+}
+
+TEST(tls_proto_non_empty_after_removal_ok, "selections that end non-empty after a removal still pass")
+{
+	struct {
+		const char* protocols;
+		const char* versions;
+	} cases[] = {
+		{"-all +TLSv1.1 -TLSv1.1 +TLSv1.2", "12"},
+		{"TLSv1.2 -TLSv1.3", "12"},
+		{" TLSv1.2 ", "12"},
+		{"all -TLSv1 -TLSv1.1 -TLSv1.3", "12"},
+	};
+
+	for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		tls_run r;
+		run(&r, cases[i].protocols, NULL);
+		assert_run_ok(r, cases[i].protocols, NULL);
+		assert_versions(r, cases[i].protocols, cases[i].versions);
+		assert_warns("TLS protocols", 0);
+	}
+}
+
 #if TLS_TEST_HAS_TLS13
 
 //---------------------------------
@@ -537,7 +585,7 @@ TEST(tls_proto_legacy_gap_warns, "TLS 1.0 plus 1.2 without 1.1 keeps its options
 
 TEST(tls_proto_no_spurious_warnings, "configs without gaps or explicit old versions log no protocol warnings")
 {
-	const char* list[] = {NULL, "all", "TLSv1.2", "-all +TLSv1.1 -TLSv1.1", "all -TLSv1"};
+	const char* list[] = {NULL, "all", "TLSv1.2", "-all +TLSv1.1 -TLSv1.1 +TLSv1.2", "all -TLSv1"};
 
 	for (uint32_t i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
 		tls_run r;
@@ -837,6 +885,8 @@ SUITE(tls_setup, "TLS context setup: protocols and cipher suites")
 	suite_add(tls_proto_legacy_gap_warns);
 	suite_add(tls_proto_no_spurious_warnings);
 	suite_add(tls_proto_deprecation_explicit);
+	suite_add(tls_proto_empty_selection_errors);
+	suite_add(tls_proto_non_empty_after_removal_ok);
 	suite_add(tls_cipher_none);
 	suite_add(tls_cipher_legacy_only_default_protocols);
 	suite_add(tls_cipher_legacy_only_tls12);
@@ -900,6 +950,8 @@ SUITE(tls_setup, "TLS context setup: protocols and cipher suites")
 {
 	suite_add(tls_proto_old_openssl_13_requested);
 	suite_add(tls_proto_old_openssl_defaults);
+	suite_add(tls_proto_empty_selection_errors);
+	suite_add(tls_proto_non_empty_after_removal_ok);
 	suite_add(tls_cipher_old_openssl_13_names);
 }
 

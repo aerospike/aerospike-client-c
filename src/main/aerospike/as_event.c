@@ -60,6 +60,8 @@ static pthread_mutex_t as_event_lock = PTHREAD_MUTEX_INITIALIZER;
 
 as_status aerospike_library_init(as_error* err);
 int as_batch_retry_async(as_event_command* cmd, bool timeout);
+bool as_batch_async_add_ns_bytes(as_event_command* cmd);
+void as_batch_async_ns_bytes_begin_attempt(as_event_command* cmd);
 void aerospike_destroy_internal(aerospike* as);
 static void as_event_recover_abort(as_event_command* cmd);
 static bool as_event_recover_connection(as_event_command* cmd);
@@ -591,6 +593,11 @@ as_event_add_bytes(as_event_command* cmd)
 		return;
 	}
 
+	// A batch whose keys are in more than one namespace splits its bytes between them.
+	if (cmd->type == AS_ASYNC_TYPE_BATCH && as_batch_async_add_ns_bytes(cmd)) {
+		return;
+	}
+
 	as_node_add_bytes_out(cmd->metrics, cmd->bytes_out);
 	as_node_add_bytes_in(cmd->metrics, cmd->bytes_in);
 }
@@ -695,6 +702,7 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 	cmd->metrics = NULL;
 	cmd->bytes_in = 0;
 	cmd->bytes_out = 0;
+	as_batch_async_ns_bytes_begin_attempt(cmd);
 
 	if (cmd->partition) {
 		// If in retry, need to release node from prior attempt.
@@ -1922,6 +1930,8 @@ as_event_command_free(as_event_command* cmd)
 	if (cmd->node) {
 		as_node_release(cmd->node);
 	}
+
+	as_batch_async_ns_bytes_destroy(cmd);
 
 	if (cmd->flags & AS_ASYNC_FLAGS_FREE_BUF) {
 		cf_free(cmd->buf);

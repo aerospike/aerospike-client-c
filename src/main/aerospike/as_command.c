@@ -91,6 +91,9 @@ as_command_read_message(
 as_status
 as_batch_retry(as_command* cmd, as_error* err);
 
+bool
+as_batch_add_ns_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, uint64_t bytes_in);
+
 size_t
 as_command_user_key_size(const as_key* key)
 {
@@ -686,10 +689,15 @@ as_command_prepare_error(as_command* cmd, as_error* err)
 }
 
 static inline void
-as_command_add_bytes(as_command* cmd, as_ns_metrics* metrics, uint64_t bytes_in)
+as_command_add_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, uint64_t bytes_in)
 {
 	// Only a successful RPC adds bytes. See as_metrics_namespace_snapshot.bytes_in.
 	if (!metrics) {
+		return;
+	}
+
+	// A batch whose keys are in more than one namespace splits its bytes between them.
+	if ((cmd->flags & AS_COMMAND_FLAGS_BATCH) && as_batch_add_ns_bytes(cmd, node, metrics, bytes_in)) {
 		return;
 	}
 
@@ -878,7 +886,7 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 		}
 
 		if (status == AEROSPIKE_OK) {
-			as_command_add_bytes(cmd, metrics, bytes_in);
+			as_command_add_bytes(cmd, node, metrics, bytes_in);
 			as_command_add_latencies(cmd, node, metrics, attempt_begin);
 
 			// Reset error code if retry had occurred.
@@ -945,7 +953,7 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 				case AEROSPIKE_ERR_RECORD_NOT_FOUND:
 					// Do not increment error count on record not found.
 					// Add bytes and latency metrics instead.
-					as_command_add_bytes(cmd, metrics, bytes_in);
+					as_command_add_bytes(cmd, node, metrics, bytes_in);
 					as_command_add_latencies(cmd, node, metrics, attempt_begin);
 					as_command_prepare_error(cmd, err);
 					break;

@@ -118,6 +118,12 @@ cancel_connection(as_event_command* cmd, as_error* err, int32_t source, bool ret
 
 	conn->canceling = true;
 
+	// The server rejected the client certificate with a TLS alert before it processed any command
+	// on this connection (TLS 1.3 reports the rejection on the first read). None of the pipelined
+	// commands is in doubt.
+	bool rejected = source == CANCEL_CONNECTION_SOCKET &&
+		as_event_conn_tls_alert((as_event_connection*)conn) != 0;
+
 	if (source != CANCEL_CONNECTION_TIMEOUT) {
 		assert(cmd == conn->writer || cf_ll_get_head(&conn->readers) == &cmd->pipe_link);
 	}
@@ -142,6 +148,10 @@ cancel_connection(as_event_command* cmd, as_error* err, int32_t source, bool ret
 
 		as_log_trace("Canceling reader %p on %p", walker, conn);
 		cf_ll_delete(&conn->readers, link);
+
+		if (rejected && walker->command_sent_counter > 0) {
+			walker->command_sent_counter--;
+		}
 		cancel_command(walker, err, retry, false);
 	}
 

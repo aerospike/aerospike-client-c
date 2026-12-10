@@ -95,6 +95,30 @@ int as_tls_read(
 
 int as_tls_read_non_blocking(as_socket* sock, void* bufp, size_t len);
 
+/**
+ * @private
+ * Return the TLS alert number (RFC 8446) when errcode, an OpenSSL error queue entry of a failed
+ * SSL_read(), is an alert that a server sends when it rejects the client certificate, otherwise
+ * zero. These are handshake_failure, bad_certificate, unsupported_certificate,
+ * certificate_revoked, certificate_expired, certificate_unknown, unknown_ca, access_denied and
+ * certificate_required. internal_error and every other alert are not included.
+ */
+AS_EXTERN uint8_t as_tls_rejection_alert(unsigned long errcode);
+
+/**
+ * @private
+ * Return the name of a TLS alert returned by as_tls_rejection_alert().
+ */
+AS_EXTERN const char* as_tls_alert_name(uint8_t alert);
+
+/**
+ * @private
+ * Return true if a pooled TLS socket is still usable: pending protocol records are processed and
+ * no application data, alert, close_notify or error is waiting. Sets sock->tls_alert when the
+ * server rejected the connection.
+ */
+AS_EXTERN bool as_tls_validate(as_socket* sock);
+
 int as_tls_write_once(as_socket* sock, void* buf, size_t len);
 
 int as_tls_write(as_socket* sock, void* buf, size_t len, uint32_t socket_timeout, uint64_t deadline);

@@ -384,11 +384,8 @@ as_event_read(as_event_command* cmd)
 				return AS_EVENT_TLS_NEED_WRITE;
 			}
 			else if (rv < -2) {
-				if (! as_event_socket_retry(cmd)) {
-					as_error err;
-					as_socket_error(cmd->conn->socket.fd, cmd->node, &err, AEROSPIKE_ERR_TLS_ERROR, "TLS read failed", rv);
-					as_event_socket_error(cmd, &err);
-				}
+				as_event_tls_read_failed(cmd, AEROSPIKE_ERR_TLS_ERROR, "TLS read failed", rv,
+					cmd->conn->socket.fd);
 				return AS_EVENT_READ_ERROR;
 			}
 			// as_tls_read_once doesn't return 0

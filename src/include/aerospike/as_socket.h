@@ -122,6 +122,19 @@ typedef struct as_socket_s {
 	 * after the TCP connection succeeded.
 	 */
 	bool tls_handshake_failed;
+
+	/**
+	 * Set when a TLS read returned application data on this connection. A TLS 1.3 server verifies
+	 * the client certificate after the client handshake completed, so an alert that arrives
+	 * before any data was received means the server rejected the connection.
+	 */
+	bool tls_received;
+
+	/**
+	 * TLS alert number (RFC 8446) when a read failed because the server rejected the client
+	 * certificate and no data was received yet, otherwise zero.
+	 */
+	uint8_t tls_alert;
 } as_socket;
 
 /**
@@ -282,6 +295,19 @@ as_socket_current_trim(uint64_t last_used, uint64_t max_socket_idle_ns)
  */
 int
 as_socket_validate_fd(as_socket_fd fd);
+
+/**
+ * @private
+ * Like as_socket_validate_fd(), but for a TLS socket bytes waiting in the socket buffer are TLS
+ * records and are processed without consuming application data. Protocol records, such as TLS 1.3
+ * session tickets, keep the socket valid.
+ *
+ * @return `0 : socket is connected, but no application data available.`
+ * 		`> 0 : socket buffer contains available bytes (clear text sockets only).`
+ * 		`< 0 : socket is invalid.`
+ */
+AS_EXTERN int
+as_socket_validate(as_socket* sock);
 
 /**
  * @private

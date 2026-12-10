@@ -1738,8 +1738,14 @@ as_tls_read_pending(as_socket* sock)
 int
 as_tls_read_once(as_socket* sock, void* buf, size_t len)
 {
+	if (! sock->tls_received) {
+		// A stale entry of this thread must not be classified as a rejection.
+		ERR_clear_error();
+	}
+
 	int rv = SSL_read(sock->ssl, buf, (int)len);
 	if (rv > 0) {
+		sock->tls_received = true;
 		return rv;
 	}
 	else {
@@ -1756,6 +1762,12 @@ as_tls_read_once(as_socket* sock, void* buf, size_t len)
 			errcode = ERR_get_error();
 			ERR_error_string_n(errcode, errbuf, sizeof(errbuf));
 			as_log_warn("SSL_read_once failed: %s", errbuf);
+
+			// A rejection alert before any application data: see as_tls_rejection_alert().
+			if (! sock->tls_received) {
+				sock->tls_alert = as_tls_rejection_alert(errcode);
+			}
+			ERR_clear_error();
 			return -3;
 		case SSL_ERROR_SYSCALL:
 			errcode = ERR_get_error();
@@ -1791,9 +1803,15 @@ as_tls_read(
 	uint8_t* buf = (uint8_t*)bufp;
 	size_t pos = 0;
 
+	if (! sock->tls_received) {
+		// A stale entry of this thread must not be classified as a rejection.
+		ERR_clear_error();
+	}
+
 	while (true) {
 		int rv = SSL_read(sock->ssl, buf + pos, (int)(len - pos));
 		if (rv > 0) {
+			sock->tls_received = true;
 			pos += rv;
 			if (pos >= len) {
 				return 0;
@@ -1837,6 +1855,12 @@ as_tls_read(
 				errcode = ERR_get_error();
 				ERR_error_string_n(errcode, errbuf, sizeof(errbuf));
 				as_log_warn("SSL_read failed: %s", errbuf);
+
+				// A rejection alert before any application data: see as_tls_rejection_alert().
+				if (! sock->tls_received) {
+					sock->tls_alert = as_tls_rejection_alert(errcode);
+				}
+				ERR_clear_error();
 				return -1;
 			case SSL_ERROR_SYSCALL:
 				errcode = ERR_get_error();
@@ -1871,6 +1895,7 @@ as_tls_read_non_blocking(as_socket* sock, void* bufp, size_t len)
 	while (true) {
 		int rv = SSL_read(sock->ssl, buf + pos, (int)(len - pos));
 		if (rv > 0) {
+			sock->tls_received = true;
 			pos += rv;
 			if (pos >= len) {
 				return pos;
@@ -1892,10 +1917,95 @@ as_tls_read_non_blocking(as_socket* sock, void* bufp, size_t len)
 			case SSL_ERROR_WANT_WRITE:
 				return pos;
 			default:
+				ERR_clear_error();
 				return -1;
 			}
 		}
 	}
+}
+
+uint8_t
+as_tls_rejection_alert(unsigned long errcode)
+{
+	// With TLS 1.3 the client finishes its handshake before the server verifies the client
+	// certificate. A rejection arrives as a fatal alert on the first read. OpenSSL reports a
+	// received alert as an SSL library error with reason SSL_AD_REASON_OFFSET (1000) + alert number.
+	if (errcode == 0 || ERR_GET_LIB(errcode) != ERR_LIB_SSL) {
+		return 0;
+	}
+
+	int reason = ERR_GET_REASON(errcode) - 1000;
+
+	switch (reason) {
+	case 40: // handshake_failure
+	case 42: // bad_certificate
+	case 43: // unsupported_certificate
+	case 44: // certificate_revoked
+	case 45: // certificate_expired
+	case 46: // certificate_unknown
+	case 48: // unknown_ca
+	case 49: // access_denied
+	case 116: // certificate_required
+		return (uint8_t)reason;
+
+	default:
+		// internal_error, decrypt_error, close_notify and everything else are not a certificate
+		// rejection.
+		return 0;
+	}
+}
+
+const char*
+as_tls_alert_name(uint8_t alert)
+{
+	switch (alert) {
+	case 40: return "handshake_failure";
+	case 42: return "bad_certificate";
+	case 43: return "unsupported_certificate";
+	case 44: return "certificate_revoked";
+	case 45: return "certificate_expired";
+	case 46: return "certificate_unknown";
+	case 48: return "unknown_ca";
+	case 49: return "access_denied";
+	case 116: return "certificate_required";
+	default: return "";
+	}
+}
+
+bool
+as_tls_validate(as_socket* sock)
+{
+	// Process pending protocol records (TLS 1.3 NewSessionTicket, KeyUpdate) without consuming
+	// application data: SSL_peek leaves application bytes for the next SSL_read.
+	char b;
+	ERR_clear_error();
+
+	int rv = SSL_peek(sock->ssl, &b, 1);
+
+	if (rv > 0) {
+		// Unexpected application data on an idle connection.
+		return false;
+	}
+
+	int sslerr = SSL_get_error(sock->ssl, rv);
+
+	if (sslerr == SSL_ERROR_WANT_READ || sslerr == SSL_ERROR_WANT_WRITE) {
+		ERR_clear_error();
+
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(LIBRESSL_VERSION_NUMBER)
+		// A partly received record is not an idle connection.
+		if (SSL_has_pending(sock->ssl)) {
+			return false;
+		}
+#endif
+		return true;
+	}
+
+	if (sslerr == SSL_ERROR_SSL && ! sock->tls_received) {
+		sock->tls_alert = as_tls_rejection_alert(ERR_peek_error());
+	}
+	ERR_clear_error();
+	return false;
 }
 
 int

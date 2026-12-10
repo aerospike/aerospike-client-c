@@ -236,6 +236,7 @@
   <ItemGroup>
     <ClInclude Include="..\..\src\test\aerospike_test.h" />
     <ClInclude Include="..\..\src\test\discovery_aws_stub.h" />
+    <ClInclude Include="..\..\src\test\tls_node.h" />
     <ClInclude Include="..\..\src\test\discovery_fake_node.h" />
     <ClInclude Include="..\..\src\test\test.h" />
     <ClInclude Include="..\..\src\test\util\consumer_stream.h" />
@@ -250,6 +251,8 @@
   <ItemGroup>
     <ClCompile Include="..\..\src\test\config_basics.c" />
     <ClCompile Include="..\..\src\test\tls_setup.c" />
+    <ClCompile Include="..\..\src\test\tls_node.c" />
+    <ClCompile Include="..\..\src\test\tls_r17.c" />
     <ClCompile Include="..\..\src\test\discovery_aws.c" />
     <ClCompile Include="..\..\src\test\discovery_aws_stub.c" />
     <ClCompile Include="..\..\src\test\discovery_config_file.c" />

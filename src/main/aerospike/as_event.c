@@ -26,6 +26,7 @@
 #include <aerospike/as_query_validate.h>
 #include <aerospike/as_shm_cluster.h>
 #include <aerospike/as_thread.h>
+#include <aerospike/as_tls.h>
 #include <aerospike/as_txn.h>
 #include <citrusleaf/alloc.h>
 #include <pthread.h>
@@ -735,6 +736,11 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 
 		if (len != 0) {
 			as_log_debug("Invalid async socket from pool: %d", len);
+
+			if (as_event_conn_tls_alert(&conn->base)) {
+				// The server rejected the pooled connection. Nothing was sent on it.
+				as_node_add_conn_tls_handshake_failure(cmd->node);
+			}
 			as_event_release_connection(&conn->base, pool);
 			as_node_incr_error_rate(cmd->node);
 			continue;
@@ -1018,9 +1024,41 @@ as_event_socket_retry(as_event_command* cmd)
 		return false;
 	}
 
+	// The server rejected the client certificate with a TLS alert before it processed the command
+	// (TLS 1.3 reports the rejection on the first read). The command is not in doubt.
+	if ((cmd->state == AS_ASYNC_STATE_COMMAND_READ_HEADER ||
+		 cmd->state == AS_ASYNC_STATE_COMMAND_READ_BODY) &&
+		cmd->command_sent_counter > 0 && as_event_conn_tls_alert(cmd->conn)) {
+		cmd->command_sent_counter--;
+	}
+
 	as_event_stop_watcher(cmd, cmd->conn);
 	as_event_release_command_connection(cmd);
 	return as_event_command_retry(cmd, false);
+}
+
+void
+as_event_tls_read_failed(as_event_command* cmd, as_status status, const char* msg, int rv, as_socket_fd fd)
+{
+	// Read the alert before as_event_socket_retry() frees the connection.
+	uint8_t alert = cmd->conn ? as_event_conn_tls_alert(cmd->conn) : 0;
+
+	if (as_event_socket_retry(cmd)) {
+		return;
+	}
+
+	as_error err;
+
+	if (alert) {
+		char alert_msg[96];
+		snprintf(alert_msg, sizeof(alert_msg), "TLS server rejected connection (alert %s)",
+			as_tls_alert_name(alert));
+		as_socket_error(fd, cmd->node, &err, status, alert_msg, rv);
+	}
+	else {
+		as_socket_error(fd, cmd->node, &err, status, msg, rv);
+	}
+	as_event_socket_error(cmd, &err);
 }
 
 bool
@@ -1475,9 +1513,26 @@ as_event_add_conn_failure(as_event_command* cmd)
 		break;
 
 	case AS_ASYNC_STATE_AUTH_WRITE:
+		as_node_add_conn_auth_failure(node);
+		break;
+
 	case AS_ASYNC_STATE_AUTH_READ_HEADER:
 	case AS_ASYNC_STATE_AUTH_READ_BODY:
-		as_node_add_conn_auth_failure(node);
+		// The server rejected the client certificate with a TLS alert on a read. The connection
+		// state is only valid in read states.
+		if (cmd->conn && as_event_conn_tls_alert(cmd->conn)) {
+			as_node_add_conn_tls_handshake_failure(node);
+		}
+		else {
+			as_node_add_conn_auth_failure(node);
+		}
+		break;
+
+	case AS_ASYNC_STATE_COMMAND_READ_HEADER:
+	case AS_ASYNC_STATE_COMMAND_READ_BODY:
+		if (cmd->conn && as_event_conn_tls_alert(cmd->conn)) {
+			as_node_add_conn_tls_handshake_failure(node);
+		}
 		break;
 
 	default:

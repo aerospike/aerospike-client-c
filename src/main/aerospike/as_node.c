@@ -730,7 +730,14 @@ as_node_create_connection(
 			as_session_release(session);
 
 			if (status) {
-				as_node_add_conn_auth_failure(node);
+				if (sock->tls_alert) {
+					// The server rejected the client certificate. This is not an authentication
+					// failure.
+					as_node_add_conn_tls_handshake_failure(node);
+				}
+				else {
+					as_node_add_conn_auth_failure(node);
+				}
 
 				// A timeout or network error does not mean the token is bad.
 				if (rejected) {
@@ -839,10 +846,15 @@ as_node_get_connection(
 			}
 
 			// Verify that socket receive buffer is empty.
-			int len = as_socket_validate_fd(s.fd);
+			int len = as_socket_validate(&s);
 
 			if (len != 0) {
 				as_log_debug("Invalid socket %d from pool: %d", s.fd, len);
+
+				if (s.tls_alert) {
+					// The server rejected the pooled connection. Nothing was sent on it.
+					as_node_add_conn_tls_handshake_failure(node);
+				}
 				as_node_close_conn_error(node, &s, pool);
 				continue;
 			}

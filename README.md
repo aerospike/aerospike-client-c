@@ -56,7 +56,7 @@ See [Windows Build](vs).
 	
 ### OpenSSL Library
 
-The minimum OpenSSL library version is 1.0.2.
+The minimum OpenSSL library version is 1.0.2. TLS 1.3 requires OpenSSL 1.1.1 or later; with older versions the client offers TLS 1.2 and earlier only.
 
 ### Event Library (Optional)
 

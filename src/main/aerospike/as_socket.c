@@ -165,6 +165,8 @@ as_socket_wrap(
 #endif
 	sock->last_used = 0;
 	sock->tls_handshake_failed = false;
+	sock->tls_received = false;
+	sock->tls_alert = 0;
 
 	if (tls) {
 		if (as_tls_wrap(tls, sock, tls_name) < 0) {
@@ -259,6 +261,8 @@ as_socket_connect_result
 as_socket_start_connect(as_socket* sock, struct sockaddr* addr, uint64_t deadline_ms)
 {
 	sock->tls_handshake_failed = false;
+	sock->tls_received = false;
+	sock->tls_alert = 0;
 	socklen_t size = as_address_size(addr);
 
 	if (!as_socket_connect_fd(sock->fd, addr, size)) {
@@ -283,6 +287,8 @@ as_socket_create_and_connect(
 {
 	// Defined before create so a failed return still has a readable handshake flag.
 	sock->tls_handshake_failed = false;
+	sock->tls_received = false;
+	sock->tls_alert = 0;
 
 	// Create the socket.
 	int rv = as_socket_create(sock, addr->sa_family, tls, tls_name);
@@ -401,6 +407,20 @@ as_socket_validate_fd(as_socket_fd fd)
 	int rv = ioctlsocket(fd, FIONREAD, &bytes);
 	return (rv == 0) ? bytes : -1;
 #endif
+}
+
+int
+as_socket_validate(as_socket* sock)
+{
+	int len = as_socket_validate_fd(sock->fd);
+
+	if (len <= 0 || ! sock->tls) {
+		return len;
+	}
+
+	// Bytes are waiting on a TLS socket. They may only be protocol records such as TLS 1.3 session
+	// tickets, which do not make the connection unusable.
+	return as_tls_validate(sock) ? 0 : -1;
 }
 
 as_status
@@ -542,7 +562,16 @@ as_socket_read_deadline(
 		int rv = as_tls_read(sock, buf, buf_len, socket_timeout, deadline, ctx);
 
 		if (rv < 0) {
-			status = as_socket_error(sock->fd, node, err, AEROSPIKE_ERR_CONNECTION, "TLS read error", rv);
+			if (sock->tls_alert) {
+				// The server rejected the client certificate: nothing was processed.
+				char msg[96];
+				snprintf(msg, sizeof(msg), "TLS server rejected connection (alert %s)",
+					as_tls_alert_name(sock->tls_alert));
+				status = as_socket_error(sock->fd, node, err, AEROSPIKE_ERR_CONNECTION, msg, rv);
+			}
+			else {
+				status = as_socket_error(sock->fd, node, err, AEROSPIKE_ERR_CONNECTION, "TLS read error", rv);
+			}
 		}
 		else if (rv == 1) {
 			// Do not set error string to avoid affecting performance.

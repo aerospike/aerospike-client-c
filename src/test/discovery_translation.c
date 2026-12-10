@@ -31,6 +31,7 @@
 #include <aerospike/as_node.h>
 #include <aerospike/as_sleep.h>
 #include <aerospike/as_tls.h>
+#include <citrusleaf/alloc.h>
 #include <citrusleaf/cf_clock.h>
 
 #include "test.h"
@@ -57,11 +58,18 @@
 // certificates rejected) intentionally stays red until the next major release
 // and the shared N-* workflows are owned by the final integration commit.
 // Component rows added with the collision checks after validation:
-// - U-15 aliases: translation_collision_alias (both orders, default and
-//   pass-through, no min connection reaches a dropped newcomer) and the alias
-//   phase of translation_collision_live_node.
-// - U-15 shared addresses with a registered translator:
-//   translation_shared_address_registered.
+// - U-17 FR-47 addresses that answer as a known node, skipped like shared addresses:
+//   translation_known_node_alias (two aliases of one server, both orders, default and
+//   pass-through), translation_known_node_skipped (an alias before the peer's own, both reply
+//   orders), translation_known_node_translated (port-map, warning), translation_known_node_only
+//   (nothing left collides, a failed address keeps today's warning) and the alias phase of
+//   translation_collision_live_node. translation_miss_with_collision: a strict miss is reported
+//   with the -26 of the peer, before and after connect.
+// - U-15 FR-46 shared addresses, skipped for every translator while the peer has an address of
+//   its own: translation_shared_address_skipped (no translator, info log),
+//   translation_shared_address_registered (pass-through and an unchanged custom translator, info
+//   log), translation_shared_address_translated (port-map and a static-map hit, warning) and
+//   translation_shared_address_live_node (a live node's address plus the peer's own).
 // - L1 collision fixture rows: discovery_conformance_collision in discovery_contract.c and
 //   src/test/conformance/conformance_runner.c.
 // - Init is not failed by collisions or strict misses: translation_collision_*,
@@ -740,12 +748,14 @@ typedef struct fake_node_s {
 	volatile bool stop;
 	char name[32];
 	char peers_gen[16];
-	char peers_std[1024];
-	char peers_alt[1024];
+	char peers_std[4096];
+	char peers_alt[4096];
 	char service_std[256];
 	char service_alt[256];
 	uint32_t peers_std_requests;
 	uint32_t peers_alt_requests;
+	uint32_t service_std_requests;
+	uint32_t service_alt_requests;
 	uint32_t accepts;
 } fake_node;
 
@@ -782,9 +792,11 @@ fake_node_reply(fake_node* n, char* body, char* out, size_t cap)
 		}
 		else if (strcmp(line, "service-clear-std") == 0) {
 			value = n->service_std;
+			n->service_std_requests++;
 		}
 		else if (strcmp(line, "service-clear-alt") == 0) {
 			value = n->service_alt;
+			n->service_alt_requests++;
 		}
 		else if (strcmp(line, "rebalance-generation") == 0) {
 			value = "0";
@@ -1133,7 +1145,7 @@ wait_for_peers_requests(fake_node* n, uint32_t count, uint32_t timeout_ms)
 // The tend thread logs concurrently with the test thread. The first messages are kept, later
 // ones are only counted, so early warnings are never overwritten.
 #define LOG_CAPTURE_MAX 256
-#define LOG_CAPTURE_TEXT 512
+#define LOG_CAPTURE_TEXT (AS_ERROR_MESSAGE_MAX_SIZE + 64)
 #define LOG_CAPTURE_NEEDLES 8
 
 typedef struct log_entry_s {
@@ -1236,11 +1248,32 @@ log_capture_count(as_log_level level, ...)
 	return count;
 }
 
+// Copy the first captured message of a level that contains needle. Return false when none does.
+static bool
+log_capture_copy(as_log_level level, const char* needle, char* buf, size_t size)
+{
+	bool found = false;
+	pthread_mutex_lock(&g_capture_lock);
+
+	for (uint32_t i = 0; i < g_capture_size; i++) {
+		if (g_capture[i].level == level && strstr(g_capture[i].text, needle)) {
+			snprintf(buf, size, "%s", g_capture[i].text);
+			found = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_capture_lock);
+	return found;
+}
+
 //---------------------------------
 // Tests: alternate completeness and service translation
 //---------------------------------
 
-TEST(translation_alt_peer_only_in_standard, "N-14 peer present only in the standard list fails alternate init")
+// A peer omitted from the alternate list, or listed there with no hosts, is not an invalid host:
+// it is warned on every tend and never connected, so init does not fail.
+static void
+alt_peer_not_listed_connects(atf_test_result* __result__, const char* alt)
 {
 	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
@@ -1249,46 +1282,113 @@ TEST(translation_alt_peer_only_in_standard, "N-14 peer present only in the stand
 
 	char std[128];
 	format(std, sizeof(std), "[[B,,[127.0.0.1:%u]]]", b.port);
-	fake_node_set_peers(&s, 1, std, "[]");
+	fake_node_set_peers(&s, 1, std, alt);
 
 	as_config config;
 	fake_client c;
 	fake_config(&config, &s, true);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_INVALID_NODE);
-	assert_not_null(strstr(c.err.message, "Node B"));
-	assert_not_null(strstr(c.err.message, "alternate-access-address"));
-	assert_not_null(strstr(c.err.message, "use_services_alternate"));
-	fake_client_close(&c);
+	log_capture_start();
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 1);
+	assert_true(has_node(c.as, "S"));
 
-	// Both lists were requested in one command.
-	assert_true(fake_node_requests(&s, &s.peers_alt_requests) > 0);
+	// The peers generation is not advanced, so every tend reports B again.
+	uint64_t end = cf_getms() + 3000;
+
+	while (log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate", NULL) < 2 &&
+		cf_getms() < end) {
+		as_sleep(20);
+	}
+	assert_false(has_node(c.as, "B"));
+	fake_client_close(&c);
+	log_capture_stop();
+
+	// The tender has stopped, so every peers reply has been parsed: one warning per tend.
+	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate",
+		NULL);
+	assert_true(warnings >= 2);
+	assert_int_eq(warnings, fake_node_requests(&s, &s.peers_alt_requests));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
+	assert_int_eq(fake_node_requests(&b, &b.accepts), 0);
 
 	fake_node_stop(&b);
 	fake_node_stop(&s);
 }
 
-TEST(translation_alt_empty_host_list, "N-14 empty alternate host list fails alternate init")
+TEST(translation_alt_peer_only_in_standard, "N-14 CT-11 peer present only in the standard list does not fail alternate init")
+{
+	alt_peer_not_listed_connects(__result__, "[]");
+}
+
+TEST(translation_alt_empty_host_list, "N-14 empty alternate host list of a peer does not fail alternate init")
+{
+	alt_peer_not_listed_connects(__result__, "[[B,,[]]]");
+}
+
+// A peer that is only omitted is not an invalid host, so the unreachable peer is the reason init
+// fails and the omitted peer's -28 is not reported.
+TEST(translation_alt_omitted_and_unreachable_peer, "N-14 an omitted peer next to an unreachable peer fails init with the unreachable list")
 {
 	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
-	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
 	assert_true(fake_node_start(&s, "S"));
-	assert_true(fake_node_start(&b, "B"));
 
-	char std[128];
-	format(std, sizeof(std), "[[B,,[127.0.0.1:%u]]]", b.port);
-	fake_node_set_peers(&s, 1, std, "[[B,,[]]]");
+	fake_node_set_peers(&s, 1, "[[B,,[127.0.0.1:2]],[D,,[127.0.0.1:1]]]", "[[D,,[127.0.0.1:1]]]");
 
 	as_config config;
 	fake_client c;
 	fake_config(&config, &s, true);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_INVALID_NODE);
-	assert_not_null(strstr(c.err.message, "Node B"));
-	assert_not_null(strstr(c.err.message, "use_services_alternate"));
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_ERR_CLIENT);
+	assert_not_null(strstr(c.err.message, "Peers not reachable"));
+	assert_not_null(strstr(c.err.message, "127.0.0.1:1"));
+	assert_null(strstr(c.err.message, "127.0.0.1:2"));
+	assert_null(strstr(c.err.message, "use_services_alternate"));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
 	fake_client_close(&c);
 
-	fake_node_stop(&b);
+	fake_node_stop(&s);
+}
+
+// A peer that fails its own alternate validation is an invalid host, so it still fails init with
+// -28, whatever else is omitted.
+TEST(translation_alt_omitted_and_failed_peer, "N-14 an omitted peer does not hide a peer that fails its alternate validation")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	assert_true(fake_node_start(&d, "D"));
+	fake_node_set_service(&d, "127.0.0.1:1", "");
+
+	char std[160];
+	char alt[128];
+	format(std, sizeof(std), "[[B,,[127.0.0.1:2]],[D,,[127.0.0.1:%u]]]", d.port);
+	format(alt, sizeof(alt), "[[D,,[127.0.0.1:%u]]]", d.port);
+	fake_node_set_peers(&s, 1, std, alt);
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, true);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
+	assert_not_null(strstr(c.err.message, "Node D"));
+	assert_not_null(strstr(c.err.message, "use_services_alternate"));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Failed to connect to peer",
+		"AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING", "Node D", "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
+	fake_client_close(&c);
+
+	fake_node_stop(&d);
 	fake_node_stop(&s);
 }
 
@@ -1302,10 +1402,17 @@ TEST(translation_alt_empty_service, "N-14 empty service-clear-alt fails alternat
 	fake_client c;
 	fake_config(&config, &s, true);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_INVALID_NODE);
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
 	assert_not_null(strstr(c.err.message, "alternate-access-address"));
 	assert_not_null(strstr(c.err.message, "use_services_alternate"));
 	assert_not_null(strstr(c.err.message, "S"));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Seed 127.0.0.1", "use_services_alternate",
+		NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
 	fake_client_close(&c);
 
 	fake_node_stop(&s);
@@ -1326,15 +1433,21 @@ TEST(translation_alt_empty_service_no_fail, "N-14 without fail_if_not_connected 
 	as_status status = fake_client_connect(&c, &config);
 	log_capture_stop();
 
+	char failed[64];
+	format(failed, sizeof(failed), "Seed 127.0.0.1 %u failed:", s.port);
+
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_int_eq(node_count(c.as), 0);
-	assert_true(log_capture_count(AS_LOG_LEVEL_WARN, "use_services_alternate", NULL) > 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, failed, "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Cluster seed(s) failed", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
 	fake_client_close(&c);
 
 	fake_node_stop(&s);
 }
 
-TEST(translation_alt_missing_after_init, "N-14 without fail_if_not_connected a peer missing from the alternate list is logged on every tend")
+TEST(translation_alt_missing_after_init, "N-14 without fail_if_not_connected a peer missing from the alternate list is warned on every tend")
 {
 	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
@@ -1357,20 +1470,107 @@ TEST(translation_alt_missing_after_init, "N-14 without fail_if_not_connected a p
 
 	// The peers generation is not advanced, so every tend reports B again.
 	uint64_t end = cf_getms() + 3000;
-	uint32_t errors = 0;
+	uint32_t warnings = 0;
 
-	while ((errors = log_capture_count(AS_LOG_LEVEL_ERROR, "Node B", "use_services_alternate",
+	while ((warnings = log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate",
 		NULL)) < 2 && cf_getms() < end) {
 		as_sleep(20);
 	}
 	log_capture_stop();
 
-	assert_true(errors >= 2);
+	assert_true(warnings >= 2);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
 	assert_false(has_node(c.as, "B"));
 	fake_client_close(&c);
 
 	fake_node_stop(&b);
 	fake_node_stop(&s);
+}
+
+TEST(translation_alt_peer_missing_others_healthy, "N-14 a peer missing from the alternate list is warned on every tend while healthy nodes connect")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	assert_true(fake_node_start(&b, "B"));
+	assert_true(fake_node_start(&d, "D"));
+
+	char std[256], alt[128];
+	format(std, sizeof(std), "[[B,,[127.0.0.1:%u]],[D,,[127.0.0.1:%u]]]", b.port, d.port);
+	format(alt, sizeof(alt), "[[D,,[127.0.0.1:%u]]]", d.port);
+	fake_node_set_peers(&s, 1, std, alt);
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, true);
+
+	log_capture_start();
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 2);
+	assert_true(has_node(c.as, "S"));
+	assert_true(has_node(c.as, "D"));
+
+	// The peers generation is not advanced, so every tend reports B again.
+	uint64_t end = cf_getms() + 3000;
+	uint32_t warnings = 0;
+
+	while ((warnings = log_capture_count(AS_LOG_LEVEL_WARN, "Node B", "use_services_alternate",
+		NULL)) < 2 && cf_getms() < end) {
+		as_sleep(20);
+	}
+	log_capture_stop();
+
+	assert_true(warnings >= 2);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
+	assert_false(has_node(c.as, "B"));
+	fake_client_close(&c);
+
+	fake_node_stop(&d);
+	fake_node_stop(&b);
+	fake_node_stop(&s);
+}
+
+TEST(translation_alt_seed_missing_skipped, "N-14 a seed without an alternate address is warned once and the next seed is used")
+{
+	DISCOVERY_SCOPED(fake_node, a, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	assert_true(fake_node_start(&a, "A"));
+	assert_true(fake_node_start(&s, "S"));
+	assert_true(fake_node_start(&b, "B"));
+	fake_node_set_service(&a, "127.0.0.1:1", "");
+
+	char list[128];
+	format(list, sizeof(list), "[[B,,[127.0.0.1:%u]]]", b.port);
+	fake_node_set_peers(&s, 1, list, list);
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &a, true);
+	as_config_add_host(&config, "127.0.0.1", s.port);
+
+	char failed[64], skipped[64];
+	format(failed, sizeof(failed), "Seed 127.0.0.1 %u failed:", a.port);
+	format(skipped, sizeof(skipped), "Failed to connect to seed 127.0.0.1 %u", a.port);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 2);
+	assert_true(has_node(c.as, "S"));
+	assert_true(has_node(c.as, "B"));
+	assert_false(has_node(c.as, "A"));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, failed, "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, skipped, NULL), 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
+	fake_client_close(&c);
+
+	fake_node_stop(&b);
+	fake_node_stop(&s);
+	fake_node_stop(&a);
 }
 
 TEST(translation_standard_mode_compat, "standard mode keeps the single-command peers path")
@@ -1426,7 +1626,7 @@ TEST(translation_peers_default_port, "peer hosts without a port use the default 
 	}
 }
 
-TEST(translation_alt_peer_empty_service, "N-14 a peer without alternate service addresses fails init and names the setting")
+TEST(translation_alt_peer_empty_service, "N-14 a peer without alternate service addresses is an invalid host: init fails and names the setting")
 {
 	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
@@ -1442,9 +1642,16 @@ TEST(translation_alt_peer_empty_service, "N-14 a peer without alternate service 
 	fake_client c;
 	fake_config(&config, &s, true);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_INVALID_NODE);
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING);
 	assert_not_null(strstr(c.err.message, "Node B"));
 	assert_not_null(strstr(c.err.message, "use_services_alternate"));
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Failed to connect to peer",
+		"AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING", "Node B", "use_services_alternate", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
 	fake_client_close(&c);
 
 	fake_node_stop(&b);
@@ -1458,21 +1665,25 @@ TEST(translation_alt_translated_peer, "N-2 alternate peers are translated and co
 	assert_true(fake_node_start(&s, "S"));
 	assert_true(fake_node_start(&b, "B"));
 
-	char std[128], alt[128], key[64], value[64];
+	char std[128], alt[128], key[64], value[64], skey[64];
 	format(std, sizeof(std), "[[B,,[127.0.0.1:%u]]]", b.port);
 	format(alt, sizeof(alt), "[[B,,[10.255.0.1:3000]]]");
 	fake_node_set_peers(&s, 1, std, alt);
 
+	// A strict seed must have a mapping for its own alternate address.
+	format(skey, sizeof(skey), "127.0.0.1:%u", s.port);
+	fake_node_set_service(&s, NULL, skey);
+
 	format(key, sizeof(key), "10.255.0.1:3000");
 	format(value, sizeof(value), "127.0.0.1:%u", b.port);
-	as_addr_map entries[] = {{key, value}};
+	as_addr_map entries[] = {{key, value}, {skey, skey}};
 
 	as_config config;
 	fake_client c;
 	fake_config(&config, &s, true);
 	config.translation.on_miss = AS_TRANSLATION_STRICT;
 	as_error err;
-	assert_int_eq(as_config_set_port_map_translator(&config, entries, 1, &err), AEROSPIKE_OK);
+	assert_int_eq(as_config_set_port_map_translator(&config, entries, 2, &err), AEROSPIKE_OK);
 
 	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
 	assert_int_eq(node_count(c.as), 2);
@@ -1533,22 +1744,26 @@ TEST(translation_wrong_list_miss, "U-13 a mapping for the standard address misse
 	assert_true(fake_node_start(&s, "S"));
 	assert_true(fake_node_start(&b, "B"));
 
-	char std[128], alt[128], key[64], value[64];
+	char std[128], alt[128], key[64], value[64], skey[64];
 	format(std, sizeof(std), "[[B,,[10.0.0.1:3000]]]");
 	format(alt, sizeof(alt), "[[B,,[10.255.0.1:3000]]]");
 	fake_node_set_peers(&s, 1, std, alt);
 
+	// A strict seed must have a mapping for its own alternate address.
+	format(skey, sizeof(skey), "127.0.0.1:%u", s.port);
+	fake_node_set_service(&s, NULL, skey);
+
 	// Only the standard address is mapped, but the client reads the alternate list.
 	format(key, sizeof(key), "10.0.0.1:3000");
 	format(value, sizeof(value), "127.0.0.1:%u", b.port);
-	as_addr_map entries[] = {{key, value}};
+	as_addr_map entries[] = {{key, value}, {skey, skey}};
 
 	as_config config;
 	fake_client c;
 	as_error err;
 	fake_config(&config, &s, true);
 	config.translation.on_miss = AS_TRANSLATION_STRICT;
-	assert_int_eq(as_config_set_port_map_translator(&config, entries, 1, &err), AEROSPIKE_OK);
+	assert_int_eq(as_config_set_port_map_translator(&config, entries, 2, &err), AEROSPIKE_OK);
 
 	// A strict miss alone does not fail init. The miss is logged and retried on later tends.
 	log_capture_start();
@@ -1574,21 +1789,25 @@ TEST(translation_miss_then_mapped, "N-6 a strict miss on one address is skipped 
 	assert_true(fake_node_start(&s, "S"));
 	assert_true(fake_node_start(&b, "B"));
 
-	char std[128], alt[160], key[64], value[64];
+	char std[128], alt[160], key[64], value[64], skey[64];
 	format(std, sizeof(std), "[[B,,[127.0.0.1:%u]]]", b.port);
 	format(alt, sizeof(alt), "[[B,,[10.255.0.9:3000,10.255.0.1:3000]]]");
 	fake_node_set_peers(&s, 1, std, alt);
 
+	// A strict seed must have a mapping for its own alternate address.
+	format(skey, sizeof(skey), "127.0.0.1:%u", s.port);
+	fake_node_set_service(&s, NULL, skey);
+
 	format(key, sizeof(key), "10.255.0.1:3000");
 	format(value, sizeof(value), "127.0.0.1:%u", b.port);
-	as_addr_map entries[] = {{key, value}};
+	as_addr_map entries[] = {{key, value}, {skey, skey}};
 
 	as_config config;
 	fake_client c;
 	as_error err;
 	fake_config(&config, &s, true);
 	config.translation.on_miss = AS_TRANSLATION_STRICT;
-	assert_int_eq(as_config_set_port_map_translator(&config, entries, 1, &err), AEROSPIKE_OK);
+	assert_int_eq(as_config_set_port_map_translator(&config, entries, 2, &err), AEROSPIKE_OK);
 
 	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
 	assert_int_eq(node_count(c.as), 2);
@@ -1744,16 +1963,18 @@ run_collision(collision_kind kind, bool reversed, bool healthy_peer, as_status e
 
 	// D advertises a distinct host for static-map so that its address is also mapped.
 	const char* result = NULL;
+	char by_b[96], by_c[96], named[64];
+	format(by_b, sizeof(by_b), ": %s is used by B. Give each node", shared);
+	format(by_c, sizeof(by_c), ": %s is used by C. Give each node", shared);
+	format(named, sizeof(named), "Address translator %s left node", translator);
 	log_capture_start();
 	as_status status = fake_client_connect(&c, &config);
 	log_capture_stop();
-	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN, "translated nodes", "B", "C", shared,
-		translator, NULL);
-	// One message per colliding peer, each naming the other peer as the first owner.
-	uint32_t b_first = log_capture_count(AS_LOG_LEVEL_WARN, "nodes B and C", shared, translator,
-		NULL);
-	uint32_t c_first = log_capture_count(AS_LOG_LEVEL_WARN, "nodes C and B", shared, translator,
-		NULL);
+	// One message per colliding peer, naming the other peer as the owner of the shared address.
+	uint32_t b_reported = log_capture_count(AS_LOG_LEVEL_WARN,
+		"left node B with no address of its own", by_c, named, NULL);
+	uint32_t c_reported = log_capture_count(AS_LOG_LEVEL_WARN,
+		"left node C with no address of its own", by_b, named, NULL);
 
 	if (status != expected) {
 		result = "unexpected connect status";
@@ -1762,11 +1983,9 @@ run_collision(collision_kind kind, bool reversed, bool healthy_peer, as_status e
 		!has_node(c.as, "S") || (healthy_peer && !has_node(c.as, "D"))) {
 		result = "colliding nodes were created";
 	}
-	else if (warnings == 0) {
-		result = "no collision warning names both nodes, the shared address and the translator";
-	}
-	else if (b_first == 0 || c_first == 0) {
-		result = "the collision is not reported once for each colliding peer";
+	else if (b_reported == 0 || c_reported == 0) {
+		result = "each colliding peer is not reported with the shared address, its owner and the "
+			"translator";
 	}
 	else if (!discovery_one_node_per_name(c.as->cluster, NULL, 0)) {
 		result = "two nodes have one name";
@@ -1791,13 +2010,13 @@ TEST(NAME, DESC) \
 }
 
 COLLISION_TEST(translation_collision_static_map, COLLISION_STATIC_MAP,
-	"U-15 static-map collision drops both newcomers in either reply order")
+	"U-15 static-map collision creates neither newcomer in either reply order")
 COLLISION_TEST(translation_collision_port_map, COLLISION_PORT_MAP,
-	"U-15 port-map collision drops both newcomers in either reply order")
+	"U-15 port-map collision creates neither newcomer in either reply order")
 COLLISION_TEST(translation_collision_pass_through, COLLISION_PASS_THROUGH,
-	"U-15 pass-through collision drops both newcomers in either reply order")
+	"U-15 pass-through collision creates neither newcomer in either reply order")
 
-TEST(translation_collision_live_node, "U-15 a newcomer colliding with a live node is dropped, the live node stays")
+TEST(translation_collision_live_node, "U-15 a newcomer colliding with a live node is not created, the live node stays")
 {
 	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
@@ -1830,8 +2049,10 @@ TEST(translation_collision_live_node, "U-15 a newcomer colliding with a live nod
 	bool waited = wait_for_peers_requests(&s, 3, 5000);
 	as_sleep(300);
 	log_capture_stop();
-	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN, "translated nodes", "E", "D",
-		"pass-through", NULL);
+	char used[96];
+	format(used, sizeof(used), ": %s is used by D. Give each node", d_adv);
+	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN,
+		"Address translator pass-through left node E with no address of its own", used, NULL);
 
 	assert_true(waited);
 	assert_true(warnings > 0);
@@ -1839,7 +2060,7 @@ TEST(translation_collision_live_node, "U-15 a newcomer colliding with a live nod
 	assert_false(has_node(c.as, "E"));
 
 	// E is advertised at an alias of D's address. The strings differ, so only the check after
-	// validation finds that E is the live node D.
+	// validation finds that the live node D is already on the socket, and E stops there (FR-47).
 	char e_alias[64];
 	format(e_alias, sizeof(e_alias), "localhost:%u", d.port);
 	log_capture_start();
@@ -1848,8 +2069,9 @@ TEST(translation_collision_live_node, "U-15 a newcomer colliding with a live nod
 	waited = wait_for_peers_requests(&s, 3, 5000);
 	as_sleep(300);
 	log_capture_stop();
-	warnings = log_capture_count(AS_LOG_LEVEL_WARN, "translated nodes", "E", "D", "pass-through",
-		NULL);
+	format(used, sizeof(used), ": %s is used by D. Give each node", e_alias);
+	warnings = log_capture_count(AS_LOG_LEVEL_WARN,
+		"Address translator pass-through left node E with no address of its own", used, NULL);
 	uint32_t mismatches = log_capture_count(AS_LOG_LEVEL_WARN, "is different than actual node",
 		NULL);
 
@@ -1883,11 +2105,13 @@ TEST(translation_collision_seed, "U-15 a peer advertised at the seed address is 
 	assert_int_eq(as_config_set_pass_through_translator(&config, &err), AEROSPIKE_OK);
 
 	// The collision alone does not fail init: the seed connects and B is retried.
+	char used[96];
+	format(used, sizeof(used), ": 127.0.0.1:%u is used by S. Give each node", s.port);
 	log_capture_start();
 	as_status status = fake_client_connect(&c, &config);
 	log_capture_stop();
-	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN, "translated nodes", "S", "B",
-		"pass-through", NULL);
+	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN,
+		"Address translator pass-through left node B with no address of its own", used, NULL);
 
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_true(warnings > 0);
@@ -1930,12 +2154,20 @@ TEST(translation_shared_address_skipped, "U-15 an address shared by peers is nev
 	fake_client c;
 	fake_config(&config, &s, false);
 
-	// The default static-map path only drops the shared address, so legacy configurations keep
-	// working. translation_shared_address_registered covers registered translators.
+	// No translator and no ip_map: the shared address is the servers' own, so the skip is logged
+	// at info level only. Hosts are walked in order: B reaches its shared address first and logs
+	// the skip, while D validates its own address first and never reaches the shared one.
+	log_capture_start();
 	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	log_capture_stop();
 	assert_int_eq(node_count(c.as), 3);
 	assert_true(has_node(c.as, "B"));
 	assert_true(has_node(c.as, "D"));
+	assert_true(log_capture_count(AS_LOG_LEVEL_INFO, "Peer B skips address 127.0.0.1:1 because "
+		"node D has the same address", NULL) > 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_INFO, "Peer D skips address", NULL), 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "gave peer", NULL), 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "with no address of its own", NULL), 0);
 
 	// Nothing collided, so the peers generation advanced and S goes quiet.
 	uint32_t before = fake_node_requests(&s, &s.peers_std_requests);
@@ -1945,15 +2177,20 @@ TEST(translation_shared_address_skipped, "U-15 an address shared by peers is nev
 	assert_true(discovery_one_node_per_name(c.as->cluster, NULL, 0));
 	fake_client_close(&c);
 
-	// D has no address of its own left, so it collides and is not created. B still joins.
+	// D has no address of its own left, so it collides and is not created. B still joins. With
+	// nothing configured the translator is named static-map.
 	format(list, sizeof(list), "[[B,,[%s,127.0.0.1:%u]],[D,,[%s]]]", shared, b.port, shared);
 	fake_node_set_peers(&s, 1, list, NULL);
 	fake_config(&config, &s, false);
 
+	log_capture_start();
 	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	log_capture_stop();
 	assert_int_eq(node_count(c.as), 2);
 	assert_true(has_node(c.as, "B"));
 	assert_false(has_node(c.as, "D"));
+	assert_true(log_capture_count(AS_LOG_LEVEL_WARN, "Address translator static-map left node D "
+		"with no address of its own: 127.0.0.1:1 is used by B. Give each node", NULL) > 0);
 
 	// The collision keeps the peers generation, so it is retried on later tends.
 	assert_true(wait_for_peers_requests(&s, 3, 5000));
@@ -1967,16 +2204,38 @@ TEST(translation_shared_address_skipped, "U-15 an address shared by peers is nev
 	fake_node_stop(&s);
 }
 
-TEST(translation_shared_address_registered, "U-15 with a registered translator a peer with any shared address is not created")
+// Register pass-through, or the probe translator, which returns every address unchanged. Returns
+// the translator name.
+static const char*
+register_unchanged_translator(as_config* config, bool custom, as_address_translator* translator,
+	probe* p)
+{
+	as_error err;
+
+	if (custom) {
+		probe_init(translator, p);
+		as_config_set_address_translator(config, translator, &err);
+		return "probe";
+	}
+	as_config_set_pass_through_translator(config, &err);
+	return "pass-through";
+}
+
+// The reply of translation_shared_address_skipped through a registered translator that returns
+// every address unchanged: B reaches the shared address first and skips it at info level, D
+// validates its own address first and never reaches it, and both join through their own. Then D
+// advertises only the shared address and collides.
+static const char*
+run_shared_registered(bool custom)
 {
 	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
-	assert_true(fake_node_start(&s, "S"));
-	assert_true(fake_node_start(&b, "B"));
-	assert_true(fake_node_start(&d, "D"));
 
-	// The same reply as translation_shared_address_skipped: each peer has an address of its own.
+	if (!fake_node_start(&s, "S") || !fake_node_start(&b, "B") || !fake_node_start(&d, "D")) {
+		return "cannot start fake nodes";
+	}
+
 	const char* shared = "127.0.0.1:1";
 	char list[256];
 	format(list, sizeof(list), "[[B,,[%s,127.0.0.1:%u]],[D,,[127.0.0.1:%u,%s]]]", shared, b.port,
@@ -1990,37 +2249,272 @@ TEST(translation_shared_address_registered, "U-15 with a registered translator a
 
 	as_config config;
 	fake_client c;
-	as_error err;
+	as_address_translator translator;
+	probe p;
 	fake_config(&config, &s, false);
-	assert_int_eq(as_config_set_pass_through_translator(&config, &err), AEROSPIKE_OK);
+	const char* name = register_unchanged_translator(&config, custom, &translator, &p);
 
+	const char* result = NULL;
 	log_capture_start();
 	as_status status = fake_client_connect(&c, &config);
 	log_capture_stop();
-	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN, "translated nodes", "B", "D", shared,
-		"pass-through", NULL);
 
-	assert_int_eq(status, AEROSPIKE_OK);
-	assert_true(warnings > 0);
-	assert_int_eq(node_count(c.as), 1);
-	assert_true(has_node(c.as, "S"));
+	if (status != AEROSPIKE_OK) {
+		result = "unexpected connect status";
+	}
+	else if (node_count(c.as) != 3 || !has_node(c.as, "B") || !has_node(c.as, "D")) {
+		result = "a peer with an address of its own was not created";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_INFO, "Peer B skips address 127.0.0.1:1 because "
+			"node D has the same address", NULL) == 0) {
+		result = "the skipped address is not logged at info level";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_INFO, "Peer D skips address", NULL) > 0) {
+		result = "D logged a shared address after the address it validated at";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, "gave peer", NULL) > 0) {
+		result = "an unchanged shared address was logged as a warning";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, "with no address of its own", NULL) > 0) {
+		result = "a peer with an address of its own was reported as a collision";
+	}
+	else {
+		uint32_t before = fake_node_requests(&s, &s.peers_std_requests);
+		as_sleep(1200);
 
-	assert_true(wait_for_peers_requests(&s, 3, 5000));
-	assert_int_eq(node_count(c.as), 1);
-	assert_false(has_node(c.as, "B"));
-	assert_false(has_node(c.as, "D"));
-	assert_true(discovery_one_node_per_name(c.as->cluster, NULL, 0));
+		if (fake_node_requests(&s, &s.peers_std_requests) != before) {
+			result = "the peers generation did not advance";
+		}
+	}
 	fake_client_close(&c);
+
+	if (!result) {
+		// D has no address of its own left, so it collides and the generation is kept.
+		format(list, sizeof(list), "[[B,,[%s,127.0.0.1:%u]],[D,,[%s]]]", shared, b.port, shared);
+		fake_node_set_peers(&s, 1, list, NULL);
+		fake_config(&config, &s, false);
+		register_unchanged_translator(&config, custom, &translator, &p);
+
+		char used[192];
+		format(used, sizeof(used), "Address translator %s left node D with no address of its "
+			"own: %s is used by B. Give each node", name, shared);
+		log_capture_start();
+		status = fake_client_connect(&c, &config);
+		log_capture_stop();
+
+		if (status != AEROSPIKE_OK) {
+			result = "unexpected connect status with only D shared";
+		}
+		else if (node_count(c.as) != 2 || !has_node(c.as, "B") || has_node(c.as, "D")) {
+			result = "D was created, or B was not, with only D shared";
+		}
+		else if (log_capture_count(AS_LOG_LEVEL_WARN, used, NULL) == 0) {
+			result = "D's collision does not name the shared address, B and the translator";
+		}
+		else if (!wait_for_peers_requests(&s, 3, 5000)) {
+			result = "the peers generation advanced after a collision";
+		}
+		else if (has_node(c.as, "D") || !discovery_one_node_per_name(c.as->cluster, NULL, 0)) {
+			result = "D joined on a later tend";
+		}
+		fake_client_close(&c);
+	}
 
 	fake_node_stop(&d);
 	fake_node_stop(&b);
 	fake_node_stop(&s);
+	return result;
+}
+
+TEST(translation_shared_address_registered, "U-15 FR-46 with a registered translator a shared address is skipped and peers keep their own")
+{
+	for (int custom = 0; custom <= 1; custom++) {
+		const char* failure = run_shared_registered(custom);
+
+		if (failure) {
+			assert_log(true, "custom=%d: %s", custom, failure);
+		}
+	}
+}
+
+// B and D each advertise one address that the translator maps to 127.0.0.1:1, which refuses
+// connections, and one of their own that it leaves unchanged. Each joins through its own address.
+// B lists the shared address first, so its skip is a warning naming the translator; D lists its
+// own first and never reaches the shared one.
+static const char*
+run_shared_translated(bool port_map)
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+
+	if (!fake_node_start(&s, "S") || !fake_node_start(&b, "B") || !fake_node_start(&d, "D")) {
+		return "cannot start fake nodes";
+	}
+
+	// The static map keeps the advertised port, so its addresses advertise port 1.
+	uint16_t port = port_map ? 3000 : 1;
+	char list[256];
+	format(list, sizeof(list), "[[B,,[10.0.0.1:%u,127.0.0.1:%u]],[D,,[127.0.0.1:%u,10.0.0.2:%u]]]",
+		port, b.port, d.port, port);
+	fake_node_set_peers(&s, 1, list, NULL);
+
+	char seed_list[128];
+	format(seed_list, sizeof(seed_list), "[[S,,[127.0.0.1:%u]]]", s.port);
+	fake_node_set_peers(&b, 1, seed_list, NULL);
+	fake_node_set_peers(&d, 1, seed_list, NULL);
+
+	as_config config;
+	fake_client c;
+	as_error err;
+	fake_config(&config, &s, false);
+
+	as_addr_map ip_entries[] = {{"10.0.0.1", "127.0.0.1"}, {"10.0.0.2", "127.0.0.1"}};
+	as_addr_map port_entries[] = {{"10.0.0.1:3000", "127.0.0.1:1"}, {"10.0.0.2:3000", "127.0.0.1:1"}};
+	const char* name;
+
+	if (port_map) {
+		as_config_set_port_map_translator(&config, port_entries, 2, &err);
+		name = "port-map";
+	}
+	else {
+		config.ip_map = ip_entries;
+		config.ip_map_size = 2;
+		name = "static-map";
+	}
+
+	char b_warning[160], d_warning[160];
+	format(b_warning, sizeof(b_warning), "Address translator %s gave peer B the address "
+		"127.0.0.1:1 of node D", name);
+	format(d_warning, sizeof(d_warning), "Address translator %s gave peer D the address "
+		"127.0.0.1:1 of node B", name);
+
+	const char* result = NULL;
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	if (status != AEROSPIKE_OK) {
+		result = "unexpected connect status";
+	}
+	else if (node_count(c.as) != 3 || !has_node(c.as, "B") || !has_node(c.as, "D")) {
+		result = "a peer with an address of its own was not created";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, b_warning, NULL) == 0) {
+		result = "a translated shared address is not logged as a warning naming the translator";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, d_warning, NULL) > 0) {
+		result = "D logged a shared address after the address it validated at";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_INFO, "skips address", NULL) > 0) {
+		result = "a translated shared address was logged at info level";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, "with no address of its own", NULL) > 0) {
+		result = "a peer with an address of its own was reported as a collision";
+	}
+	else {
+		uint32_t before = fake_node_requests(&s, &s.peers_std_requests);
+		as_sleep(1200);
+
+		if (fake_node_requests(&s, &s.peers_std_requests) != before) {
+			result = "the peers generation did not advance";
+		}
+	}
+
+	fake_client_close(&c);
+	fake_node_stop(&d);
+	fake_node_stop(&b);
+	fake_node_stop(&s);
+	return result;
+}
+
+TEST(translation_shared_address_translated, "U-15 FR-46 a shared address the translator produced is skipped with a warning")
+{
+	for (int port_map = 0; port_map <= 1; port_map++) {
+		const char* failure = run_shared_translated(port_map);
+
+		if (failure) {
+			assert_log(true, "port_map=%d: %s", port_map, failure);
+		}
+	}
+}
+
+static uint16_t
+node_port(aerospike* client, const char* name)
+{
+	as_nodes* nodes = as_nodes_reserve(client->cluster);
+	uint16_t port = 0;
+
+	for (uint32_t i = 0; i < nodes->size; i++) {
+		if (strcmp(nodes->array[i]->name, name) == 0) {
+			as_address* address = as_node_get_address(nodes->array[i]);
+			port = as_address_port((struct sockaddr*)&address->addr);
+			break;
+		}
+	}
+	as_nodes_release(nodes);
+	return port;
+}
+
+TEST(translation_shared_address_live_node, "U-15 FR-46 a newcomer with a live node's address and its own joins through its own")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, e, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	assert_true(fake_node_start(&d, "D"));
+	assert_true(fake_node_start(&e, "E"));
+
+	char d_adv[64], e_adv[64], list[256];
+	format(d_adv, sizeof(d_adv), "127.0.0.1:%u", d.port);
+	format(e_adv, sizeof(e_adv), "127.0.0.1:%u", e.port);
+	format(list, sizeof(list), "[[D,,[%s]]]", d_adv);
+	fake_node_set_peers(&s, 1, list, NULL);
+
+	char seed_list[128];
+	format(seed_list, sizeof(seed_list), "[[S,,[127.0.0.1:%u]]]", s.port);
+	fake_node_set_peers(&d, 1, seed_list, NULL);
+	fake_node_set_peers(&e, 1, seed_list, NULL);
+
+	as_config config;
+	fake_client c;
+	as_error err;
+	fake_config(&config, &s, false);
+	assert_int_eq(as_config_set_pass_through_translator(&config, &err), AEROSPIKE_OK);
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 2);
+
+	// E advertises the live node D's address first, then its own.
+	char skip[160];
+	format(skip, sizeof(skip), "Peer E skips address %s because node D has the same address",
+		d_adv);
+	log_capture_start();
+	format(list, sizeof(list), "[[D,,[%s]],[E,,[%s,%s]]]", d_adv, d_adv, e_adv);
+	fake_node_set_peers(&s, 2, list, NULL);
+	bool joined = wait_for_nodes(c.as, 3, 5000);
+	as_sleep(300);
+	log_capture_stop();
+
+	assert_true(joined);
+	assert_true(has_node(c.as, "D"));
+	assert_true(has_node(c.as, "E"));
+	assert_int_eq(node_port(c.as, "D"), d.port);
+	assert_int_eq(node_port(c.as, "E"), e.port);
+	assert_true(log_capture_count(AS_LOG_LEVEL_INFO, skip, NULL) > 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "with no address of its own", NULL), 0);
+	assert_true(discovery_one_node_per_name(c.as->cluster, NULL, 0));
+	fake_client_close(&c);
+
+	fake_node_stop(&e);
+	fake_node_stop(&d);
+	fake_node_stop(&s);
 }
 
 // Two peers, B and C, are advertised at different strings that reach the one server B. The
-// strings differ, so only the check after validation finds the collision.
+// strings differ, so only the check after validation finds that C's address answers as B, which
+// is known either as a newcomer or as a listed peer (FR-47). B is created and C has nothing left.
 static const char*
-run_collision_alias(bool reversed, bool pass_through)
+run_known_alias(bool reversed, bool pass_through)
 {
 	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
@@ -2041,7 +2535,12 @@ run_collision_alias(bool reversed, bool pass_through)
 	}
 	fake_node_set_peers(&s, 1, list, NULL);
 
-	// Min connections would reach B if a dropped newcomer had any.
+	// B references the seed so that the seed is not dropped as an unreferenced node.
+	char seed_list[128];
+	format(seed_list, sizeof(seed_list), "[[S,,[127.0.0.1:%u]]]", s.port);
+	fake_node_set_peers(&b, 1, seed_list, NULL);
+
+	// B gets its min connections when it joins. Later tends only validate C again.
 	as_config config;
 	fake_client c;
 	as_error err;
@@ -2049,46 +2548,61 @@ run_collision_alias(bool reversed, bool pass_through)
 	config.min_conns_per_node = 2;
 #if AS_EVENT_LIB_DEFINED
 	config.async_min_conns_per_node = 2;
+	uint32_t slack = 2;
+#else
+	uint32_t slack = 0;
 #endif
 
 	if (pass_through) {
 		as_config_set_pass_through_translator(&config, &err);
 	}
 
+	char used[192];
+	format(used, sizeof(used), "Address translator %s left node C with no address of its own: "
+		"%s is used by B. Give each node", pass_through ? "pass-through" : "static-map", c_adv);
 	const char* result = NULL;
 	log_capture_start();
 	as_status status = fake_client_connect(&c, &config);
 	log_capture_stop();
-	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN, "translated nodes", "B", "C", NULL);
+	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN, used, NULL);
+	uint32_t mismatches = log_capture_count(AS_LOG_LEVEL_WARN, "is different than actual node",
+		NULL);
 
 	if (status != AEROSPIKE_OK) {
 		result = "unexpected connect status";
 	}
-	else if (node_count(c.as) != 1 || !has_node(c.as, "S") || has_node(c.as, "B") ||
+	else if (node_count(c.as) != 2 || !has_node(c.as, "S") || !has_node(c.as, "B") ||
 		has_node(c.as, "C")) {
-		result = "an alias peer was created";
+		result = "B is not the only peer created";
 	}
 	else if (warnings == 0) {
-		result = "no collision warning names both peers";
+		result = "C is not reported with its address and B as the owner";
 	}
-	else if (!wait_for_peers_requests(&s, 3, 5000)) {
-		result = "the seed was not tended";
-	}
-	else if (has_node(c.as, "B") || has_node(c.as, "C")) {
-		result = "an alias peer joined on a later tend";
+	else if (mismatches != 0) {
+		result = "the alias was reported as a mismatch";
 	}
 	else {
-		// Each peers reply of S makes one validation connection per alias at B, and node creation
-		// reuses the validation socket. Any min connection to B breaks the bound. The tender keeps
-		// running, so accepts is read first.
-		uint32_t accepts = fake_node_requests(&b, &b.accepts);
-		uint32_t requests = fake_node_requests(&s, &s.peers_std_requests);
+		// The tender keeps running, so the counters that bound are read on the lenient side.
+		uint32_t requests1 = fake_node_requests(&s, &s.peers_std_requests);
+		uint32_t accepts1 = fake_node_requests(&b, &b.accepts);
 
-		if (accepts > 2 * requests) {
-			result = "a dropped newcomer had min connections";
+		if (!wait_for_peers_requests(&s, 3, 5000)) {
+			result = "the seed was not tended";
 		}
-		else if (!discovery_one_node_per_name(c.as->cluster, NULL, 0)) {
-			result = "two nodes have one name";
+		else if (has_node(c.as, "C") || node_count(c.as) != 2) {
+			result = "C joined on a later tend";
+		}
+		else {
+			// Each later peers reply of S makes at most one validation connection to B, for C.
+			uint32_t accepts2 = fake_node_requests(&b, &b.accepts);
+			uint32_t requests2 = fake_node_requests(&s, &s.peers_std_requests);
+
+			if (accepts2 - accepts1 > requests2 - requests1 + slack) {
+				result = "C opened more than one connection to B per tend";
+			}
+			else if (!discovery_one_node_per_name(c.as->cluster, NULL, 0)) {
+				result = "two nodes have one name";
+			}
 		}
 	}
 
@@ -2098,17 +2612,801 @@ run_collision_alias(bool reversed, bool pass_through)
 	return result;
 }
 
-TEST(translation_collision_alias, "U-15 two peers that reach one server through aliases create neither node")
+TEST(translation_known_node_alias, "U-17 FR-47 of two peers that reach one server through aliases, only the node's own is created")
 {
 	for (int pass_through = 0; pass_through <= 1; pass_through++) {
 		for (int reversed = 0; reversed <= 1; reversed++) {
-			const char* failure = run_collision_alias(reversed, pass_through);
+			const char* failure = run_known_alias(reversed, pass_through);
 
 			if (failure) {
 				assert_log(true, "pass_through=%d reversed=%d: %s", pass_through, reversed, failure);
 			}
 		}
 	}
+}
+
+// Start S, B and D, with B and D listing only the seed.
+static bool
+start_known_nodes(fake_node* s, fake_node* b, fake_node* d)
+{
+	if (!fake_node_start(s, "S") || !fake_node_start(b, "B") || !fake_node_start(d, "D")) {
+		return false;
+	}
+
+	char seed_list[128];
+	format(seed_list, sizeof(seed_list), "[[S,,[127.0.0.1:%u]]]", s->port);
+	fake_node_set_peers(b, 1, seed_list, NULL);
+	fake_node_set_peers(d, 1, seed_list, NULL);
+	return true;
+}
+
+// Return NULL when, within 1200 ms, S is not asked for its peers again.
+static const char*
+generation_advanced(fake_node* s)
+{
+	uint32_t before = fake_node_requests(s, &s->peers_std_requests);
+	as_sleep(1200);
+	return fake_node_requests(s, &s->peers_std_requests) == before ? NULL :
+		"the peers generation did not advance";
+}
+
+// D advertises an alias of B's address and its own. Order 0 lists B first, order 1 D first, and
+// order 2 lists D's own address before the alias. In order 0 B is validated first, so D's alias
+// reaches B's own socket and D stops there (FR-47, Java findSocketOwner): D is not created, its
+// own address is not tried and the generation is kept. In orders 1 and 2 D joins at its own
+// address on the first tend: in order 1 the alias answers as the listed peer B, which is not yet
+// on a socket, so it is skipped.
+static const char*
+run_known_first(int order)
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+
+	if (!start_known_nodes(&s, &b, &d)) {
+		return "cannot start fake nodes";
+	}
+
+	char alias[64], b_own[64], d_own[64], d_list[160], list[256];
+	format(alias, sizeof(alias), "localhost:%u", b.port);
+	format(b_own, sizeof(b_own), "127.0.0.1:%u", b.port);
+	format(d_own, sizeof(d_own), "127.0.0.1:%u", d.port);
+
+	if (order == 2) {
+		format(d_list, sizeof(d_list), "%s,%s", d_own, alias);
+	}
+	else {
+		format(d_list, sizeof(d_list), "%s,%s", alias, d_own);
+	}
+
+	if (order == 1) {
+		format(list, sizeof(list), "[[D,,[%s]],[B,,[%s]]]", d_list, b_own);
+	}
+	else {
+		format(list, sizeof(list), "[[B,,[%s]],[D,,[%s]]]", b_own, d_list);
+	}
+	fake_node_set_peers(&s, 1, list, NULL);
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, false);
+
+	char skip[160], stopped[256];
+	format(skip, sizeof(skip), "Peer D skips address %s because it answers as node B", alias);
+	format(stopped, sizeof(stopped), "Address translator static-map left node D with no address "
+		"of its own: %s is used by B. Not tried: %s. Give each node its own reachable address or "
+		"mapping", alias, d_own);
+	const char* result = NULL;
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+	uint32_t skips = log_capture_count(AS_LOG_LEVEL_INFO, skip, NULL);
+	uint32_t collisions = log_capture_count(AS_LOG_LEVEL_WARN, "with no address of its own", NULL);
+
+	if (status != AEROSPIKE_OK) {
+		result = "unexpected connect status";
+	}
+	else if (order == 0) {
+		if (node_count(c.as) != 2 || !has_node(c.as, "B") || has_node(c.as, "D")) {
+			result = "D was created at B's socket, or B was not created";
+		}
+		else if (node_port(c.as, "B") != b.port) {
+			result = "B is not at its own address";
+		}
+		else if (log_capture_count(AS_LOG_LEVEL_WARN, stopped, NULL) == 0) {
+			result = "D's -26 does not name the alias, B and the untried own address";
+		}
+		else if (skips != 0 || log_capture_count(AS_LOG_LEVEL_INFO, "skips address", NULL) != 0) {
+			result = "the collided address was logged as a skip";
+		}
+		else if (log_capture_count(AS_LOG_LEVEL_WARN, "Failed to connect to peer", NULL) > 0) {
+			result = "D's own address was tried";
+		}
+		else if (!wait_for_peers_requests(&s, 3, 5000)) {
+			result = "the peers generation advanced after a collision";
+		}
+		else if (has_node(c.as, "D") || !has_node(c.as, "B")) {
+			result = "D joined, or B left, on a later tend";
+		}
+	}
+	else if (node_count(c.as) != 3 || !has_node(c.as, "B") || !has_node(c.as, "D")) {
+		result = "B and D did not both join on the first tend";
+	}
+	else if (node_port(c.as, "B") != b.port || node_port(c.as, "D") != d.port) {
+		result = "a peer is not at its own address";
+	}
+	else if (order == 2 ? skips != 0 : skips == 0) {
+		result = order == 2 ? "D's own address came first, yet the alias was skipped" :
+			"the skipped alias is not logged at info level";
+	}
+	else if (collisions > 0) {
+		result = "a peer with an address of its own was reported as a collision";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, "is different than actual node", NULL) > 0) {
+		result = "the alias was reported as a mismatch";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, "Failed to connect to peer", NULL) > 0) {
+		result = "the alias was reported as a failure";
+	}
+	else {
+		result = generation_advanced(&s);
+	}
+
+	if (!result && !discovery_one_node_per_name(c.as->cluster, NULL, 0)) {
+		result = "two nodes have one name";
+	}
+
+	fake_client_close(&c);
+	fake_node_stop(&d);
+	fake_node_stop(&b);
+	fake_node_stop(&s);
+	return result;
+}
+
+TEST(translation_known_node_skipped, "U-17 FR-47 an address that answers as a known node is skipped and the peer joins at its own; at the known node's socket the peer stops")
+{
+	for (int order = 0; order <= 2; order++) {
+		const char* failure = run_known_first(order);
+
+		if (failure) {
+			assert_log(true, "order=%d: %s", order, failure);
+		}
+	}
+}
+
+// Port-map sends D's first address to B's socket under another string than B advertises. With
+// D first, B is not on a socket yet, so D skips the address with a warning naming the translator
+// and joins at its own address. With B first, B is already on that socket, so D stops there: the
+// -26 names port-map and D's own address as not tried. On the next tend B is a cluster node at
+// that address, so the address is shared before any connect (FR-46) and D joins at its own.
+static const char*
+run_known_translated(bool d_first)
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+
+	if (!start_known_nodes(&s, &b, &d)) {
+		return "cannot start fake nodes";
+	}
+
+	char b_adv[64], d_list[128], list[256];
+	format(b_adv, sizeof(b_adv), "localhost:%u", b.port);
+	format(d_list, sizeof(d_list), "10.0.0.4:3000,127.0.0.1:%u", d.port);
+
+	if (d_first) {
+		format(list, sizeof(list), "[[D,,[%s]],[B,,[%s]]]", d_list, b_adv);
+	}
+	else {
+		format(list, sizeof(list), "[[B,,[%s]],[D,,[%s]]]", b_adv, d_list);
+	}
+	fake_node_set_peers(&s, 1, list, NULL);
+
+	as_config config;
+	fake_client c;
+	as_error err;
+	fake_config(&config, &s, false);
+
+	char target[64];
+	format(target, sizeof(target), "127.0.0.1:%u", b.port);
+	as_addr_map entries[] = {{"10.0.0.4:3000", target}};
+
+	if (as_config_set_port_map_translator(&config, entries, 1, &err) != AEROSPIKE_OK) {
+		fake_node_stop(&d);
+		fake_node_stop(&b);
+		fake_node_stop(&s);
+		return "cannot set the port-map translator";
+	}
+
+	char warning[192], stopped[256];
+	format(warning, sizeof(warning), "Address translator port-map gave peer D the address %s, "
+		"which answers as node B. The peer skips it", target);
+	format(stopped, sizeof(stopped), "Address translator port-map left node D with no address of "
+		"its own: %s is used by B. Not tried: 127.0.0.1:%u. Give each node its own reachable "
+		"address or mapping", target, d.port);
+	const char* result = NULL;
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	if (status != AEROSPIKE_OK) {
+		result = "unexpected connect status";
+	}
+	else if (!d_first) {
+		if (node_count(c.as) != 2 || !has_node(c.as, "B") || has_node(c.as, "D")) {
+			result = "D was created at B's socket, or B was not created";
+		}
+		else if (log_capture_count(AS_LOG_LEVEL_WARN, stopped, NULL) == 0) {
+			result = "D's -26 does not name port-map, B and the untried own address";
+		}
+		else if (log_capture_count(AS_LOG_LEVEL_WARN, "gave peer D", NULL) > 0 ||
+			log_capture_count(AS_LOG_LEVEL_INFO, "skips address", NULL) > 0) {
+			result = "the collided address was logged as a skip";
+		}
+		else {
+			char shared[192];
+			format(shared, sizeof(shared), "Address translator port-map gave peer D the address "
+				"%s of node B. The peer uses its other addresses", target);
+			log_capture_start();
+			bool joined = wait_for_nodes(c.as, 3, 5000);
+			log_capture_stop();
+
+			if (!joined || !has_node(c.as, "D") || node_port(c.as, "D") != d.port) {
+				result = "D did not join at its own address on a later tend";
+			}
+			else if (log_capture_count(AS_LOG_LEVEL_WARN, shared, NULL) == 0) {
+				result = "the address shared with the cluster node B is not logged as a warning";
+			}
+		}
+	}
+	else if (node_count(c.as) != 3 || !has_node(c.as, "B") || !has_node(c.as, "D")) {
+		result = "B and D did not both join on the first tend";
+	}
+	else if (node_port(c.as, "D") != d.port) {
+		result = "D is not at its own address";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, warning, NULL) == 0) {
+		result = "the translated address is not logged as a warning naming the translator";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_INFO, "skips address", NULL) > 0) {
+		result = "the translated address was logged at info level";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, "with no address of its own", NULL) > 0) {
+		result = "a peer with an address of its own was reported as a collision";
+	}
+	else {
+		result = generation_advanced(&s);
+	}
+
+	fake_client_close(&c);
+	fake_node_stop(&d);
+	fake_node_stop(&b);
+	fake_node_stop(&s);
+	return result;
+}
+
+TEST(translation_known_node_translated, "U-17 FR-47 a translated address that answers as a known node is skipped with a warning, and stops the peer on the known node's socket")
+{
+	for (int d_first = 0; d_first <= 1; d_first++) {
+		const char* failure = run_known_translated(d_first);
+
+		if (failure) {
+			assert_log(true, "d_first=%d: %s", d_first, failure);
+		}
+	}
+}
+
+// Variants of run_known_only().
+typedef enum known_only_e {
+	// D advertises only an alias of B's address.
+	KNOWN_ONLY_ALIAS,
+
+	// D advertises the alias, then an address that refuses connections.
+	KNOWN_ONLY_ALIAS_REFUSED,
+
+	// D advertises an impostor that answers as B on another socket, then an address that refuses
+	// connections.
+	KNOWN_ONLY_IMPOSTOR_REFUSED
+} known_only;
+
+// B is validated first. D's alias reaches B's socket, so D stops there on every tend and the
+// generation is kept: alone, the -26 lists nothing as not tried; followed by a refused address,
+// that address is not tried, so no connect failure is logged. An impostor on another socket that
+// answers as B is only skipped (FR-47): with a refused address after it, the failure is reported
+// as today and D is not reported as a collision.
+static const char*
+run_known_only(known_only variant)
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, impostor, fake_node_stop);
+
+	if (!start_known_nodes(&s, &b, &d) || !fake_node_start(&impostor, "B")) {
+		return "cannot start fake nodes";
+	}
+
+	char first[64], list[256];
+
+	if (variant == KNOWN_ONLY_IMPOSTOR_REFUSED) {
+		format(first, sizeof(first), "127.0.0.1:%u", impostor.port);
+	}
+	else {
+		format(first, sizeof(first), "localhost:%u", b.port);
+	}
+	format(list, sizeof(list), "[[B,,[127.0.0.1:%u]],[D,,[%s%s]]]", b.port, first,
+		variant == KNOWN_ONLY_ALIAS ? "" : ",127.0.0.1:1");
+	fake_node_set_peers(&s, 1, list, NULL);
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, false);
+
+	char used[256];
+
+	if (variant == KNOWN_ONLY_ALIAS_REFUSED) {
+		format(used, sizeof(used), "Address translator static-map left node D with no address of "
+			"its own: %s is used by B. Not tried: 127.0.0.1:1. Give each node its own reachable "
+			"address or mapping", first);
+	}
+	else {
+		format(used, sizeof(used), "Address translator static-map left node D with no address of "
+			"its own: %s is used by B. Give each node its own reachable address or mapping", first);
+	}
+
+	const char* result = NULL;
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+	uint32_t collisions = log_capture_count(AS_LOG_LEVEL_WARN, used, NULL);
+	uint32_t any_collision = log_capture_count(AS_LOG_LEVEL_WARN, "with no address of its own",
+		NULL);
+	uint32_t failures = log_capture_count(AS_LOG_LEVEL_WARN, "Failed to connect to peer", NULL);
+	bool collides = variant != KNOWN_ONLY_IMPOSTOR_REFUSED;
+
+	if (status != AEROSPIKE_OK) {
+		result = "unexpected connect status";
+	}
+	else if (node_count(c.as) != 2 || !has_node(c.as, "B") || has_node(c.as, "D")) {
+		result = "D was created, or B was not";
+	}
+	else if (collides ? collisions == 0 : any_collision != 0) {
+		result = collides ? "D is not reported with its first address, B and what was not tried" :
+			"a peer with a failed address was reported as a collision";
+	}
+	else if (collides ? failures != 0 : failures == 0) {
+		result = collides ? "an address after the collision was tried" :
+			"the failed address is not reported";
+	}
+	else if (!collides && log_capture_count(AS_LOG_LEVEL_INFO, "Peer D skips address", first,
+		"because it answers as node B", NULL) == 0) {
+		result = "the impostor is not logged as a skip";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, "is different than actual node", NULL) > 0) {
+		result = "the alias was reported as a mismatch";
+	}
+	else {
+		log_capture_start();
+		bool tended = wait_for_peers_requests(&s, 3, 5000);
+		log_capture_stop();
+
+		if (!tended) {
+			result = "the peers generation advanced";
+		}
+		else if (has_node(c.as, "D")) {
+			result = "D joined on a later tend";
+		}
+		else if (collides && log_capture_count(AS_LOG_LEVEL_WARN, used, NULL) == 0) {
+			result = "the collision is not reported again on later tends";
+		}
+		else if (!discovery_one_node_per_name(c.as->cluster, NULL, 0)) {
+			result = "two nodes have one name";
+		}
+	}
+
+	fake_client_close(&c);
+	fake_node_stop(&impostor);
+	fake_node_stop(&d);
+	fake_node_stop(&b);
+	fake_node_stop(&s);
+	return result;
+}
+
+TEST(translation_known_node_only, "U-17 FR-47 a peer whose only address reaches a known node's socket collides; one that only answers as a known node keeps today's failure warning")
+{
+	for (int variant = KNOWN_ONLY_ALIAS; variant <= KNOWN_ONLY_IMPOSTOR_REFUSED; variant++) {
+		const char* failure = run_known_only((known_only)variant);
+
+		if (failure) {
+			assert_log(true, "variant=%d: %s", variant, failure);
+		}
+	}
+}
+
+// D advertises an address that strict port-map misses and one that it maps to B: one of B's
+// strings, so D collides before connect, or with after_connect an alias of B, so D's address
+// answers as B. Before connect B also advertises the alias, so B keeps an address of its own.
+// Both the -26 and the miss are reported.
+static const char*
+run_miss_with_collision(bool after_connect)
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+
+	if (!start_known_nodes(&s, &b, &d)) {
+		return "cannot start fake nodes";
+	}
+
+	char b_own[64], alias[64], b_list[160], list[256];
+	format(b_own, sizeof(b_own), "127.0.0.1:%u", b.port);
+	format(alias, sizeof(alias), "localhost:%u", b.port);
+	char* target = after_connect ? alias : b_own;
+
+	if (after_connect) {
+		format(b_list, sizeof(b_list), "%s", b_own);
+	}
+	else {
+		format(b_list, sizeof(b_list), "%s,%s", b_own, alias);
+	}
+	format(list, sizeof(list), "[[B,,[%s]],[D,,[10.255.0.1:3000,10.255.0.3:3000]]]", b_list);
+	fake_node_set_peers(&s, 1, list, NULL);
+
+	as_addr_map entries[] = {{b_own, b_own}, {alias, alias}, {"10.255.0.3:3000", target}};
+	as_config config;
+	fake_client c;
+	as_error err;
+	fake_config(&config, &s, false);
+	config.translation.on_miss = AS_TRANSLATION_STRICT;
+
+	if (as_config_set_port_map_translator(&config, entries, 3, &err) != AEROSPIKE_OK) {
+		return "cannot set the port-map translator";
+	}
+
+	char used[192];
+	format(used, sizeof(used), "Address translator port-map left node D with no address of its "
+		"own: %s is used by B. Give each node", target);
+	const char* result = NULL;
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	if (status != AEROSPIKE_OK) {
+		result = "unexpected connect status";
+	}
+	else if (node_count(c.as) != 2 || !has_node(c.as, "B") || has_node(c.as, "D")) {
+		result = "D was created, or B was not";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, used, NULL) == 0) {
+		result = "D's collision is not reported";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_WARN, "has no mapping for node D advertised address "
+		"10.255.0.1:3000", NULL) == 0) {
+		result = "D's strict miss is not reported";
+	}
+
+	fake_client_close(&c);
+	fake_node_stop(&d);
+	fake_node_stop(&b);
+	fake_node_stop(&s);
+	return result;
+}
+
+TEST(translation_miss_with_collision, "N-6 FR-46 FR-47 a strict miss of a peer that also collides is reported with the collision")
+{
+	for (int after_connect = 0; after_connect <= 1; after_connect++) {
+		const char* failure = run_miss_with_collision(after_connect);
+
+		if (failure) {
+			assert_log(true, "after_connect=%d: %s", after_connect, failure);
+		}
+	}
+}
+
+TEST(translation_live_node_socket_first_stops, "U-17 FR-47 a peer whose first address reaches a live node's socket stops there, its own address is not tried and the live node stays")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, l, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, p, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	assert_true(fake_node_start(&l, "L"));
+	assert_true(fake_node_start(&p, "P"));
+
+	char l_own[64], p_own[64], l_alias[64], list[256];
+	format(l_own, sizeof(l_own), "127.0.0.1:%u", l.port);
+	format(p_own, sizeof(p_own), "127.0.0.1:%u", p.port);
+	format(l_alias, sizeof(l_alias), "localhost:%u", l.port);
+	format(list, sizeof(list), "[[L,,[%s]]]", l_own);
+	fake_node_set_peers(&s, 1, list, NULL);
+
+	char seed_list[128];
+	format(seed_list, sizeof(seed_list), "[[S,,[127.0.0.1:%u]]]", s.port);
+	fake_node_set_peers(&l, 1, seed_list, NULL);
+	fake_node_set_peers(&p, 1, seed_list, NULL);
+
+	as_config config;
+	fake_client c;
+	as_error err;
+	fake_config(&config, &s, false);
+	assert_int_eq(as_config_set_pass_through_translator(&config, &err), AEROSPIKE_OK);
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 2);
+	assert_true(has_node(c.as, "L"));
+
+	// P lists an alias of the live node L's socket, which answers as L, before its own address.
+	char stopped[256];
+	format(stopped, sizeof(stopped), "Address translator pass-through left node P with no address "
+		"of its own: %s is used by L. Not tried: %s. Give each node its own reachable address or "
+		"mapping", l_alias, p_own);
+	log_capture_start();
+	format(list, sizeof(list), "[[L,,[%s]],[P,,[%s,%s]]]", l_own, l_alias, p_own);
+	fake_node_set_peers(&s, 2, list, NULL);
+	bool waited = wait_for_peers_requests(&s, 3, 5000);
+	as_sleep(300);
+	log_capture_stop();
+
+	assert_true(waited);
+	assert_true(log_capture_count(AS_LOG_LEVEL_WARN, stopped, NULL) > 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_INFO, "skips address", NULL), 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "is different than actual node", NULL), 0);
+	assert_int_eq(fake_node_requests(&p, &p.accepts), 0);
+	assert_int_eq(node_count(c.as), 2);
+	assert_false(has_node(c.as, "P"));
+	assert_true(has_node(c.as, "L"));
+	assert_int_eq(node_port(c.as, "L"), l.port);
+
+	as_nodes* nodes = as_nodes_reserve(c.as->cluster);
+	bool active = false;
+
+	for (uint32_t i = 0; i < nodes->size; i++) {
+		if (strcmp(nodes->array[i]->name, "L") == 0) {
+			active = nodes->array[i]->active;
+		}
+	}
+	as_nodes_release(nodes);
+	assert_true(active);
+	assert_true(discovery_one_node_per_name(c.as->cluster, NULL, 0));
+	fake_client_close(&c);
+
+	fake_node_stop(&p);
+	fake_node_stop(&l);
+	fake_node_stop(&s);
+}
+
+// D lists hosts in the order of hosts, B lists b_own first and then the shared strings. Return
+// the -26 logged for D in out, or NULL with the failure.
+static const char*
+run_in_order(const char* d_hosts, const char* b_shared, char* out, size_t size)
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+
+	if (!start_known_nodes(&s, &b, &d)) {
+		return "cannot start fake nodes";
+	}
+
+	char list[512], hosts[256];
+	format(hosts, sizeof(hosts), d_hosts, b.port);
+	format(list, sizeof(list), "[[B,,[127.0.0.1:%u,%s]],[D,,[%s]]]", b.port, b_shared, hosts);
+	fake_node_set_peers(&s, 1, list, NULL);
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, false);
+
+	const char* result = NULL;
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	if (status != AEROSPIKE_OK) {
+		result = "unexpected connect status";
+	}
+	else if (node_count(c.as) != 2 || !has_node(c.as, "B") || has_node(c.as, "D")) {
+		result = "D was created, or B was not";
+	}
+	else if (!log_capture_copy(AS_LOG_LEVEL_WARN, "left node D with no address of its own", out,
+		size)) {
+		result = "D's -26 is not logged";
+	}
+	else if (log_capture_count(AS_LOG_LEVEL_INFO, "Peer B skips address", NULL) > 0) {
+		result = "B logged a shared address after the address it validated at";
+	}
+
+	fake_client_close(&c);
+	fake_node_stop(&d);
+	fake_node_stop(&b);
+	fake_node_stop(&s);
+	return result;
+}
+
+TEST(translation_collision_in_order, "U-15 U-17 hosts are walked in order: the -26 lists the skips up to the socket collision in host order, then the hosts not tried")
+{
+	char text[LOG_CAPTURE_TEXT];
+	char expected[512];
+
+	// Three hosts shared with B by string, then B's socket through an alias, then two hosts that
+	// are never resolved or dialed.
+	const char* failure = run_in_order("10.254.0.1:3000,10.254.0.2:3000,10.254.0.3:3000,"
+		"localhost:%u,10.255.0.11:3000,10.255.0.12:3000",
+		"10.254.0.1:3000,10.254.0.2:3000,10.254.0.3:3000", text, sizeof(text));
+
+	if (failure) {
+		assert_log(true, "shared first: %s", failure);
+	}
+	assert_string_eq(text, "Address translator static-map left node D with no address of its "
+		"own: 10.254.0.1:3000 is used by B, 10.254.0.2:3000 is used by B, 10.254.0.3:3000 is used "
+		"by B and 1 more. Not tried: 10.255.0.11:3000, 10.255.0.12:3000. Give each node its own "
+		"reachable address or mapping");
+	assert_true(log_capture_count(AS_LOG_LEVEL_INFO, "Peer D skips address 10.254.0.3:3000 "
+		"because node B has the same address", NULL) > 0);
+
+	// The socket first: a shared host after it is not reached, so it is not logged and is listed
+	// as not tried.
+	failure = run_in_order("localhost:%u,10.254.0.1:3000", "10.254.0.1:3000", text, sizeof(text));
+
+	if (failure) {
+		assert_log(true, "socket first: %s", failure);
+	}
+	char* port = strstr(text, "localhost:");
+	assert_not_null(port);
+	unsigned b_port = (unsigned)strtoul(port + strlen("localhost:"), NULL, 10);
+	format(expected, sizeof(expected), "Address translator static-map left node D with no address "
+		"of its own: localhost:%u is used by B. Not tried: 10.254.0.1:3000. Give each node its own "
+		"reachable address or mapping", b_port);
+	assert_string_eq(text, expected);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_INFO, "Peer D skips address", NULL), 0);
+}
+
+TEST(translation_collision_truncated, "U-17 a -26 longer than the error buffer cuts its host list with ... and keeps the advice")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, d, fake_node_stop);
+	assert_true(start_known_nodes(&s, &b, &d));
+
+	// Six untried hosts of 200 characters each are never resolved or dialed.
+	char hosts[2048];
+	int len = snprintf(hosts, sizeof(hosts), "localhost:%u", b.port);
+
+	for (int i = 0; i < 6; i++) {
+		char name[201];
+		memset(name, 'a' + i, 196);
+		strcpy(name + 196, ".inv");
+		len += snprintf(hosts + len, sizeof(hosts) - (size_t)len, ",%s:3000", name);
+	}
+
+	char list[2560];
+	format(list, sizeof(list), "[[B,,[127.0.0.1:%u]],[D,,[%s]]]", b.port, hosts);
+	assert_true(strlen(list) < sizeof(s.peers_std) - 32);
+	fake_node_set_peers(&s, 1, list, NULL);
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, false);
+	log_capture_start();
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	log_capture_stop();
+
+	char text[LOG_CAPTURE_TEXT];
+	assert_true(log_capture_copy(AS_LOG_LEVEL_WARN, "left node D with no address of its own", text,
+		sizeof(text)));
+	info("truncated -26: %zu bytes", strlen(text));
+
+	const char* suffix = ". Give each node its own reachable address or mapping";
+	size_t text_len = strlen(text);
+	size_t suffix_len = strlen(suffix);
+	assert_true(text_len < AS_ERROR_MESSAGE_MAX_SIZE);
+	assert_true(text_len > AS_ERROR_MESSAGE_MAX_SIZE - 256);
+	assert_true(text_len > suffix_len);
+	assert_string_eq(text + text_len - suffix_len, suffix);
+	assert_not_null(strstr(text, " is used by B. Not tried: aaaa"));
+	assert_not_null(strstr(text, ".... Give each node"));
+	assert_null(strstr(text, "ffff"));
+	assert_int_eq(node_count(c.as), 2);
+	assert_false(has_node(c.as, "D"));
+	fake_client_close(&c);
+
+	fake_node_stop(&d);
+	fake_node_stop(&b);
+	fake_node_stop(&s);
+}
+
+TEST(translation_collision_long_translator_name, "U-17 a translator name with 2000 characters is cut in the -26, which still names the node and keeps the advice")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+
+	char list[128];
+	format(list, sizeof(list), "[[D,,[127.0.0.1:%u]]]", s.port);
+	fake_node_set_peers(&s, 1, list, NULL);
+
+	char name[2001];
+	memset(name, 'T', sizeof(name) - 1);
+	name[sizeof(name) - 1] = 0;
+
+	as_config config;
+	fake_client c;
+	as_error err;
+	as_address_translator translator;
+	probe p;
+	fake_config(&config, &s, false);
+	probe_init(&translator, &p);
+	translator.name = name;
+	assert_int_eq(as_config_set_address_translator(&config, &translator, &err), AEROSPIKE_OK);
+
+	// D's only address is the seed's, so D collides before any connect.
+	log_capture_start();
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	log_capture_stop();
+
+	char text[LOG_CAPTURE_TEXT];
+	assert_true(log_capture_copy(AS_LOG_LEVEL_WARN, "left node D with no address of its own:",
+		text, sizeof(text)));
+
+	char expected[512];
+	format(expected, sizeof(expected), "Address translator %.128s... left node D with no address "
+		"of its own: 127.0.0.1:%u is used by S. Give each node its own reachable address or "
+		"mapping", name, s.port);
+	assert_string_eq(text, expected);
+	assert_int_eq(node_count(c.as), 1);
+	assert_false(has_node(c.as, "D"));
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
+}
+
+TEST(translation_miss_long_translator_name, "U-9 a translator name over 128 bytes is cut in the strict-miss and invalid-host messages, without splitting a UTF-8 character, so the node and the advice are kept")
+{
+	char name[2001];
+	memset(name, 'T', sizeof(name) - 1);
+	name[sizeof(name) - 1] = 0;
+
+	as_endpoint endpoint = {
+		.node_name = "BB9020011AC4202",
+		.tls_name = NULL,
+		.host = "10.0.0.1",
+		.port = 3000,
+		.source = AS_ENDPOINT_SOURCE_STANDARD
+	};
+	as_error err;
+	as_host out = {0};
+	char expected[512];
+
+	assert_int_eq(as_discovery_complete_translation(&err, name, AS_TRANSLATION_STRICT, &endpoint,
+		false, NULL, &out), AEROSPIKE_ERR_TRANSLATION_MISS);
+	format(expected, sizeof(expected), "Address translator %.128s... has no mapping for node "
+		"BB9020011AC4202 advertised address 10.0.0.1:3000 in the standard list. Add a mapping for "
+		"that endpoint or node, or set translation.on_miss to pass_through", name);
+	assert_string_eq(err.message, expected);
+	assert_null(out.name);
+
+	as_host mapped = {.name = cf_strdup("198.51.100.1"), .tls_name = NULL, .port = 0};
+	assert_int_eq(as_discovery_complete_translation(&err, name, AS_TRANSLATION_PASS_THROUGH,
+		&endpoint, true, &mapped, &out), AEROSPIKE_ERR_CLIENT);
+	format(expected, sizeof(expected), "Address translator %.128s... returned an invalid host or "
+		"port for node BB9020011AC4202 advertised address 10.0.0.1:3000 in the standard list", name);
+	assert_string_eq(err.message, expected);
+	assert_null(mapped.name);
+
+	// A two-byte character across the 128-byte boundary is dropped whole.
+	name[127] = (char)0xC3;
+	name[128] = (char)0xA9;
+	assert_int_eq(as_discovery_complete_translation(&err, name, AS_TRANSLATION_STRICT, &endpoint,
+		false, NULL, &out), AEROSPIKE_ERR_TRANSLATION_MISS);
+	format(expected, sizeof(expected), "Address translator %.127s... has no mapping for node "
+		"BB9020011AC4202", name);
+	assert_not_null(strstr(err.message, expected));
+
+	// A name of exactly 128 bytes is shown whole.
+	memset(name, 'T', 128);
+	name[128] = 0;
+	assert_int_eq(as_discovery_complete_translation(&err, name, AS_TRANSLATION_STRICT, &endpoint,
+		false, NULL, &out), AEROSPIKE_ERR_TRANSLATION_MISS);
+	format(expected, sizeof(expected), "Address translator %s has no mapping for node "
+		"BB9020011AC4202", name);
+	assert_not_null(strstr(err.message, expected));
 }
 
 TEST(translation_distinct_ports_one_host, "U-15 peers on one host with distinct ports do not collide")
@@ -2320,7 +3618,7 @@ TEST(translation_service_translated, "N-8 translated service address replaces a 
 	fake_node_stop(&seed);
 }
 
-TEST(translation_service_strict_miss, "N-8 strict service misses are skipped, and the seed is kept when all miss")
+TEST(translation_service_strict_miss, "N-8 strict service misses are skipped; a seed whose addresses all miss is rejected with -25")
 {
 	DISCOVERY_SCOPED(fake_node, seed, fake_node_stop);
 	DISCOVERY_SCOPED(fake_node, real, fake_node_stop);
@@ -2351,15 +3649,22 @@ TEST(translation_service_strict_miss, "N-8 strict service misses are skipped, an
 	config.translation.on_miss = AS_TRANSLATION_STRICT;
 	assert_int_eq(as_config_set_port_map_translator(&config, entries, 1, &err), AEROSPIKE_OK);
 
-	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_OK);
+	// A partial miss keeps the seed logic: the mapped address is used and no seed is rejected.
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+	uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, "Seed ", "failed:", NULL);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(rejected, 0);
 	as_nodes* nodes = as_nodes_reserve(c.as->cluster);
 	as_address* address = as_node_get_address(nodes->array[0]);
 	assert_int_eq(as_address_port((struct sockaddr*)&address->addr), real.port);
 	as_nodes_release(nodes);
 	fake_client_close(&c);
 
-	// Every advertised address misses: the misses are skipped, as if access-address were not
-	// configured, and the seed keeps its configured address.
+	// Every advertised address misses: the seed is not used and is rejected once, with the
+	// first miss.
 	fake_node_set_service(&seed, "10.9.9.9:1,10.9.9.8:1", NULL);
 	as_config_init(&config);
 	as_config_add_host(&config, seed_host, seed.port);
@@ -2368,23 +3673,385 @@ TEST(translation_service_strict_miss, "N-8 strict service misses are skipped, an
 	config.translation.on_miss = AS_TRANSLATION_STRICT;
 	assert_int_eq(as_config_set_port_map_translator(&config, entries, 1, &err), AEROSPIKE_OK);
 
+	char seed_needle[96];
+	format(seed_needle, sizeof(seed_needle), "Seed %s %u failed:", seed_host, seed.port);
+
 	log_capture_start();
-	as_status status = fake_client_connect(&c, &config);
+	status = fake_client_connect(&c, &config);
 	log_capture_stop();
+	rejected = log_capture_count(AS_LOG_LEVEL_WARN, seed_needle, "10.9.9.9:1", "port-map", NULL);
+	uint32_t per_address = log_capture_count(AS_LOG_LEVEL_WARN, "Failed to connect to seed", NULL);
 	uint32_t infos = log_capture_count(AS_LOG_LEVEL_INFO, "access-address is probably not configured",
 		NULL);
 
-	assert_int_eq(status, AEROSPIKE_OK);
-	assert_true(infos > 0);
-	assert_int_eq(node_count(c.as), 1);
-	nodes = as_nodes_reserve(c.as->cluster);
-	address = as_node_get_address(nodes->array[0]);
-	assert_int_eq(as_address_port((struct sockaddr*)&address->addr), seed.port);
-	as_nodes_release(nodes);
+	assert_int_eq(status, AEROSPIKE_ERR_TRANSLATION_MISS);
+	assert_not_null(strstr(c.err.message, "port-map"));
+	assert_not_null(strstr(c.err.message, "node N"));
+	assert_not_null(strstr(c.err.message, "10.9.9.9:1"));
+	assert_not_null(strstr(c.err.message, "standard"));
+	assert_int_eq(rejected, 1);
+	assert_int_eq(per_address, 0);
+	assert_int_eq(infos, 0);
 	fake_client_close(&c);
 
 	fake_node_stop(&real);
 	fake_node_stop(&seed);
+}
+
+//---------------------------------
+// Tests: seed rejected by a strict translation miss
+//---------------------------------
+
+// A strict config for fake seeds on loopback. second may be NULL.
+static as_status
+strict_seeds_config(as_config* config, const fake_node* first, const fake_node* second,
+	bool alternate, const as_addr_map* entries, uint32_t size)
+{
+	as_error err;
+	fake_config(config, first, alternate);
+
+	if (second) {
+		as_config_add_host(config, "127.0.0.1", second->port);
+	}
+	config->translation.on_miss = AS_TRANSLATION_STRICT;
+	return as_config_set_port_map_translator(config, entries, size, &err);
+}
+
+static void
+seed_failed_needle(char* buf, size_t size, const fake_node* n)
+{
+	format(buf, size, "Seed 127.0.0.1 %u failed:", n->port);
+}
+
+// Wait until the captured WARN messages that contain needle reach count.
+static bool
+wait_for_warn_count(const char* needle, uint32_t count, uint32_t timeout_ms)
+{
+	uint64_t end = cf_getms() + timeout_ms;
+
+	while (log_capture_count(AS_LOG_LEVEL_WARN, needle, NULL) < count) {
+		if (cf_getms() >= end) {
+			return false;
+		}
+		as_sleep(20);
+	}
+	return true;
+}
+
+TEST(translation_seed_strict_all_miss, "FR-44 a loopback seed whose advertised addresses all miss is rejected with -25 and one warning")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	fake_node_set_service(&s, "10.9.9.9:1,10.9.9.8:1", NULL);
+
+	as_addr_map entries[] = {{"10.1.1.1:1", "127.0.0.1:1"}};
+	as_config config;
+	fake_client c;
+	assert_int_eq(strict_seeds_config(&config, &s, NULL, false, entries, 1), AEROSPIKE_OK);
+
+	char needle[64];
+	seed_failed_needle(needle, sizeof(needle), &s);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, needle, "no mapping for node S",
+		"10.9.9.9:1", "port-map", NULL);
+	uint32_t per_address = log_capture_count(AS_LOG_LEVEL_WARN, "Failed to connect to seed", NULL);
+
+	assert_int_eq(status, AEROSPIKE_ERR_TRANSLATION_MISS);
+	assert_not_null(strstr(c.err.message, "port-map"));
+	assert_not_null(strstr(c.err.message, "node S"));
+	assert_not_null(strstr(c.err.message, "10.9.9.9:1"));
+	assert_not_null(strstr(c.err.message, "standard"));
+	assert_not_null(strstr(c.err.message, "pass_through"));
+	assert_int_eq(rejected, 1);
+	assert_int_eq(per_address, 0);
+	assert_true(fake_node_requests(&s, &s.service_std_requests) >= 1);
+	assert_null(c.as->cluster);
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
+}
+
+TEST(translation_seed_strict_next_seed, "FR-44 a rejected seed is skipped and the next seed connects")
+{
+	DISCOVERY_SCOPED(fake_node, a, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+	DISCOVERY_SCOPED(fake_node, c_node, fake_node_stop);
+	assert_true(fake_node_start(&a, "A"));
+	assert_true(fake_node_start(&b, "B"));
+	assert_true(fake_node_start(&c_node, "C"));
+
+	char key_b[64], key_c[64], list[128];
+	format(key_b, sizeof(key_b), "127.0.0.1:%u", b.port);
+	format(key_c, sizeof(key_c), "127.0.0.1:%u", c_node.port);
+	fake_node_set_service(&a, "10.9.9.9:1", NULL);
+	fake_node_set_service(&b, key_b, NULL);
+
+	// Each of B and C lists the other, so neither is dropped as unreferenced.
+	format(list, sizeof(list), "[[C,,[%s]]]", key_c);
+	fake_node_set_peers(&b, 1, list, NULL);
+	format(list, sizeof(list), "[[B,,[%s]]]", key_b);
+	fake_node_set_peers(&c_node, 1, list, NULL);
+
+	as_addr_map entries[] = {{key_b, key_b}, {key_c, key_c}};
+	as_config config;
+	fake_client c;
+	assert_int_eq(strict_seeds_config(&config, &a, &b, false, entries, 2), AEROSPIKE_OK);
+
+	char needle_a[64], needle_b[64];
+	seed_failed_needle(needle_a, sizeof(needle_a), &a);
+	seed_failed_needle(needle_b, sizeof(needle_b), &b);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+
+	uint32_t rejected_a = log_capture_count(AS_LOG_LEVEL_WARN, needle_a, NULL);
+	uint32_t rejected_b = log_capture_count(AS_LOG_LEVEL_WARN, needle_b, NULL);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 2);
+	assert_true(has_node(c.as, "B"));
+	assert_true(has_node(c.as, "C"));
+	assert_false(has_node(c.as, "A"));
+	assert_int_eq(rejected_a, 1);
+	assert_int_eq(rejected_b, 0);
+	fake_client_close(&c);
+
+	fake_node_stop(&c_node);
+	fake_node_stop(&b);
+	fake_node_stop(&a);
+}
+
+TEST(translation_seed_strict_fallback, "FR-44 a fallback seed wins over a rejected seed")
+{
+	// With fail_if_not_connected one node would be left with a rejected host, which fails init
+	// as for any failed seed, so the fallback is checked without it.
+	for (int rejected_first = 0; rejected_first <= 1; rejected_first++) {
+		DISCOVERY_SCOPED(fake_node, a, fake_node_stop);
+		DISCOVERY_SCOPED(fake_node, b, fake_node_stop);
+		assert_true(fake_node_start(&a, "A"));
+		assert_true(fake_node_start(&b, "B"));
+
+		char key_b[64];
+		format(key_b, sizeof(key_b), "127.0.0.1:%u", b.port);
+		fake_node_set_service(&a, "10.9.9.9:1", NULL);
+		fake_node_set_service(&b, key_b, NULL);
+
+		as_addr_map entries[] = {{key_b, key_b}};
+		as_config config;
+		fake_client c;
+		const fake_node* first = rejected_first ? &a : &b;
+		const fake_node* second = rejected_first ? &b : &a;
+		assert_int_eq(strict_seeds_config(&config, first, second, false, entries, 1),
+			AEROSPIKE_OK);
+		config.fail_if_not_connected = false;
+
+		char needle[64];
+		seed_failed_needle(needle, sizeof(needle), &a);
+
+		log_capture_start();
+		as_status status = fake_client_connect(&c, &config);
+		log_capture_stop();
+		uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, needle, NULL);
+
+		assert_int_eq(status, AEROSPIKE_OK);
+		assert_int_eq(node_count(c.as), 1);
+		assert_true(has_node(c.as, "B"));
+		assert_int_eq(rejected, 1);
+		fake_client_close(&c);
+
+		fake_node_stop(&b);
+		fake_node_stop(&a);
+	}
+}
+
+TEST(translation_seed_strict_partial_and_empty, "FR-44 a seed with one mapped address, or an empty service reply, keeps the seed")
+{
+	for (int empty = 0; empty <= 1; empty++) {
+		DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+		assert_true(fake_node_start(&s, "S"));
+
+		char key[64], adv[128];
+		format(key, sizeof(key), "127.0.0.1:%u", s.port);
+
+		if (empty) {
+			fake_node_set_service(&s, NULL, NULL);
+		}
+		else {
+			format(adv, sizeof(adv), "10.9.9.9:1,%s", key);
+			fake_node_set_service(&s, adv, NULL);
+		}
+
+		as_addr_map entries[] = {{key, key}};
+		as_addr_map miss_entries[] = {{"10.1.1.1:1", "127.0.0.1:1"}};
+		as_config config;
+		fake_client c;
+		assert_int_eq(strict_seeds_config(&config, &s, NULL, false,
+			empty ? miss_entries : entries, 1), AEROSPIKE_OK);
+
+		log_capture_start();
+		as_status status = fake_client_connect(&c, &config);
+		log_capture_stop();
+		uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, "Seed ", "failed:", NULL);
+
+		assert_int_eq(status, AEROSPIKE_OK);
+		assert_int_eq(node_count(c.as), 1);
+		assert_int_eq(rejected, 0);
+		assert_true(fake_node_requests(&s, &s.service_std_requests) >= 1);
+		fake_client_close(&c);
+
+		fake_node_stop(&s);
+	}
+}
+
+TEST(translation_seed_pass_through_no_service, "FR-44 a pass-through loopback seed sends no service request")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	fake_node_set_service(&s, "10.9.9.9:1", "0.0.0.0:1");
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, false);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+	uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, "Seed ", "failed:", NULL);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 1);
+	assert_int_eq(fake_node_requests(&s, &s.service_std_requests), 0);
+	assert_int_eq(fake_node_requests(&s, &s.service_alt_requests), 0);
+	assert_int_eq(rejected, 0);
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
+}
+
+TEST(translation_seed_strict_reseed_warns, "FR-44 with fail_if_not_connected false the rejected seed is logged at init and on every re-seed")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	fake_node_set_service(&s, "10.9.9.9:1", NULL);
+
+	as_addr_map entries[] = {{"10.1.1.1:1", "127.0.0.1:1"}};
+	as_config config;
+	fake_client c;
+	assert_int_eq(strict_seeds_config(&config, &s, NULL, false, entries, 1), AEROSPIKE_OK);
+	config.fail_if_not_connected = false;
+
+	char needle[64];
+	seed_failed_needle(needle, sizeof(needle), &s);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+
+	// The init attempt logs one warning and the tend thread logs one more for each re-seed. The
+	// third warning is logged only after the tend of the first re-seed has ended.
+	bool reseeded = status == AEROSPIKE_OK && wait_for_warn_count(needle, 3, 5000);
+	log_capture_stop();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 0);
+	assert_true(reseeded);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Tend error", NULL), 0);
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
+}
+
+TEST(translation_alt_seed_reseed_warns_once, "N-14 with fail_if_not_connected false a seed without an alternate address is logged once on init and on every re-seed")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	fake_node_set_service(&s, "127.0.0.1:1", "");
+
+	as_config config;
+	fake_client c;
+	fake_config(&config, &s, true);
+	config.fail_if_not_connected = false;
+
+	char needle[64];
+	seed_failed_needle(needle, sizeof(needle), &s);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	bool reseeded = status == AEROSPIKE_OK && wait_for_warn_count(needle, 3, 5000);
+	log_capture_stop();
+
+	uint32_t seed_warnings = log_capture_count(AS_LOG_LEVEL_WARN, needle, "use_services_alternate",
+		NULL);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(node_count(c.as), 0);
+	assert_true(reseeded);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "use_services_alternate", NULL),
+		seed_warnings);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Tend error", NULL), 0);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Cluster seed(s) failed", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
+}
+
+TEST(translation_seed_strict_force_single_node, "FR-44 force_single_node with a strict all-miss seed returns -25")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+	fake_node_set_service(&s, "10.9.9.9:1", NULL);
+
+	as_addr_map entries[] = {{"10.1.1.1:1", "127.0.0.1:1"}};
+	as_config config;
+	fake_client c;
+	assert_int_eq(strict_seeds_config(&config, &s, NULL, false, entries, 1), AEROSPIKE_OK);
+	config.force_single_node = true;
+
+	assert_int_eq(fake_client_connect(&c, &config), AEROSPIKE_ERR_TRANSLATION_MISS);
+	assert_not_null(strstr(c.err.message, "node S"));
+	assert_not_null(strstr(c.err.message, "10.9.9.9:1"));
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
+}
+
+TEST(translation_alt_strict_seed_miss, "FR-44 an alternate-mode strict seed whose alternate address misses is rejected")
+{
+	DISCOVERY_SCOPED(fake_node, s, fake_node_stop);
+	assert_true(fake_node_start(&s, "S"));
+
+	char skey[64];
+	format(skey, sizeof(skey), "127.0.0.1:%u", s.port);
+	fake_node_set_service(&s, NULL, skey);
+
+	// The alternate list is not empty, but its only address has no mapping.
+	as_addr_map entries[] = {{"10.1.1.1:1", "127.0.0.1:1"}};
+	as_config config;
+	fake_client c;
+	assert_int_eq(strict_seeds_config(&config, &s, NULL, true, entries, 1), AEROSPIKE_OK);
+
+	char needle[64];
+	seed_failed_needle(needle, sizeof(needle), &s);
+
+	log_capture_start();
+	as_status status = fake_client_connect(&c, &config);
+	log_capture_stop();
+	uint32_t rejected = log_capture_count(AS_LOG_LEVEL_WARN, needle, NULL);
+
+	assert_int_eq(status, AEROSPIKE_ERR_TRANSLATION_MISS);
+	assert_not_null(strstr(c.err.message, "alternate"));
+	assert_not_null(strstr(c.err.message, "port-map"));
+	assert_not_null(strstr(c.err.message, "node S"));
+	assert_int_eq(rejected, 1);
+	assert_true(fake_node_requests(&s, &s.service_alt_requests) >= 1);
+	fake_client_close(&c);
+
+	fake_node_stop(&s);
 }
 
 //---------------------------------
@@ -2725,9 +4392,13 @@ SUITE(discovery_translation, "pluggable discovery translation, topology and TLS 
 #ifdef DISCOVERY_FAKE_SERVERS
 	suite_add(translation_alt_peer_only_in_standard);
 	suite_add(translation_alt_empty_host_list);
+	suite_add(translation_alt_omitted_and_unreachable_peer);
+	suite_add(translation_alt_omitted_and_failed_peer);
 	suite_add(translation_alt_empty_service);
 	suite_add(translation_alt_empty_service_no_fail);
 	suite_add(translation_alt_missing_after_init);
+	suite_add(translation_alt_peer_missing_others_healthy);
+	suite_add(translation_alt_seed_missing_skipped);
 	suite_add(translation_standard_mode_compat);
 	suite_add(translation_peers_default_port);
 	suite_add(translation_alt_peer_empty_service);
@@ -2743,13 +4414,33 @@ SUITE(discovery_translation, "pluggable discovery translation, topology and TLS 
 	suite_add(translation_collision_seed);
 	suite_add(translation_shared_address_skipped);
 	suite_add(translation_shared_address_registered);
-	suite_add(translation_collision_alias);
+	suite_add(translation_shared_address_translated);
+	suite_add(translation_shared_address_live_node);
+	suite_add(translation_known_node_alias);
+	suite_add(translation_known_node_skipped);
+	suite_add(translation_known_node_translated);
+	suite_add(translation_known_node_only);
+	suite_add(translation_miss_with_collision);
+	suite_add(translation_live_node_socket_first_stops);
+	suite_add(translation_collision_in_order);
+	suite_add(translation_collision_truncated);
+	suite_add(translation_collision_long_translator_name);
+	suite_add(translation_miss_long_translator_name);
 	suite_add(translation_distinct_ports_one_host);
 	suite_add(translation_tls_legacy_warn_once);
 	suite_add(translation_peer_tls_name_runtime);
 	suite_add(translation_peers_parser_inputs);
 	suite_add(translation_service_translated);
 	suite_add(translation_service_strict_miss);
+	suite_add(translation_seed_strict_all_miss);
+	suite_add(translation_seed_strict_next_seed);
+	suite_add(translation_seed_strict_fallback);
+	suite_add(translation_seed_strict_partial_and_empty);
+	suite_add(translation_seed_pass_through_no_service);
+	suite_add(translation_seed_strict_reseed_warns);
+	suite_add(translation_alt_seed_reseed_warns_once);
+	suite_add(translation_seed_strict_force_single_node);
+	suite_add(translation_alt_strict_seed_miss);
 	suite_add(translation_view_notifications);
 	suite_add(translation_view_not_tracked);
 	suite_add(translation_ip_map_ignored);

@@ -59,6 +59,8 @@ typedef struct as_uv_tls {
 	int capacity;
 	int len;
 	int error;
+	bool received;  // Application data was received on this connection.
+	uint8_t alert;  // TLS alert of a rejected client certificate, see as_tls_rejection_alert().
 } as_uv_tls;
 
 typedef struct {
@@ -602,6 +604,9 @@ as_uv_tls_read(as_event_command* cmd);
 static void
 as_uv_tls_handshake_send_complete(uv_write_t* req, int status);
 
+static void
+as_uv_tls_handshake_flush_complete(uv_write_t* req, int status);
+
 static int
 as_uv_tls_try_send_pending(as_event_connection* conn)
 {
@@ -778,8 +783,15 @@ as_uv_tls_handle_error(as_event_command* cmd, int rv, int e)
 	}
 
 	as_error err;
-	as_error_update(&err, AEROSPIKE_ERR_ASYNC_CONNECTION, "TLS failed: %d %d %d %s",
-					rv, e, errcode, errbuf);
+	const char* rejected = cmd->conn->tls ? as_tls_rejected_name(cmd->conn->tls->ssl) : NULL;
+
+	if (rejected) {
+		as_error_update(&err, AEROSPIKE_ERR_ASYNC_CONNECTION, "Invalid TLS name: %s", rejected);
+	}
+	else {
+		as_error_update(&err, AEROSPIKE_ERR_ASYNC_CONNECTION, "TLS failed: %d %d %d %s",
+						rv, e, errcode, errbuf);
+	}
 	as_event_parse_error(cmd, &err);
 }
 
@@ -983,6 +995,11 @@ as_uv_tls_read(as_event_command* cmd)
 	as_event_connection* conn = cmd->conn;
 	as_uv_tls* tls = conn->tls;
 
+	if (! tls->received) {
+		// A stale entry of this thread must not be classified as a rejection.
+		ERR_clear_error();
+	}
+
 	while (true) {
 		int rv = SSL_read(tls->ssl, (char*)cmd->buf + cmd->pos, cmd->len - cmd->pos);
 
@@ -998,10 +1015,33 @@ as_uv_tls_read(as_event_command* cmd)
 				return;
 			}
 
+			if (e == SSL_ERROR_SSL && ! tls->received) {
+				// With TLS 1.3 the server rejects the client certificate after the client finished
+				// the handshake. The rejection is a fatal alert on the first read.
+				uint8_t alert = as_tls_rejection_alert(ERR_peek_error());
+
+				if (alert) {
+					tls->alert = alert;
+					ERR_clear_error();
+
+					// uv_os_fd_t is a HANDLE on Windows, so convert explicitly.
+					as_socket_fd sfd = (as_socket_fd)-1;
+					uv_os_fd_t fd;
+
+					if (uv_fileno((uv_handle_t*)&conn->socket, &fd) == 0) {
+						sfd = (as_socket_fd)fd;
+					}
+					as_event_tls_read_failed(cmd, AEROSPIKE_ERR_ASYNC_CONNECTION,
+						"TLS server rejected connection", rv, sfd);
+					return;
+				}
+			}
+
 			as_uv_tls_handle_error(cmd, rv, e);
 			return;
 		}
 
+		tls->received = true;
 		cmd->pos += (uint32_t)rv;
 
 		if (cmd->pos < cmd->len) {
@@ -1153,25 +1193,11 @@ as_uv_tls_handshake_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf
 		// Handshake complete.
 		uv_read_stop(stream);
 
-		if (cmd->cluster->auth_enabled) {
-			as_session* session = as_session_load(&cmd->node->session);
-
-			if (session) {
-				as_incr_uint32(&session->ref_count);
-				as_event_set_auth_write(cmd, session);
-				as_session_release(session);
-
-				cmd->state = AS_ASYNC_STATE_AUTH_WRITE;
-				cmd->conn->tls->callback = as_uv_tls_auth_write_complete;
-				as_uv_tls_write(cmd);
-			}
-			else {
-				as_uv_tls_command_start(cmd);
-			}
-		}
-		else {
-			as_uv_tls_command_start(cmd);
-		}
+		// With TLS 1.3 the client Finished message is still pending after the handshake completed.
+		// Send it now, because an idle connection would otherwise never complete the handshake on
+		// the server. tls->len is only set when the write does not complete immediately.
+		tls->len = 0;
+		as_uv_tls_send_pending(conn, as_uv_tls_handshake_flush_complete);
 		return;
 	}
 
@@ -1226,6 +1252,50 @@ as_uv_tls_handshake_send_complete(uv_write_t* req, int status)
 }
 
 static void
+as_uv_tls_handshake_flush_complete(uv_write_t* req, int status)
+{
+	if (uv_is_closing((uv_handle_t*)req->handle)) {
+		return;
+	}
+
+	as_event_command* cmd = as_uv_auth_get_command(req->data);
+
+	if (status == UV_ECANCELED) {
+		return;
+	}
+
+	if (status != 0) {
+		as_error err;
+		as_error_update(&err, AEROSPIKE_ERR_ASYNC_CONNECTION, "TLS handshake flush failed: %d",
+						status);
+		as_uv_connect_error(cmd, &err);
+		return;
+	}
+
+	cmd->bytes_out += cmd->conn->tls->len;
+
+	if (cmd->cluster->auth_enabled) {
+		as_session* session = as_session_load(&cmd->node->session);
+
+		if (session) {
+			as_incr_uint32(&session->ref_count);
+			as_event_set_auth_write(cmd, session);
+			as_session_release(session);
+
+			cmd->state = AS_ASYNC_STATE_AUTH_WRITE;
+			cmd->conn->tls->callback = as_uv_tls_auth_write_complete;
+			as_uv_tls_write(cmd);
+		}
+		else {
+			as_uv_tls_command_start(cmd);
+		}
+	}
+	else {
+		as_uv_tls_command_start(cmd);
+	}
+}
+
+static void
 as_uv_tls_connect_fatal_error(as_event_command* cmd, as_error* err)
 {
 	// TCP connected, but local TLS setup failed before the peer handshake.
@@ -1253,6 +1323,9 @@ as_uv_tls_init_connection(as_event_command* cmd, uv_stream_t* stream, as_tls_con
 	tls->capacity = 8 * 1024;
 	tls->buf = cf_malloc(tls->capacity);
 	tls->len = 0;
+	tls->error = 0;
+	tls->received = false;
+	tls->alert = 0;
 	cmd->conn->tls = tls;
 
 	pthread_mutex_lock(&ctx->lock);
@@ -1287,6 +1360,90 @@ as_uv_tls_init_connection(as_event_command* cmd, uv_stream_t* stream, as_tls_con
 
 	// Send bytes created by handshake.
 	as_uv_tls_send_pending(cmd->conn, as_uv_tls_handshake_send_complete);
+}
+
+uint8_t
+as_event_conn_tls_alert(as_event_connection* conn)
+{
+	return conn->tls ? conn->tls->alert : 0;
+}
+
+int
+as_uv_tls_validate(as_event_connection* conn)
+{
+	uv_os_fd_t fd;
+
+	if (uv_fileno((uv_handle_t*)&conn->socket, &fd) != 0) {
+		return -1;
+	}
+
+	int len = as_socket_validate_fd((as_socket_fd)fd);
+
+	if (len <= 0) {
+		return len;
+	}
+
+	// Bytes are waiting. They may only be protocol records such as TLS 1.3 session tickets. Move
+	// them from the socket into the TLS engine, because libuv hands bytes to it only from the read
+	// callback, which is stopped while the connection is pooled.
+	as_uv_tls* tls = conn->tls;
+	bool drained = false;
+
+	for (int i = 0; i < 4; i++) {
+		int n = (int)recv((as_socket_fd)fd, tls->buf, tls->capacity, 0);
+
+		if (n < 0) {
+			if (as_last_error() == AS_WOULDBLOCK || as_last_error() == EAGAIN) {
+				drained = true;
+				break;
+			}
+			return -1;
+		}
+
+		if (n == 0) {
+			// Server closed the connection.
+			return -1;
+		}
+
+		if (BIO_write(tls->nbio, tls->buf, n) != n) {
+			return -1;
+		}
+	}
+
+	if (! drained) {
+		// More than session tickets.
+		return -1;
+	}
+
+	// SSL_peek processes the records without consuming application data.
+	char b;
+	ERR_clear_error();
+
+	int rv = SSL_peek(tls->ssl, &b, 1);
+
+	if (rv > 0) {
+		return -1;
+	}
+
+	int e = SSL_get_error(tls->ssl, rv);
+
+	if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+		ERR_clear_error();
+
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(LIBRESSL_VERSION_NUMBER)
+		// A partly received record is not an idle connection.
+		if (SSL_has_pending(tls->ssl)) {
+			return -1;
+		}
+#endif
+		return 0;
+	}
+
+	if (e == SSL_ERROR_SSL && ! tls->received) {
+		tls->alert = as_tls_rejection_alert(ERR_peek_error());
+	}
+	ERR_clear_error();
+	return -1;
 }
 
 static void

@@ -563,6 +563,13 @@ typedef struct as_node_s {
 
 	/**
 	 * @private
+	 * Number of addresses of the hostname tried to move this node to since its last successful
+	 * refresh. Tend thread only.
+	 */
+	uint32_t move_tries;
+
+	/**
+	 * @private
 	 * Address of the hostname last tried to move this node to. Valid when has_move_address is
 	 * true. Tend thread only.
 	 */

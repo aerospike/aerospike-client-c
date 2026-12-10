@@ -292,6 +292,7 @@ jobs:
             install_libev
             install_libuv
             install_libevent
+            install_verify_sha256
           sparse-checkout-cone-mode: false
 
       - name: Download build artifact

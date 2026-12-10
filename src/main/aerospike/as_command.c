@@ -904,6 +904,16 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 
 				case AEROSPIKE_ERR_CONNECTION:
 					as_node_add_error(node, cmd->ns, metrics);
+
+					if (socket.tls_alert) {
+						// The server rejected the client certificate with a TLS alert before it
+						// processed the command (TLS 1.3 reports the rejection on the first read).
+						// Treat it as a connection failure, not as an in doubt command.
+						if (cmd->sent > 0) {
+							cmd->sent--;
+						}
+						as_node_add_conn_tls_handshake_failure(node);
+					}
 					as_node_close_conn_error(node, &socket, socket.pool);
 					goto Retry;
 

@@ -598,9 +598,13 @@ as_authenticate_set(as_cluster* cluster, as_session* session, uint8_t* buffer)
 as_status
 as_authenticate(
 	as_cluster* cluster, as_error* err, as_socket* sock, as_node* node, as_session* session,
-	uint32_t socket_timeout, uint64_t deadline_ms, as_socket_context* ctx
+	uint32_t socket_timeout, uint64_t deadline_ms, as_socket_context* ctx, bool* rejected
 	)
 {
+	if (rejected) {
+		*rejected = false;
+	}
+
 	uint8_t buffer[AS_STACK_BUF_SIZE];
 	uint8_t* p = buffer + 8;
 
@@ -635,7 +639,10 @@ as_authenticate(
 		if (status == AEROSPIKE_SECURITY_NOT_ENABLED) {
 			return AEROSPIKE_OK;
 		}
-	
+
+		if (rejected) {
+			*rejected = true;
+		}
 		as_error_set_message(err, status, as_error_string(status));
 		return status;
 	}

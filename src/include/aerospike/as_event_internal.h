@@ -345,6 +345,16 @@ as_event_socket_retry(as_event_command* cmd);
 void
 as_event_add_conn_failure(as_event_command* cmd);
 
+/**
+ * @private
+ * A TLS read failed on a command connection. Retry like as_event_socket_retry() and, when the
+ * command cannot be retried, make the callback with an error built from status and msg. The
+ * message names the TLS alert when the server rejected the client certificate. The file descriptor
+ * is passed in because the connection is freed by the retry.
+ */
+void
+as_event_tls_read_failed(as_event_command* cmd, as_status status, const char* msg, int rv, as_socket_fd fd);
+
 bool
 as_event_command_retry(as_event_command* cmd, bool timeout);
 	
@@ -461,7 +471,18 @@ as_event_conn_current_tran(as_event_connection* conn, uint64_t max_socket_idle_n
 static inline int
 as_event_conn_validate(as_event_connection* conn)
 {
-	return as_socket_validate_fd(conn->socket.fd);
+	// A pipeline connection can have responses pending for its readers. Bytes waiting are valid
+	// for it, so TLS records must not be processed here.
+	if (conn->pipeline) {
+		return as_socket_validate_fd(conn->socket.fd);
+	}
+	return as_socket_validate(&conn->socket);
+}
+
+static inline uint8_t
+as_event_conn_tls_alert(as_event_connection* conn)
+{
+	return conn->socket.tls_alert;
 }
 
 static inline void
@@ -539,6 +560,10 @@ void as_uv_timer_cb(uv_timer_t* timer);
 void as_uv_repeat_cb(uv_timer_t* timer);
 void as_event_close_connection(as_event_connection* conn);
 
+// struct as_uv_tls is private to as_event_uv.c, so these are not inline.
+int as_uv_tls_validate(as_event_connection* conn);
+uint8_t as_event_conn_tls_alert(as_event_connection* conn);
+
 static inline bool
 as_event_conn_current_trim(as_event_connection* conn, uint64_t max_socket_idle_ns)
 {
@@ -558,6 +583,11 @@ as_event_conn_validate(as_event_connection* conn)
 	uv_os_fd_t fd;
 	
 	if (uv_fileno((uv_handle_t*)&conn->socket, &fd) == 0) {
+		// A pipeline connection can have responses pending for its readers. Bytes waiting are
+		// valid for it, so TLS records must not be processed here.
+		if (conn->tls && !conn->pipeline) {
+			return as_uv_tls_validate(conn);
+		}
 		return as_socket_validate_fd((as_socket_fd)fd);
 	}
 	return -1;
@@ -659,7 +689,18 @@ as_event_conn_current_tran(as_event_connection* conn, uint64_t max_socket_idle_n
 static inline int
 as_event_conn_validate(as_event_connection* conn)
 {
-	return as_socket_validate_fd(conn->socket.fd);
+	// A pipeline connection can have responses pending for its readers. Bytes waiting are valid
+	// for it, so TLS records must not be processed here.
+	if (conn->pipeline) {
+		return as_socket_validate_fd(conn->socket.fd);
+	}
+	return as_socket_validate(&conn->socket);
+}
+
+static inline uint8_t
+as_event_conn_tls_alert(as_event_connection* conn)
+{
+	return conn->socket.tls_alert;
 }
 
 static inline void
@@ -752,6 +793,12 @@ static inline int
 as_event_conn_validate(as_event_connection* conn)
 {
 	return -1;
+}
+
+static inline uint8_t
+as_event_conn_tls_alert(as_event_connection* conn)
+{
+	return 0;
 }
 
 static inline void

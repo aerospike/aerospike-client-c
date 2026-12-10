@@ -92,7 +92,8 @@ as_lookup_end(as_address_iterator* iter);
 /**
  * @private
  * Lookup and validate node. alternate_missing, when not NULL, is set when the failure is a
- * missing alternate address.
+ * missing alternate address. With detect_load_balancer and translation.on_miss strict, a seed whose
+ * advertised addresses all miss fails with AEROSPIKE_ERR_TRANSLATION_MISS, also for a local address.
  */
 as_status
 as_lookup_node(

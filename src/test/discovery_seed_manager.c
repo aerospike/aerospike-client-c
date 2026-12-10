@@ -514,6 +514,24 @@ fp_register_binding(as_config* config, fake_provider* fp, as_error* err)
 	return status;
 }
 
+// Register the binding factory under a name, as a binding factory or a regular one, and select it.
+static as_status
+fp_select_named(as_config* config, fake_provider* fp, bool binding, as_error* err)
+{
+	fake_provider** holder = malloc(sizeof(fake_provider*));
+	*holder = fp;
+	as_status status = binding ?
+		as_config_register_binding_seed_provider(config, "named", fp_binding_factory, free,
+			holder, err) :
+		as_config_register_seed_provider(config, "named", fp_binding_factory, free, holder, err);
+
+	if (status != AEROSPIKE_OK) {
+		free(holder);
+		return status;
+	}
+	return as_config_select_seed_provider(config, "named", NULL, err);
+}
+
 static void
 fp_set_hosts(fake_provider* fp, const char* hosts)
 {
@@ -876,10 +894,7 @@ TEST(seed_snapshot_atomic, "M-6 concurrent reads and refresh publications never 
 
 	// One publication per tend. Keep publishing until the readers have seen many swaps, also
 	// when the scheduler runs the threads one at a time.
-	// A call stalled past the deadline by the scheduler is discarded, which is counted.
 	uint32_t tends = 0;
-	uint32_t discarded = 0;
-	uint32_t overruns = 0;
 
 	while (tends < STRESS_MAX_TENDS &&
 		(tends < STRESS_TENDS || as_load_uint32(&st.generations) < STRESS_GENERATIONS)) {
@@ -887,13 +902,6 @@ TEST(seed_snapshot_atomic, "M-6 concurrent reads and refresh publications never 
 
 		as_seed_manager_tend(m);
 		tends++;
-
-		uint32_t current = stats_of(m).overruns;
-
-		if (current == overruns + 1) {
-			discarded++;
-		}
-		overruns = current;
 
 		// A scheduler that runs one thread at a time, such as valgrind's, can keep running one
 		// side of the test. Past the stress phase, idle readers and this thread sleep, and each
@@ -922,7 +930,7 @@ TEST(seed_snapshot_atomic, "M-6 concurrent reads and refresh publications never 
 	assert_int_eq(st.bad, 0);
 	assert_true(st.generations >= STRESS_GENERATIONS);
 	assert_false(stats.tripped);
-	assert_int_eq(stats.publications + discarded, tends + 1);
+	assert_int_eq(stats.publications, tends + 1);
 }
 
 //---------------------------------
@@ -1219,23 +1227,107 @@ long_name_step(fake_provider* fp, uint32_t call, as_error* err, as_seed_candidat
 	return AEROSPIKE_OK;
 }
 
-TEST(seed_init_failure, "U-1 an init failure falls back to configured seeds, or returns -27 naming provider and message")
+TEST(seed_init_failure, "U-1 under every merge policy an init failure falls back to configured seeds, or returns -27 naming provider and message")
 {
 	as_config config;
 	as_error err;
 	as_seed_manager* m;
 	fake_provider fp;
 	char buf[256];
+	char expected[512];
 
 	fake_step steps[] = {fail_step, silent_fail_step, replace_container_step, empty_name_step,
 		port_zero_step, long_name_step};
+	const char* provider_msgs[] = {"cloud API unreachable", "no message",
+		"Seed provider replaced the client-owned candidate container",
+		"Seed provider returned a candidate without a host name at index 1",
+		"Seed provider returned candidate bad with a port out of range 1-65535 at index 1",
+		"Seed provider returned a candidate host name over 255 bytes at index 1"};
+	as_seed_merge_policy policies[] = {AS_SEED_MERGE, AS_SEED_REPLACE, AS_SEED_DISCOVERY_ONLY};
+	const char* names[] = {"merge", "replace", "discovery_only"};
 
 	for (uint32_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		for (uint32_t p = 0; p < 3; p++) {
+			for (int mode = 0; mode < 2; mode++) {
+				// With configured seeds the client starts on them.
+				fp_init(&fp, true, true, NULL);
+				fp.step = steps[i];
+				mgr_config(&config, (as_discovery_execution_mode)mode, 1000);
+				config.discovery.merge_policy = policies[p];
+				as_config_add_host(&config, "s", 3000);
+				assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
+				assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:3000");
+				mgr_close(m, &config);
+				fp_settle(&fp);
+				fp_free(&fp);
+
+				// Without them initialization fails with the discovery code.
+				fp_init(&fp, true, true, NULL);
+				fp.step = steps[i];
+				mgr_config(&config, (as_discovery_execution_mode)mode, 1000);
+				config.discovery.merge_policy = policies[p];
+				assert_int_eq(mgr_open(&config, &fp, &m, &err),
+					AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+				assert_int_eq(err.code, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+				snprintf(expected, sizeof(expected), "Seed provider fake failed and no seed "
+					"host is left: %s. Merge policy: %s, configured seeds: 0",
+					provider_msgs[i], names[p]);
+				assert_string_eq(err.message, expected);
+				mgr_close(m, &config);
+				fp_settle(&fp);
+				fp_free(&fp);
+			}
+		}
+	}
+}
+
+// How the provider ends the initial refresh in the tests that try both.
+typedef enum init_failure_kind_e {
+	// The provider fails with an error.
+	INIT_FAIL_ERROR,
+
+	// The provider succeeds and returns no host.
+	INIT_FAIL_EMPTY,
+
+	INIT_FAIL_KIND_COUNT
+} init_failure_kind;
+
+#define EMPTY_RESULT_MESSAGE "Seed provider fake returned no hosts and no seed host is left. " \
+	"Merge policy: %s, configured seeds: 0"
+
+// Must match the error of fail_step.
+#define FAIL_RESULT_MESSAGE "Seed provider fake failed and no seed host is left: " \
+	"cloud API unreachable. Merge policy: %s, configured seeds: 0"
+
+TEST(seed_init_empty_result, "CM-02 an empty successful init result with no seed left returns -27 naming provider, merge policy and seed count")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	fake_provider fp;
+	char buf[256];
+	char expected[256];
+
+	as_seed_merge_policy policies[] = {AS_SEED_MERGE, AS_SEED_REPLACE, AS_SEED_DISCOVERY_ONLY};
+	const char* names[] = {"merge", "replace", "discovery_only"};
+
+	for (uint32_t i = 0; i < 3; i++) {
 		for (int mode = 0; mode < 2; mode++) {
-			// With configured seeds the client starts on them.
-			fp_init(&fp, true, true, NULL);
-			fp.step = steps[i];
+			fp_init(&fp, true, true, "");
 			mgr_config(&config, (as_discovery_execution_mode)mode, 1000);
+			config.discovery.merge_policy = policies[i];
+			assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+			assert_int_eq(err.code, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+			snprintf(expected, sizeof(expected), EMPTY_RESULT_MESSAGE, names[i]);
+			assert_string_eq(err.message, expected);
+			mgr_close(m, &config);
+			fp_settle(&fp);
+			fp_free(&fp);
+
+			// A configured seed is left by every policy, so there is nothing to fail.
+			fp_init(&fp, true, true, "");
+			mgr_config(&config, (as_discovery_execution_mode)mode, 1000);
+			config.discovery.merge_policy = policies[i];
 			as_config_add_host(&config, "s", 3000);
 			assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
 			assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:3000");
@@ -1243,31 +1335,129 @@ TEST(seed_init_failure, "U-1 an init failure falls back to configured seeds, or 
 			fp_settle(&fp);
 			fp_free(&fp);
 
-			// Without them initialization fails with the discovery code.
 			fp_init(&fp, true, true, NULL);
-			fp.step = steps[i];
+			fp.step = fail_step;
 			mgr_config(&config, (as_discovery_execution_mode)mode, 1000);
-			assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
-			assert_int_eq(err.code, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
-			assert_not_null(strstr(err.message, "Seed provider fake"));
-
-			if (i == 0) {
-				assert_not_null(strstr(err.message, "cloud API unreachable"));
-			}
+			config.discovery.merge_policy = policies[i];
+			as_config_add_host(&config, "s", 3000);
+			assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
+			assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:3000");
 			mgr_close(m, &config);
 			fp_settle(&fp);
 			fp_free(&fp);
 		}
 	}
+}
 
-	// A successful empty answer is not a provider failure.
-	fp_init(&fp, false, false, "");
-	mgr_config(&config, AS_DISCOVERY_EXECUTION_THREAD, 1000);
-	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
+static as_status
+named_static_refresh(as_error* err, const as_seed_candidate_context* context,
+	as_seed_candidates* candidates, void* udata)
+{
+	(void)err;
+	(void)context;
+	(void)candidates;
+	(void)udata;
+	return AEROSPIKE_OK;
+}
+
+static as_status
+failing_static_refresh(as_error* err, const as_seed_candidate_context* context,
+	as_seed_candidates* candidates, void* udata)
+{
+	(void)context;
+	(void)candidates;
+	(void)udata;
+	return as_error_set_message(err, AEROSPIKE_ERR_TIMEOUT, "static failed");
+}
+
+TEST(seed_init_empty_static, "CM-02 the built-in static provider is exempt from -27 for an empty answer, a provider only named static is not")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	char buf[256];
+	as_seed_provider provider;
+
+	// The built-in table registered explicitly, with no configured host.
+	as_discovery_static_seed_provider(&provider);
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	assert_int_eq(as_config_set_seed_provider(&config, &provider, &err), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_create(&err, &config, &m), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_OK);
 	assert_string_eq(snap_str(m, buf, sizeof(buf)), "");
 	mgr_close(m, &config);
-	fp_settle(&fp);
-	fp_free(&fp);
+
+	// A provider that carries only the name is a normal provider.
+	as_discovery_static_seed_provider(&provider);
+	provider.refresh = named_static_refresh;
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	assert_int_eq(as_config_set_seed_provider(&config, &provider, &err), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_create(&err, &config, &m), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+	assert_string_eq(err.message, "Seed provider static returned no hosts and no seed host is left. "
+		"Merge policy: merge, configured seeds: 0");
+	mgr_close(m, &config);
+
+	// An error from a static-named provider is -27 as well.
+	as_discovery_static_seed_provider(&provider);
+	provider.refresh = failing_static_refresh;
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	assert_int_eq(as_config_set_seed_provider(&config, &provider, &err), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_create(&err, &config, &m), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+	assert_string_eq(err.message, "Seed provider static failed and no seed host is left: "
+		"static failed. Merge policy: merge, configured seeds: 0");
+	mgr_close(m, &config);
+}
+
+static as_status
+long_message_refresh(as_error* err, const as_seed_candidate_context* context,
+	as_seed_candidates* candidates, void* udata)
+{
+	(void)context;
+	(void)candidates;
+	(void)udata;
+	char message[AS_ERROR_MESSAGE_MAX_SIZE];
+	size_t len = 0;
+
+	// Two-byte UTF-8 characters up to the full error buffer.
+	while (len + 2 < sizeof(message)) {
+		message[len++] = (char)0xC3;
+		message[len++] = (char)0xA9;
+	}
+	message[len] = 0;
+	return as_error_set_message(err, AEROSPIKE_ERR_CLIENT, message);
+}
+
+TEST(seed_init_failure_long_message, "CE-02 a provider message that fills the error buffer is cut so that -27 keeps the merge policy and seed count")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	as_seed_provider provider;
+	const char* head = "Seed provider lengthy failed and no seed host is left: ";
+	const char* tail = ".... Merge policy: discovery_only, configured seeds: 0";
+
+	// The odd name length makes the cut fall inside a two-byte character.
+	as_discovery_static_seed_provider(&provider);
+	provider.name = "lengthy";
+	provider.refresh = long_message_refresh;
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	config.discovery.merge_policy = AS_SEED_DISCOVERY_ONLY;
+	assert_int_eq(as_config_set_seed_provider(&config, &provider, &err), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_create(&err, &config, &m), AEROSPIKE_OK);
+	assert_int_eq(as_seed_manager_start(m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+
+	size_t len = strlen(err.message);
+	size_t head_len = strlen(head);
+	size_t tail_len = strlen(tail);
+	assert_true(len < AS_ERROR_MESSAGE_MAX_LEN);
+	assert_true(len + 2 >= AS_ERROR_MESSAGE_MAX_LEN);
+	assert_int_eq(strncmp(err.message, head, head_len), 0);
+	assert_string_eq(err.message + len - tail_len, tail);
+	assert_int_eq((len - head_len - tail_len) % 2, 0);
+	assert_int_eq((unsigned char)err.message[len - tail_len - 1], 0xA9);
+	mgr_close(m, &config);
 }
 
 TEST(seed_configured_port_zero, "U-1 a configured seed returned as given is not range checked")
@@ -1481,7 +1671,7 @@ TEST(seed_tend_errors, "M-3/U-1 tend-mode provider errors keep the last seeds an
 
 typedef struct overrun_script_s {
 	uint32_t delay_ms;
-	const char* plan; // One char per call: 'o' overrun, 'e' on-time error, 'k' on-time ok.
+	const char* plan; // One char per call: 'o' late ok, 'l' late error, 'e' on-time error, 'k' on-time ok.
 } overrun_script;
 
 static as_status
@@ -1497,13 +1687,18 @@ overrun_step(fake_provider* fp, uint32_t call, as_error* err, as_seed_candidates
 		return fp_append(err, out, host);
 	}
 
+	if (kind == 'l') {
+		as_sleep(script->delay_ms);
+		return as_error_set_message(err, AEROSPIKE_ERR_CLIENT, "scripted late error");
+	}
+
 	if (kind == 'e') {
 		return as_error_set_message(err, AEROSPIKE_ERR_CLIENT, "scripted error");
 	}
 	return fp_append(err, out, host);
 }
 
-TEST(seed_tend_overrun, "M-4 an overrun blocks tend for its full duration, is discarded and counted")
+TEST(seed_tend_overrun, "M-4 an overrun blocks tend for its full duration; a late success is published, warned about and counted")
 {
 	as_config config;
 	as_error err;
@@ -1520,6 +1715,7 @@ TEST(seed_tend_overrun, "M-4 an overrun blocks tend for its full duration, is di
 	config.discovery.tend_refresh_deadline_ms = 20;
 	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
 	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c1:1");
+	uint32_t publications = stats_of(m).publications;
 
 	log_capture_start();
 	uint64_t begin = cf_getms();
@@ -1527,25 +1723,76 @@ TEST(seed_tend_overrun, "M-4 an overrun blocks tend for its full duration, is di
 	uint64_t elapsed = cf_getms() - begin;
 	log_capture_stop();
 	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Seed provider fake",
-		"exceeding tend_refresh_deadline_ms 20", "Result discarded", NULL), 1);
+		"exceeding tend_refresh_deadline_ms 20", "Consecutive overruns: 1", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Result discarded", NULL), 0);
 
-	// Measured, not preempted: tend waited for the whole call, then dropped its result.
+	// Measured, not preempted: tend waited for the whole call, then published its result.
 	assert_true(elapsed >= script.delay_ms);
 	assert_int_eq(fp.finished, 2);
-	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c1:1");
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c2:2");
+	assert_int_eq(stats_of(m).publications, publications + 1);
 	assert_int_eq(stats_of(m).overruns, 1);
 	assert_int_eq(stats_of(m).failures, 0);
+	assert_false(stats_of(m).tripped);
 
 	// An on-time call publishes and resets the count.
 	as_seed_manager_tend(m);
 	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c3:3");
 	assert_int_eq(stats_of(m).overruns, 0);
+	assert_int_eq(stats_of(m).failures, 0);
 	mgr_close(m, &config);
 	fp_settle(&fp);
 	fp_free(&fp);
 }
 
-TEST(seed_tend_breaker, "M-8 three consecutive overruns stop tend refreshes and restore the init snapshot")
+TEST(seed_tend_overrun_error, "M-4/U-1 a late provider error keeps the previous snapshot and counts both the failure and the overrun")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	fake_provider fp;
+	char buf[256];
+	overrun_script script = {.delay_ms = 60, .plan = "klk"};
+
+	fp_init(&fp, true, true, NULL);
+	fp.step = overrun_step;
+	fp.arg = &script;
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	config.discovery.merge_policy = AS_SEED_REPLACE;
+	config.discovery.tend_refresh_deadline_ms = 20;
+	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c1:1");
+	uint32_t publications = stats_of(m).publications;
+
+	log_capture_start();
+	uint64_t begin = cf_getms();
+	as_seed_manager_tend(m);
+	uint64_t elapsed = cf_getms() - begin;
+	log_capture_stop();
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Seed provider fake", "refresh failed",
+		"scripted late error", "Keeping the previous seeds", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Seed provider fake",
+		"exceeding tend_refresh_deadline_ms 20", "Consecutive overruns: 1", NULL), 1);
+
+	assert_true(elapsed >= script.delay_ms);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c1:1");
+	assert_int_eq(stats_of(m).publications, publications);
+	assert_int_eq(stats_of(m).failures, 1);
+	assert_int_eq(stats_of(m).overruns, 1);
+	assert_false(stats_of(m).tripped);
+
+	// An on-time call publishes and resets the overrun count; the failure count is cumulative.
+	as_seed_manager_tend(m);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c3:3");
+	assert_int_eq(stats_of(m).publications, publications + 1);
+	assert_int_eq(stats_of(m).overruns, 0);
+	assert_int_eq(stats_of(m).failures, 1);
+	mgr_close(m, &config);
+	fp_settle(&fp);
+	fp_free(&fp);
+}
+
+TEST(seed_tend_breaker, "M-8 three consecutive overruns stop tend refreshes and keep the last published snapshot")
 {
 	as_config config;
 	as_error err;
@@ -1566,43 +1813,98 @@ TEST(seed_tend_breaker, "M-8 three consecutive overruns stop tend refreshes and 
 	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
 	assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:9,c1:1");
 
-	// Node addresses appended after initialization are not part of the init snapshot.
+	// A node address appended after initialization is dropped by the next publication.
 	as_vector* add = as_vector_create(sizeof(as_host), 1);
 	hosts_add(add, "node", NULL, 7);
 	as_seed_manager_add_hosts(m, add);
 	hosts_free(add);
 
+	// Late successes are published; the on-time error (call 4) keeps the previous snapshot.
 	uint32_t expect_overruns[] = {1, 2, 0, 1, 2, 0, 1, 2};
+	const char* expect_snap[] = {"c2:2", "c3:3", "c3:3", "c5:5", "c6:6", "c7:7", "c8:8", "c9:9"};
 
 	for (uint32_t i = 0; i < 8; i++) {
 		as_seed_manager_tend(m);
 		assert_int_eq(stats_of(m).overruns, expect_overruns[i]);
+		assert_string_eq(snap_str(m, buf, sizeof(buf)), expect_snap[i]);
 		assert_false(stats_of(m).tripped);
 	}
-	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c7:7");
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c9:9");
 	assert_int_eq(stats_of(m).failures, 1);
 
-	// Third consecutive overrun trips the breaker.
+	// Third consecutive overrun trips the breaker. Its own late result is published, nothing else.
+	uint32_t publications = stats_of(m).publications;
 	log_capture_start();
 	as_seed_manager_tend(m);
 	log_capture_stop();
 	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "Seed provider fake",
-		"no longer refreshed", NULL), 1);
+		"no longer refreshed", "last published seeds are kept", NULL), 1);
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "restored", NULL), 0);
 	assert_true(stats_of(m).tripped);
 	assert_int_eq(stats_of(m).overruns, 3);
-	assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:9,c1:1");
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c10:10");
+	assert_int_eq(stats_of(m).publications, publications + 1);
 	assert_int_eq(fp.calls, 10);
 
 	tend_n(m, 20);
 	assert_int_eq(fp.calls, 10);
-	assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:9,c1:1");
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c10:10");
+	assert_int_eq(stats_of(m).publications, publications + 1);
 
-	// The restored snapshot is still copy-on-write.
+	// The kept snapshot is still copy-on-write.
 	as_cluster cluster;
 	memset(&cluster, 0, sizeof(cluster));
 	cluster.seed_manager = m;
 	as_cluster_add_seed(&cluster, "late", NULL, 8);
-	assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:9,c1:1,late:8");
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c10:10,late:8");
+	mgr_close(m, &config);
+	fp_settle(&fp);
+	fp_free(&fp);
+}
+
+TEST(seed_tend_breaker_late_error, "M-8 a tripping late error keeps the last published snapshot, not the init one")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	fake_provider fp;
+	char buf[256];
+
+	// Call 1 is init, calls 2-3 overrun with a result, call 4 overruns with an error.
+	overrun_script script = {.delay_ms = 40, .plan = "kool"};
+
+	fp_init(&fp, true, true, NULL);
+	fp.step = overrun_step;
+	fp.arg = &script;
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_TEND, 1000);
+	config.discovery.merge_policy = AS_SEED_REPLACE;
+	config.discovery.tend_refresh_deadline_ms = 20;
+	as_config_add_host(&config, "s", 9);
+	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_OK);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:9,c1:1");
+	uint32_t publications = stats_of(m).publications;
+
+	tend_n(m, 2);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c3:3");
+	assert_int_eq(stats_of(m).overruns, 2);
+	assert_false(stats_of(m).tripped);
+
+	log_capture_start();
+	as_seed_manager_tend(m);
+	log_capture_stop();
+	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "Seed provider fake",
+		"no longer refreshed", "last published seeds are kept", NULL), 1);
+	assert_true(stats_of(m).tripped);
+	assert_int_eq(stats_of(m).overruns, 3);
+	assert_int_eq(stats_of(m).failures, 1);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c3:3");
+	assert_int_eq(stats_of(m).publications, publications + 2);
+	assert_int_eq(fp.calls, 4);
+
+	tend_n(m, 20);
+	assert_int_eq(fp.calls, 4);
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "c3:3");
+	assert_int_eq(stats_of(m).publications, publications + 2);
 	mgr_close(m, &config);
 	fp_settle(&fp);
 	fp_free(&fp);
@@ -1711,13 +2013,16 @@ TEST(seed_thread_context, "thread mode runs every refresh on one refresh thread,
 	fp_free(&fp);
 }
 
-TEST(seed_thread_initial_wait, "the initial thread-mode wait is bounded by refresh_timeout_ms")
+TEST(seed_thread_initial_wait, "the initial thread-mode wait is bounded by refresh_timeout_ms, and its timeout without seeds returns -27 under every merge policy")
 {
 	as_config config;
 	as_error err;
 	as_seed_manager* m;
 	fake_provider fp;
 	char buf[256];
+	char expected[256];
+	as_seed_merge_policy policies[] = {AS_SEED_MERGE, AS_SEED_REPLACE, AS_SEED_DISCOVERY_ONLY};
+	const char* names[] = {"merge", "replace", "discovery_only"};
 
 	// With configured seeds the client starts on them and adopts the late result later.
 	fp_init(&fp, true, false, "d:2");
@@ -1749,25 +2054,32 @@ TEST(seed_thread_initial_wait, "the initial thread-mode wait is bounded by refre
 
 	// Without configured seeds the timeout is a discovery failure. The failed connect spent the
 	// whole budget, so close does not wait and the call finishes on the discovery thread.
-	fp_init(&fp, true, false, "d:2");
-	fp.gate_call = 1;
-	mgr_config(&config, AS_DISCOVERY_EXECUTION_THREAD, AS_TEND_INTERVAL_MIN);
-	config.discovery.refresh_timeout_ms = 200;
-	assert_int_eq(mgr_open(&config, &fp, &m, &err), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
-	assert_not_null(strstr(err.message, "Seed provider fake"));
-	assert_not_null(strstr(err.message, "refresh_timeout_ms 200"));
+	for (uint32_t i = 0; i < 3; i++) {
+		fp_init(&fp, true, false, "d:2");
+		fp.gate_call = 1;
+		mgr_config(&config, AS_DISCOVERY_EXECUTION_THREAD, AS_TEND_INTERVAL_MIN);
+		config.discovery.merge_policy = policies[i];
+		config.discovery.refresh_timeout_ms = 200;
+		assert_int_eq(mgr_open(&config, &fp, &m, &err),
+			AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+		assert_int_eq(err.code, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+		snprintf(expected, sizeof(expected), "Seed provider fake failed and no seed host is left: "
+			"Initial refresh did not complete within refresh_timeout_ms 200. Merge policy: %s, "
+			"configured seeds: 0", names[i]);
+		assert_string_eq(err.message, expected);
 
-	begin = cf_getms();
-	mgr_close(m, &config);
-	assert_true(cf_getms() - begin < 100);
-	assert_int_eq(fp_get(&fp, &fp.destroyed), 0);
+		begin = cf_getms();
+		mgr_close(m, &config);
+		assert_true(cf_getms() - begin < 100);
+		assert_int_eq(fp_get(&fp, &fp.destroyed), 0);
 
-	fp_open(&fp);
-	assert_true(fp_wait(&fp, &fp.destroyed, 1, 5000));
-	assert_true(fp_destroyed_off_thread(&fp));
-	assert_int_eq(fp.active_at_destroy, 0);
-	fp_settle(&fp);
-	fp_free(&fp);
+		fp_open(&fp);
+		assert_true(fp_wait(&fp, &fp.destroyed, 1, 5000));
+		assert_true(fp_destroyed_off_thread(&fp));
+		assert_int_eq(fp.active_at_destroy, 0);
+		fp_settle(&fp);
+		fp_free(&fp);
+	}
 
 	// A prompt initial refresh is not delayed by the timeout.
 	fp_init(&fp, true, false, "d:2");
@@ -2376,6 +2688,116 @@ TEST(seed_binding_thread, "a non-periodic binding provider runs its single call 
 	fp_free(&fp);
 }
 
+TEST(seed_binding_registered_thread, "a non-periodic factory selected by name runs its single call on the discovery thread only when registered as a binding")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	fake_provider fp;
+	char buf[256];
+
+	fp_init(&fp, false, false, "b:1");
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_THREAD, AS_TEND_INTERVAL_MIN);
+	assert_int_eq(fp_select_named(&config, &fp, true, &err), AEROSPIKE_OK);
+	assert_true(config.discovery.binding_provider);
+	assert_int_eq(mgr_open(&config, NULL, &m, &err), AEROSPIKE_OK);
+	assert_int_eq(fp_get(&fp, &fp.calls), 1);
+	assert_false(pthread_equal(fp.thread[0], pthread_self()));
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "b:1");
+	mgr_close(m, &config);
+	fp_settle(&fp);
+	assert_int_eq(fp.destroyed, 1);
+
+	// The same factory registered as a regular one runs on the caller thread.
+	mgr_config(&config, AS_DISCOVERY_EXECUTION_THREAD, AS_TEND_INTERVAL_MIN);
+	assert_int_eq(fp_select_named(&config, &fp, false, &err), AEROSPIKE_OK);
+	assert_false(config.discovery.binding_provider);
+	assert_int_eq(mgr_open(&config, NULL, &m, &err), AEROSPIKE_OK);
+	assert_int_eq(fp_get(&fp, &fp.calls), 2);
+	assert_true(pthread_equal(fp.thread[1], pthread_self()));
+	assert_string_eq(snap_str(m, buf, sizeof(buf)), "b:1");
+	mgr_close(m, &config);
+	fp_settle(&fp);
+	assert_int_eq(fp.destroyed, 2);
+	fp_free(&fp);
+}
+
+TEST(seed_binding_init_failure, "U-1/CM-02 a binding provider that fails or answers nothing at init returns -27 from its discovery thread, or falls back to configured seeds")
+{
+	as_config config;
+	as_error err;
+	as_seed_manager* m;
+	fake_provider fp;
+	char buf[256];
+	char expected[256];
+	as_seed_merge_policy policies[] = {AS_SEED_MERGE, AS_SEED_REPLACE, AS_SEED_DISCOVERY_ONLY};
+	const char* names[] = {"merge", "replace", "discovery_only"};
+
+	for (uint32_t named = 0; named < 2; named++) {
+		uint32_t policy_count = named ? 1 : 3;
+
+		for (uint32_t i = 0; i < policy_count; i++) {
+			for (init_failure_kind kind = INIT_FAIL_ERROR; kind < INIT_FAIL_KIND_COUNT; kind++) {
+				fp_init(&fp, false, false, "");
+
+				if (kind == INIT_FAIL_ERROR) {
+					fp.step = fail_step;
+				}
+
+				mgr_config(&config, AS_DISCOVERY_EXECUTION_THREAD, AS_TEND_INTERVAL_MIN);
+				config.discovery.merge_policy = policies[i];
+				as_config_add_host(&config, "s", 3000);
+				assert_int_eq(named ? fp_select_named(&config, &fp, true, &err) :
+					fp_register_binding(&config, &fp, &err), AEROSPIKE_OK);
+				assert_int_eq(mgr_open(&config, NULL, &m, &err), AEROSPIKE_OK);
+				assert_string_eq(snap_str(m, buf, sizeof(buf)), "s:3000");
+				assert_int_eq(fp_get(&fp, &fp.calls), 1);
+				assert_false(pthread_equal(fp.thread[0], pthread_self()));
+				mgr_close(m, &config);
+				fp_settle(&fp);
+				assert_int_eq(fp.destroyed, 1);
+				fp_free(&fp);
+
+				fp_init(&fp, false, false, "");
+
+				if (kind == INIT_FAIL_ERROR) {
+					fp.step = fail_step;
+				}
+
+				mgr_config(&config, AS_DISCOVERY_EXECUTION_THREAD, AS_TEND_INTERVAL_MIN);
+				config.discovery.merge_policy = policies[i];
+				assert_int_eq(named ? fp_select_named(&config, &fp, true, &err) :
+					fp_register_binding(&config, &fp, &err), AEROSPIKE_OK);
+				assert_int_eq(mgr_open(&config, NULL, &m, &err),
+					AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+				assert_int_eq(err.code, AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+
+				if (kind == INIT_FAIL_ERROR) {
+					snprintf(expected, sizeof(expected), FAIL_RESULT_MESSAGE, names[i]);
+				}
+				else {
+					snprintf(expected, sizeof(expected), EMPTY_RESULT_MESSAGE, names[i]);
+				}
+
+				assert_string_eq(err.message, expected);
+				assert_int_eq(fp_get(&fp, &fp.calls), 1);
+				assert_false(pthread_equal(fp.thread[0], pthread_self()));
+
+				uint64_t end = cf_getms() + 5000;
+
+				while (stats_of(m).thread_running && cf_getms() < end) {
+					as_sleep(5);
+				}
+				assert_false(stats_of(m).thread_running);
+				mgr_close(m, &config);
+				fp_settle(&fp);
+				assert_int_eq(fp.destroyed, 1);
+				fp_free(&fp);
+			}
+		}
+	}
+}
+
 // Format the ip_map flags of the current snapshot as "1,0,...".
 static const char*
 ip_map_str(as_seed_manager* m, char* buf, size_t size)
@@ -2647,7 +3069,7 @@ TEST(seed_provider_only_bootstrap, "a registered provider may supply every seed;
 	fp_free(&fp);
 }
 
-TEST(seed_connect_init_failure, "connect falls back to configured seeds on a provider error, and returns -27 without them")
+TEST(seed_connect_init_failure, "connect falls back to configured seeds on a provider error, and returns -27 for errors, empty answers and binding providers under every merge policy")
 {
 	DISCOVERY_SCOPED(fnode, a, fnode_stop);
 	assert_true(fnode_start(&a, "A"));
@@ -2655,6 +3077,9 @@ TEST(seed_connect_init_failure, "connect falls back to configured seeds on a pro
 	as_error err;
 	fclient c;
 	fake_provider fp;
+	char expected[256];
+	as_seed_merge_policy policies[] = {AS_SEED_MERGE, AS_SEED_REPLACE, AS_SEED_DISCOVERY_ONLY};
+	const char* names[] = {"merge", "replace", "discovery_only"};
 
 	for (int mode = 0; mode < 2; mode++) {
 		fp_init(&fp, true, true, NULL);
@@ -2668,33 +3093,96 @@ TEST(seed_connect_init_failure, "connect falls back to configured seeds on a pro
 		client_close(&c);
 		fp_settle(&fp);
 		fp_free(&fp);
-
-		fp_init(&fp, true, true, NULL);
-		fp.step = fail_step;
-		client_config(&config);
-		config.discovery.execution_mode = (as_discovery_execution_mode)mode;
-		assert_int_eq(fp_register(&config, &fp, &err), AEROSPIKE_OK);
-		assert_int_eq(client_connect(&c, &config), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
-		assert_not_null(strstr(c.err.message, "Seed provider fake"));
-		assert_not_null(strstr(c.err.message, "cloud API unreachable"));
-		assert_null(c.as->cluster);
-		assert_false(c.as->config.discovery.registration_locked);
-		client_close(&c);
-		fp_settle(&fp);
-		assert_int_eq(fp.destroyed, 1);
-		assert_int_eq(fp.active_at_destroy, 0);
-		fp_free(&fp);
 	}
 
-	// An empty successful answer is not a discovery failure: bootstrap reports the seed failure.
+	for (uint32_t i = 0; i < 3; i++) {
+		for (int mode = 0; mode < 2; mode++) {
+			fp_init(&fp, true, true, NULL);
+			fp.step = fail_step;
+			client_config(&config);
+			config.discovery.execution_mode = (as_discovery_execution_mode)mode;
+			config.discovery.merge_policy = policies[i];
+			assert_int_eq(fp_register(&config, &fp, &err), AEROSPIKE_OK);
+			assert_int_eq(client_connect(&c, &config),
+				AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+			snprintf(expected, sizeof(expected), FAIL_RESULT_MESSAGE, names[i]);
+			assert_string_eq(c.err.message, expected);
+			assert_null(c.as->cluster);
+			assert_false(c.as->config.discovery.registration_locked);
+			client_close(&c);
+			fp_settle(&fp);
+			assert_int_eq(fp.destroyed, 1);
+			assert_int_eq(fp.active_at_destroy, 0);
+			fp_free(&fp);
+
+			fp_init(&fp, true, true, "");
+			client_config(&config);
+			config.discovery.execution_mode = (as_discovery_execution_mode)mode;
+			config.discovery.merge_policy = policies[i];
+			assert_int_eq(fp_register(&config, &fp, &err), AEROSPIKE_OK);
+			assert_int_eq(client_connect(&c, &config),
+				AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+			snprintf(expected, sizeof(expected), EMPTY_RESULT_MESSAGE, names[i]);
+			assert_string_eq(c.err.message, expected);
+			assert_null(c.as->cluster);
+			assert_false(c.as->config.discovery.registration_locked);
+			client_close(&c);
+			fp_settle(&fp);
+			assert_int_eq(fp.destroyed, 1);
+			assert_int_eq(fp.active_at_destroy, 0);
+			fp_free(&fp);
+		}
+	}
+
+	// A one-shot provider runs on the connecting thread in every mode; its empty answer fails too.
 	fp_init(&fp, false, false, "");
 	client_config(&config);
 	assert_int_eq(fp_register(&config, &fp, &err), AEROSPIKE_OK);
-	assert_int_eq(client_connect(&c, &config), AEROSPIKE_ERR_CLIENT);
-	assert_string_eq(c.err.message, "No seed host to connect to");
+	assert_int_eq(client_connect(&c, &config), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+	assert_string_eq(c.err.message, "Seed provider fake returned no hosts and no seed host is left. "
+		"Merge policy: merge, configured seeds: 0");
+	assert_null(c.as->cluster);
+	assert_false(c.as->config.discovery.registration_locked);
 	client_close(&c);
 	fp_settle(&fp);
+	assert_int_eq(fp.destroyed, 1);
+	assert_int_eq(fp.active_at_destroy, 0);
 	fp_free(&fp);
+
+	for (uint32_t i = 0; i < 3; i++) {
+		for (init_failure_kind kind = INIT_FAIL_ERROR; kind < INIT_FAIL_KIND_COUNT; kind++) {
+			fp_init(&fp, false, false, "");
+
+			if (kind == INIT_FAIL_ERROR) {
+				fp.step = fail_step;
+			}
+
+			client_config(&config);
+			config.discovery.merge_policy = policies[i];
+			assert_int_eq(fp_register_binding(&config, &fp, &err), AEROSPIKE_OK);
+			assert_int_eq(client_connect(&c, &config),
+				AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+
+			if (kind == INIT_FAIL_ERROR) {
+				snprintf(expected, sizeof(expected), FAIL_RESULT_MESSAGE, names[i]);
+			}
+			else {
+				snprintf(expected, sizeof(expected), EMPTY_RESULT_MESSAGE, names[i]);
+			}
+
+			assert_string_eq(c.err.message, expected);
+			assert_null(c.as->cluster);
+			assert_false(c.as->config.discovery.registration_locked);
+			assert_int_eq(fp_get(&fp, &fp.calls), 1);
+			assert_false(pthread_equal(fp.thread[0], pthread_self()));
+			client_close(&c);
+			fp_settle(&fp);
+			assert_int_eq(fp.destroyed, 1);
+			assert_int_eq(fp.active_at_destroy, 0);
+			fp_free(&fp);
+		}
+	}
+
 	fnode_stop(&a);
 }
 
@@ -3340,14 +3828,17 @@ TEST(seed_force_single, "force_single_node bootstraps from the provider snapshot
 	assert_int_eq(fp.destroyed, 1);
 	fp_free(&fp);
 
-	// An empty provider result cannot force a node.
+	// An empty provider result fails initialization before a node can be forced.
 	fp_init(&fp, false, false, "");
 	client_config(&config);
 	config.force_single_node = true;
 	assert_int_eq(fp_register(&config, &fp, &err), AEROSPIKE_OK);
-	assert_int_eq(client_connect(&c, &config), AEROSPIKE_ERR_CLIENT);
+	assert_int_eq(client_connect(&c, &config), AEROSPIKE_ERR_SEED_DISCOVERY_FAILED);
+	assert_string_eq(c.err.message, "Seed provider fake returned no hosts and no seed host is "
+		"left. Merge policy: merge, configured seeds: 0");
 	client_close(&c);
 	fp_settle(&fp);
+	assert_int_eq(fp.destroyed, 1);
 	fp_free(&fp);
 	fnode_stop(&a);
 }
@@ -3582,12 +4073,17 @@ SUITE(discovery_seed_manager, "pluggable discovery seed manager and execution mo
 	suite_add(seed_merge_publication);
 	suite_add(seed_tls_defaults);
 	suite_add(seed_init_failure);
+	suite_add(seed_init_empty_result);
+	suite_add(seed_init_empty_static);
+	suite_add(seed_init_failure_long_message);
 	suite_add(seed_configured_port_zero);
 	suite_add(seed_validation);
 	suite_add(seed_tend_cadence);
 	suite_add(seed_tend_errors);
 	suite_add(seed_tend_overrun);
+	suite_add(seed_tend_overrun_error);
 	suite_add(seed_tend_breaker);
+	suite_add(seed_tend_breaker_late_error);
 	suite_add(seed_tend_breaker_thread_mode);
 	suite_add(seed_thread_context);
 	suite_add(seed_thread_initial_wait);
@@ -3601,6 +4097,8 @@ SUITE(discovery_seed_manager, "pluggable discovery seed manager and execution mo
 	suite_add(seed_reconnect_wait);
 	suite_add(seed_deferred_destroy_sites);
 	suite_add(seed_binding_thread);
+	suite_add(seed_binding_registered_thread);
+	suite_add(seed_binding_init_failure);
 	suite_add(seed_snapshot_ip_map_flags);
 	suite_add(seed_thread_stop_in_flight);
 #ifdef DISCOVERY_FAKE_SERVERS

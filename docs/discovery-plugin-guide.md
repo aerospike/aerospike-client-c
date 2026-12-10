@@ -59,6 +59,7 @@ Register a plugin on the `as_config` before `aerospike_init()` or `aerospike_new
 | `as_config_set_port_map_translator()`, `as_config_set_pass_through_translator()` | a built-in translator |
 | `as_config_set_binding_seed_provider()` | a provider implemented by a language binding, built by a factory that is called again after a sync close; see [Language bindings](#language-bindings) |
 | `as_config_register_seed_provider()`, `as_config_register_address_translator()` | a factory under a name, which the config file (`provider: <name>`) or a select call picks; registering builds nothing; see [Registered providers and translators](yaml-config-discovery.md#registered-providers-and-translators) |
+| `as_config_register_binding_seed_provider()` | a language-binding provider factory under a name, picked the same way; the instance it builds is a binding provider; see [Language bindings](#language-bindings) |
 | `as_config_select_seed_provider()`, `as_config_select_address_translator()` | the instance a registered factory builds from the options passed, as the config file would |
 
 Rules:
@@ -130,8 +131,10 @@ provider is refreshed:
 - `AS_DISCOVERY_EXECUTION_TEND` (`tend`): the initial refresh runs on the connecting thread and later
   refreshes on the tend thread, every `refresh_interval_ms / tender_interval` tends, within
   `tend_refresh_deadline_ms` (default 100). The deadline is measured, not enforced: a late refresh
-  delays that tend and its result is discarded, and after three consecutive overruns the provider is
-  no longer refreshed and the initialization seeds are restored until the client is recreated.
+  delays that tend. A late call that succeeded is still published, a warning is logged and the
+  overrun is counted; a late call that returns an error keeps the previous seeds. After three
+  consecutive overruns the provider is no longer refreshed and the last published seeds are
+  kept until the client is recreated.
 
 Nothing preempts a `tend` refresh: the tend thread waits for it to return. So a custom provider
 that declares `supports_deadline` and then overruns blocks the tend thread for the whole call, up
@@ -145,19 +148,23 @@ Return true from `supports_deadline` only for a refresh that cannot block, such 
 memory.
 
 The mode matters only for a periodic provider. A non-periodic provider other than a binding is
-called once, on the connecting thread, in either mode, and no thread starts.
+called once, on the connecting thread, in either mode, and no thread starts. Nothing bounds a call
+on the connecting thread, this one or the initial `tend` refresh: `aerospike_connect()` returns
+only after `refresh` does, and `refresh_timeout_ms` does not apply. A provider whose call can block
+gets that bound only as a binding provider or as a periodic provider in `thread` mode.
 
 | Provider | Periodic | Supports a deadline | Modes |
 | --- | --- | --- | --- |
 | `static` | no | yes | Either; no thread and no periodic work. |
-| `dns` | yes | yes | `thread` (default) or `tend`. In `tend`, `timeout_ms` must not exceed `tend_refresh_deadline_ms`, and at the default 100 ms only a local resolver answers reliably. In `thread`, `timeout_ms` must not exceed `refresh_timeout_ms`. |
+| `dns` | yes | yes | `thread` (default) or `tend`. All I/O of one refresh is bounded by `timeout_ms`, default 2000 ms in `thread` mode and 80 ms in `tend` mode. In `tend`, `timeout_ms` must not exceed `tend_refresh_deadline_ms`, and at the default 100 ms only a local resolver answers reliably. In `thread`, `timeout_ms` must not exceed `refresh_timeout_ms`. When `timeout_ms` is left at 0 and the default is too large, the error marks it, for example `DNS seed provider timeout_ms 2000 (thread-mode default) exceeds discovery refresh_timeout_ms 1999. Set timeout_ms or raise refresh_timeout_ms`, or in `tend` `... timeout_ms 80 (tend-mode default) exceeds discovery tend_refresh_deadline_ms 79. Set timeout_ms or use execution_mode thread`. The default is chosen again at each `aerospike_connect()` whose discovery settings pass these checks, even if that connect then fails, for example because no seed answers. A connect rejected by the checks leaves the provider unchanged. |
 | `aws-tags` | yes | no | `thread` only. `as_config_set_aws_seed_provider()` and `aerospike_connect()` fail in `tend`. |
-| binding | as registered | no | `thread` only, periodic or not; a non-periodic binding runs its single call on the discovery thread. Registration fails in `tend`, and switching to `tend` afterwards fails `aerospike_connect()`. |
+| binding | as registered | no | `thread` only, periodic or not; a non-periodic binding runs its single call on the discovery thread. Registration (or the select of a name registered as a binding) fails in `tend`, and switching to `tend` afterwards fails `aerospike_connect()`. |
 | custom | `needs_periodic_refresh` | `supports_deadline` | `thread` (default) or `tend`; `tend` requires `supports_deadline` to return true. |
 
 `aws-tags` is thread-only because of latency: a cold EC2 call takes several hundred milliseconds,
 and on real AWS about 10% of warm calls took longer than 80 ms and about 3% longer than the 100 ms
-tend deadline. In `tend` mode such a provider would keep overrunning and be switched off.
+tend deadline. In `tend` mode such a provider would keep overrunning, be warned about, and be
+switched off after three consecutive overruns.
 
 `aerospike_connect()` checks the refresh settings of a periodic provider and fails with
 `AEROSPIKE_ERR_PARAM` when `refresh_interval_ms` is below the tend interval, when
@@ -210,19 +217,26 @@ occurrence.
 For every policy:
 
 - A failed refresh after initialization keeps the previous seeds. A successful refresh is published
-  even when its merged list is empty. While the list is empty and the cluster has no node, every
-  tend fails with `No seed host to connect to`, and the client reconnects only after a refresh
-  returns a seed: at most `refresh_interval_ms` (default 30 s) after the provider starts returning
-  hosts again, plus any delay of the provider's own, such as EC2's eventual consistency.
+  even when its merged list is empty or when it overran `tend_refresh_deadline_ms` or
+  `refresh_timeout_ms`. While the list is empty and the cluster has no node, every tend fails with
+  `No seed host to connect to`, and the client reconnects only after a refresh returns a seed: at
+  most `refresh_interval_ms` (default 30 s) after the provider starts returning hosts again, plus
+  any delay of the provider's own, such as EC2's eventual consistency.
 - The built-in providers reach an empty list differently. `aws-tags` returns an empty result when
   no running instance matches its filters, so `replace`, and `merge` or `discovery_only` without
-  configured seeds, publish an empty list. `dns` reports a failure when no name resolves, so the
-  previous seeds are kept. To keep a fallback endpoint while discovery returns nothing, use `merge`
-  or `discovery_only` with configured seeds.
-- At initialization a failed refresh counts as an empty result. When the merged list is then empty,
-  `aerospike_connect()` fails with `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED`. A successful empty result
-  is not a discovery failure: with no configured seeds, `aerospike_connect()` fails with
-  `AEROSPIKE_ERR_CLIENT` and `No seed host to connect to`.
+  configured seeds, publish an empty list (at initialization with no configured seed,
+  `aerospike_connect()` fails with `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED`). `dns` reports a failure
+  when no name resolves, so the previous seeds are kept. To keep a fallback endpoint while
+  discovery returns nothing, use `merge` or `discovery_only` with configured seeds.
+- At initialization a failed refresh and an empty successful result are handled alike. When the
+  merged list is empty, `aerospike_connect()` fails with `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED`, and
+  the message names the provider, its error or `returned no hosts`, the merge policy and the number
+  of configured seeds. Every policy keeps the configured seeds at initialization, so the list is
+  empty only when none are configured and the count is 0. The built-in static provider is excluded:
+  without hosts and without a registered provider `aerospike_connect()` fails with
+  `AEROSPIKE_ERR_PARAM` and `No hosts provided`. After initialization, an empty list is published
+  and a tend that has no node fails with `AEROSPIKE_ERR_CLIENT` and `No seed host to connect to`,
+  which only reaches the log.
 - **Late initial refresh** (`thread` mode): when the initial refresh does not return within
   `refresh_timeout_ms`, `aerospike_connect()` continues with the configured seeds alone (every policy
   gives them, because there is no discovered host yet) and fails with
@@ -243,7 +257,15 @@ false (no mapping) for an advertised endpoint:
 - `AS_TRANSLATION_STRICT` (`strict`): the endpoint is dropped. A peer left without an endpoint is
   not added; the miss is logged at warning level as an `AEROSPIKE_ERR_TRANSLATION_MISS` message naming
   the translator, the node, the advertised `host:port` and the source list, and the peer is retried
-  on every tend. A miss alone does not fail `aerospike_connect()`.
+  on every tend. A miss on a peer address alone does not fail `aerospike_connect()`. A seed whose
+  own advertised addresses all miss, a local seed included, is not used: the miss is logged at
+  warning level as `Seed <host> <port> failed: <message>` on every seed attempt and the next seed is
+  tried. `aerospike_connect()` fails with `AEROSPIKE_ERR_TRANSLATION_MISS` only when no seed is left
+  and `fail_if_not_connected` is true, and `force_single_node` returns it directly. As with any
+  seed that fails, a rejected seed counts as an unreachable host, so with `fail_if_not_connected`
+  initialization still fails when the seed that connects finds no other node. A seed with at least
+  one translated address keeps working, a server that returns no service address is kept, and
+  `pass_through` never rejects a seed.
 
 Any other `on_miss` value fails `aerospike_connect()` with `AEROSPIKE_ERR_PARAM`.
 
@@ -251,8 +273,65 @@ A translator returns false for a miss and leaves the policy to the client; it do
 either behaviour itself. The `pass-through` built-in always maps, so it succeeds even with
 `strict`.
 
-Two peers translated to the same `host:port` collide: each colliding peer is logged with an
-`AEROSPIKE_ERR_TRANSLATION_COLLISION` message and is not added, and an existing live node is kept.
+No address is used for more than one node, for every translator. Two addresses are the same when
+their host and port match after translation, with hostnames compared case-insensitively and
+nothing resolved. A peer address that another node of the reply, the refreshing node, a live node
+or a node added earlier in the tend also has is shared, and the peer skips it and uses its other
+addresses. The skip is logged naming both nodes: at info level when the shared address is the
+server's own advertised address, unchanged, and as a warning naming the translator when the
+translator produced it. An address whose strings differ but that answers, once connected, as a
+node the client already knows (the refreshing node, a live node, a node added earlier in the tend
+or another peer of the reply), such as a server-side alias or a mapping typo, is skipped in the
+same way: the peer tries its next address, the known node is untouched, and the skip is logged
+at the same levels. A peer whose every address is shared or skipped is not added: it is logged
+once with an `AEROSPIKE_ERR_TRANSLATION_COLLISION` message, its peers generation is kept so it is
+retried on every tend, and an existing live node is kept. When one of its hosts also failed for
+another reason, such as a connect timeout, or an address answered as an unknown node, the peer
+gets the usual failure warning instead. A host dropped by a strict translation miss is reported
+with its own `AEROSPIKE_ERR_TRANSLATION_MISS` message as well.
+
+A peer's addresses are tried in the order the server advertises them, and a shared address is
+skipped, and logged, when the peer reaches it. A peer address that validates at the socket of
+another healthy node, the refreshing node, a live node or a node added earlier in the tend,
+collides at once, whatever name the socket answers as, as behind a load balancer: the peer stops
+there, its remaining addresses are not tried, and the `AEROSPIKE_ERR_TRANSLATION_COLLISION`
+message lists them as not tried. The node already at the socket is kept; no node is ever removed
+because another peer collided with it. Addresses after the one a peer validates or collides at
+are never reached, so they are not logged.
+
+Each IP address of a peer hostname is an address of that host. The first one whose connect
+completes is validated: the address cached from an earlier tend, then the resolver's order. When
+that IP is another node's socket, the whole peer stops, as in the Java client, even if a later IP
+of the same hostname is the peer's own.
+
+A socket collision is found against the nodes validated before the peer, so its outcome depends
+on order:
+
+- The resolver's order of a hostname's IP addresses: the peer above can join on a tend where the
+  resolver lists its own IP first.
+- The order of the server's reply: a peer whose first address is another node's socket stops when
+  the reply lists that node before the peer. When the reply lists that node after it, the address
+  answers as an unknown node, and the peer can join through its own address. Once that node is in
+  the cluster, the peer stops on every tend.
+- A shared address string does not depend on order: every peer's shared addresses are found
+  before any peer is validated. A round-robin name that every peer advertises is caught this way,
+  before any connect.
+
+A stopped peer is retried on every tend and logged at warning level each time. The fix is to give
+each node its own address or mapping.
+
+### Reading a collision message
+
+- "no address of its own" means that no usable address was found before the peer stopped.
+- The addresses after "Not tried:" were never checked and may be the peer's own.
+- An address that failed to connect is not listed.
+- The translator is `static-map` when none is registered, even when the shared address came from
+  the server, because the rule applies to the default translator too.
+- After a socket collision, the message is reported even if an earlier address of the peer failed
+  to connect. When no address validated or reached another node's socket, and at least one failed
+  to connect, the peer gets the usual failure warning instead of this message.
+- A translator name over 128 bytes is cut with `...` in this and every other translation message,
+  so the node name and the advice are always shown.
 
 ## TLS identity
 
@@ -289,6 +368,23 @@ TLS certificate matched 'node1' only through the legacy name check, which is not
 
 The fallback is removed in the next major release. Issue certificates with a SAN dNSName entry for
 a host-name TLS name, or an iPAddress entry for an IP TLS name.
+
+**Rejected certificates.** A certificate that matches the TLS name in neither way is rejected. The
+client logs the warning `Invalid TLS name: <name>`, and the connect fails with an error that
+contains the same text: `Invalid TLS name: <name> (<address>)` for a seed, peer or command
+connection, and `Invalid TLS name: <name>` for an async connection. The status code does not
+change. A handshake that fails for another reason keeps its own message.
+
+When no seed connects, `aerospike_connect()` fails with an error that lists each seed with the
+error it failed with, as the Java client does:
+
+```
+Failed to connect to [2] host(s): 10.0.0.1 4333 Invalid TLS name: cluster.example.com (10.0.0.1:4333); 10.0.0.2 4333 Socket write error: 111, 10.0.0.2:4333
+```
+
+A seed skipped because it already failed in the same attempt is listed without an error. When the
+list does not fit in the error message, it ends with `; and N more`. A missing alternate address,
+a strict translation miss or a collision is returned instead of the list.
 
 ## aws-tags IAM policy and credentials
 
@@ -351,7 +447,8 @@ connect works on the same `aerospike` object:
   must not.
 - Error contract: return hosts copied with `as_seed_candidates_append()` and `AEROSPIKE_OK`, or a
   non-OK status with `err` set; the client then keeps the previous seeds, and at initialization
-  falls back to the configured seeds. A result with an empty host name, a host name over 255
+  falls back to the configured seeds; an empty result with no configured seed fails initialization
+  the same way. A result with an empty host name, a host name over 255
   bytes or port 0 fails the same way, except for a configured seed returned as given.
 - The thread that calls `aerospike_connect()`, `aerospike_close()` or `aerospike_destroy()` must not
   hold anything the callback needs. Node.js calls `aerospike_connect()` from a worker thread; close
@@ -359,6 +456,31 @@ connect works on the same `aerospike` object:
   close then waits for a running refresh on a client thread, which also completes the destroy.
   Python releases the GIL around all three.
 - A binding translator is not supported.
+
+`as_config_register_binding_seed_provider(config, name, factory, destroy, udata, err)` registers
+the same kind of factory under a name, so that the config file (`provider: <name>`) or
+`as_config_select_seed_provider()` can pick it. Name, ownership and error rules are those of
+`as_config_register_seed_provider()`, and registering builds nothing. The instance it builds is a
+binding provider, with every rule above, also after a rebuild by reconnect: even a periodic
+instance whose `supports_deadline` returns true never runs on the tend thread. The factory is
+never called in `tend`. Registration does not check the mode, because the config file sets
+`execution_mode` afterwards. In `tend`:
+
+- Selecting the name from code fails with
+  `Invalid seed provider '<name>': Binding seed provider requires thread execution mode`.
+- The file keeps the selection without building it, and its other keys apply.
+  `aerospike_connect()` fails with `Binding seed provider requires thread execution mode` until
+  the mode is `thread`. Then connect calls the factory, so a factory error shows there and not
+  at init.
+- Switching to `tend` after a selection, also after a sync close, fails `aerospike_connect()`
+  the same way.
+
+The factory is called on the thread that selects the name, on the thread that calls
+`aerospike_init()` or `aerospike_new()` when the file selects it in `thread`, and on the thread
+that connects after each sync close or after the file selected it in `tend`. Python takes the
+GIL in the factory. A Node.js factory called from `aerospike_new()` or a select on the JS main
+thread must not wait for that thread; one called by connect runs on the connecting worker
+thread.
 
 ## Conformance entry points
 
@@ -374,10 +496,10 @@ directly:
 - `as_discovery_conformance_merge()`: one merge row. Given a merge policy, the configured seeds and a
   sequence of discovery results (the first at initialization, a NULL entry for a failed refresh), it
   returns the seed snapshot published after each result.
-- `as_discovery_conformance_collision()`: one collision row. Given a translator and the peers of one
-  peers reply, it returns the node names that become nodes and one
-  `AEROSPIKE_ERR_TRANSLATION_COLLISION` message per colliding peer, through the same collision code
-  the cluster uses.
+- `as_discovery_conformance_collision()`: one collision row. Given a translator and the endpoints of
+  one peers reply, where consecutive endpoints of one node name are the addresses of one peer, it
+  returns the node names that become nodes and one `AEROSPIKE_ERR_TRANSLATION_COLLISION` message
+  per peer left without an address of its own, through the same collision code the cluster uses.
 
 They share their implementation with the cluster (`as_discovery_complete_translation()` and
 `as_discovery_merge_hosts()`). The client's own runner in `src/test/conformance` runs the fixture
@@ -387,9 +509,10 @@ rows through them.
 
 | Code | Name | Returned by |
 | --- | --- | --- |
-| -25 | `AEROSPIKE_ERR_TRANSLATION_MISS` | A strict miss: logged for a peer that cannot be added, returned by the conformance entry points, and returned by `aerospike_connect()` instead of the generic connection error when initialization fails for another reason after a miss was recorded. |
-| -26 | `AEROSPIKE_ERR_TRANSLATION_COLLISION` | Two peers translated to one `host:port`: logged for each colliding peer, and returned in the same way as -25. |
-| -27 | `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED` | `aerospike_connect()`, when the initial refresh fails or times out and no configured seed is left to fall back on. |
+| -25 | `AEROSPIKE_ERR_TRANSLATION_MISS` | A strict miss: logged for a peer that cannot be added, returned by the conformance entry points, and returned by `aerospike_connect()` instead of the generic connection error when initialization fails for another reason after a miss was recorded. Also a seed whose advertised addresses all miss: logged as `Seed <host> <port> failed: ...` on every seed attempt, and returned by `aerospike_connect()` only when no seed is left and `fail_if_not_connected` is true. |
+| -26 | `AEROSPIKE_ERR_TRANSLATION_COLLISION` | A peer with no address of its own, or a peer that stopped at another node's socket: logged for each such peer, and returned in the same way as -25. The message names the translator, `static-map` when none is registered, the peer, each address it skipped with the node that has it, in address order up to and including the one it stopped at (the first three, then how many more), and, after a socket collision, every address not tried, for example `Address translator static-map left node B with no address of its own: 10.0.0.1:3000 is used by A, lb.example.com:3000 is used by C. Not tried: 10.0.0.9:3000. Give each node its own reachable address or mapping`. A message longer than the error buffer cuts its lists with `...` and keeps the advice. See [Reading a collision message](#reading-a-collision-message). |
+| -27 | `AEROSPIKE_ERR_SEED_DISCOVERY_FAILED` | `aerospike_connect()`, when the initial refresh fails, times out or returns no hosts and no configured seed is left to fall back on. Not raised for an empty answer from the built-in static provider, nor after initialization. |
+| -28 | `AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING` | `use_services_alternate` is true and a node has no alternate access address. Logged at warning level, never at error level: for a peer that is missing from the alternate list, listed there with no address, or has no alternate service address (on every tend, the peer is not added), and as `Seed <host> <port> failed: ...` on every seed attempt for a seed that cannot be used. Returned by `aerospike_connect()`, when `fail_if_not_connected` is true, instead of the generic connection error when it is why no usable node is left: no seed is usable, or only the seed node was found because a peer's own alternate service address is missing. A peer that is missing from the alternate list or listed there with no address does not fail `aerospike_connect()`. The message names the node and tells you to configure `alternate-access-address` on the server or set `use_services_alternate` to false. |
 
 The `dns` and `aws-tags` providers fail a refresh with `AEROSPIKE_ERR_CLIENT` (-1). After
 initialization the failure only reaches the log, and the previous seeds are kept. A reconnect
@@ -408,16 +531,51 @@ differs in these points:
 | Topic | C client | Java client |
 | --- | --- | --- |
 | Validation errors | `AEROSPIKE_ERR_PARAM` (-2). | `CLIENT_ERROR` (-1). |
-| Plugins across close | A sync `aerospike_close()` destroys every instance, and reconnect rebuilds the built-in, file-selected, code-selected, factory-set and binding ones; a table registered directly must be registered again. An async client releases every registration at close; see [Registration and ownership](#registration-and-ownership). | The provider is closed when the client closes; a translator has no close method. |
+| Plugins across close | A sync `aerospike_close()` destroys every instance, and reconnect rebuilds the built-in, file-selected, code-selected, factory-set and binding ones; a table registered directly must be registered again. An async client releases every registration at close; see [Registration and ownership](#registration-and-ownership). | The provider and the translator are each closed once after the client closes, and when construction fails. |
 | Selecting a registered name from code | `as_config_select_seed_provider()` and `as_config_select_address_translator()` call the factory at once, and again on every reconnect after a sync close. | Only the config file selects a registered name; the factory runs once, when the client is constructed. |
 | YAML factory options | Typed as SnakeYAML types them, with a few differences; see [Option values](yaml-config-discovery.md#option-values). | SnakeYAML 2.6. |
 | YAML aliases and merge keys | An alias to a collection works only in factory options and skipped content. Merge keys work only in factory options and directly under the blocks; anywhere else the client parses, they make the file invalid. See [Anchors, aliases and merge keys](yaml-config-discovery.md#anchors-aliases-and-merge-keys). | Applied everywhere. |
 | `ip_map` | Also rewrites configured seeds, and is ignored with a warning while another translator is registered; see [Built-ins](#built-ins). | Applies to the addresses servers advertise; no warning. |
 | Static `use_services_alternate` on reload | Not re-applied; only `dynamic.client.use_service_alternative` changes a running client. | Re-applied. |
-| aws-tags timeouts | One `timeout_ms`, default 5000; `init_timeout_ms` is accepted and ignored. | `timeout_ms` 2000, and `init_timeout_ms` 10000 for the first refresh. |
+| Init failure codes | With `fail_if_not_connected`, when initialization finds only the seed node and a peer is unreachable, `aerospike_connect()` returns the strict translation miss (-25), collision (-26) or missing alternate service address (-28) recorded for a peer in that tend, -28 first, instead of `Peers not reachable: ...`. A peer with no alternate service address of its own is unreachable; a miss or a collision alone does not fail initialization. `force_single_node` returns the seed's own error, for example -25 or -28; see [Status codes](#status-codes). | `CLIENT_ERROR` (-1): `Peers not reachable: ...` for the peers, and `Seed <host> <port> failed: ...` for `force_single_node`. A rejected seed with no seed left is typed as in the C client. |
 | Hostname address move | Only a node whose address is one of its hostname's addresses moves; the new address becomes the hostname's preferred address, and a collision has its own warning; see [Nodes behind a hostname with several addresses](#nodes-behind-a-hostname-with-several-addresses). | Also moves a node matched to a hostname only through a loopback address, records no preferred address, and logs a collision as a translation collision. |
 
 ## Nodes behind a hostname with several addresses
+
+A new peer whose hostname resolves to several addresses is connected one address at a time, the
+address last accepted for that hostname and port first. The next address starts after a stagger
+delay, or at once when a connect fails or times out. The delay is
+`min(250 ms, max(100 ms, budget / n))`, `n` being the addresses of the hostname and `budget` the
+smaller of `conn_timeout_ms` and the tend interval (the tend interval when `conn_timeout_ms` is 0).
+The budget only spaces the starts; each connect still has the full `conn_timeout_ms` (the tend
+interval when it is 0), and all of them end within one tend interval. The address that connects
+first is then validated (TLS handshake, login and info requests) within the same tend interval. Each
+of those still ends at `conn_timeout_ms`, or at `login_timeout_ms` for the login and the requests
+after it, when that is shorter than what is left of the tend interval. A new peer with one address,
+or an IP literal, is bounded the same way; with a user, its connect and TLS handshake can take up to
+the smaller of `login_timeout_ms` and the tend interval. So a silent address, or one that connects
+and then stops answering, cannot hold the validation of a host longer than one tend interval. A peer
+whose login takes longer than the tend interval, such as a slow LDAP login, cannot join. At init,
+when every peer's login is slower than the tend interval and `fail_if_not_connected` is true, which
+is the default, this makes `aerospike_connect()` fail, because only the seed node is found. Raise
+`tender_interval` for such a cluster. Seeds keep the full `login_timeout_ms`.
+When no connect completes, the error is
+`No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms within tend interval <ti>ms`,
+followed by `; first failure: <address> <port> <reason>` when a connect or TLS handshake failed.
+
+A seed whose hostname resolves to several addresses is connected the same way, in the order the
+resolver returned the addresses, with no preferred address. The connects of a seed are not bounded
+by the tend interval: each has the full connect timeout. The delay between the starts of a seed is
+`max(100 ms, conn_timeout_ms / n)` (250 ms when `conn_timeout_ms` is 0), `n` being the number of
+addresses of that seed hostname, with no upper bound, so a seed whose `n` addresses are all silent
+fails after at most `(n - 1)` delays plus that timeout, sooner when connects time out before all the
+delays have passed, because a timed-out connect starts the next address at once. The first address
+that connects is validated as a seed. When that address is rejected, its peers refresh fails, or it
+has no peers, the remaining addresses are tried the same way. When no address connects, the error is
+`No connection to <hostname> <port> completed for <n> addresses with connect timeout <t>ms`, and
+when an address did connect but failed validation, that first validation error is reported
+instead. `force_single_node` connects its seed the same way. A seed with one address, or an IP
+literal, is connected as before.
 
 A node reached through a hostname, such as a load balancer name with one address per zone, moves
 to another address of that hostname when its own address stops answering. This needs no
@@ -426,20 +584,30 @@ discovery or translation setting.
 - The node moves only when its refresh failed in 3 tends in a row, and only when its address is
   one of the addresses its hostname resolved to: a seed whose address load balancer detection
   replaced, or a node matched to a hostname only through a loopback address, never moves. A
-  hostname with a single address never moves its node either.
-- Each tend tries one address, the one after the address tried last, skipping the node's own.
-  Connect, login and info requests end together within half the tend interval, or
-  `conn_timeout_ms` when that is set and smaller.
+  hostname that now resolves to one address other than the node's own, for example after the
+  address was changed, supplies that address as the candidate; a hostname whose only address is
+  the node's own supplies none.
+- Each tend tries one address, the one after the address tried last, skipping the node's own and
+  wrapping around, so a single other address is tried again in every tend. Connect, login and
+  info requests end together within half the tend interval, or `conn_timeout_ms` when that is set
+  and smaller.
 - The candidate must answer with the node's name. A candidate that is another node is skipped. A
   candidate that is also a healthy node, or a node moved in the same tend, is skipped with the
   warning `Address <host:port> of <hostname> is also node <other>, so node <name> does not move to it`.
+  The other node keeps the address, including a node moved earlier in the same tend.
 - The moved node replaces the old one in one swap, so the name is never missing or held twice,
   and it takes over the partitions in the same tend. The move is logged at info level as
   `Move node <name> <hostname> from <host:port> to <host:port>`, and the new address becomes the
   preferred address of the hostname and port for later connects.
+- A node that fails its refresh and that no live node lists is removed from the cluster only after
+  it has tried every address of its hostname other than its own, one per tend from the third
+  failed tend on. A node that cannot move (no hostname, an address that is not one of its
+  hostname's addresses, a hostname with no other address, or a failed lookup) is removed in the
+  first tend in which no live node lists it.
 
 The hostname lookup has no time bound and runs on the tend thread, one failing node after
-another, so each failing node can delay the tend by one bound plus its lookup.
+another, so each failing node can delay the tend by one bound plus its lookup. Each unlisted
+failing node also looks up its hostname once per tend until it moves or is removed.
 
 ## Connection idle behind load balancers
 

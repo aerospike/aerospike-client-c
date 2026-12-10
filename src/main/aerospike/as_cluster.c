@@ -40,6 +40,8 @@
 #include <citrusleaf/cf_byte_order.h>
 #include <citrusleaf/cf_clock.h>
 
+#include "as_discovery_internal.h"
+
 //---------------------------------
 // Globals
 //---------------------------------
@@ -594,6 +596,77 @@ as_cluster_is_resolved(as_address_iterator* iter, struct sockaddr* addr)
 	return false;
 }
 
+// Room kept for "; and N more" until the last seed is listed.
+#define AS_SEED_FAILURES_TAIL 24
+
+// The init error when no seed connects: each seed with the first error it failed with.
+typedef struct as_seed_failures_s {
+	char message[AS_ERROR_MESSAGE_MAX_SIZE];
+	uint32_t len;
+	uint32_t count;
+	uint32_t added;
+	uint32_t omitted;
+} as_seed_failures;
+
+static void
+as_seed_failures_init(as_seed_failures* f, uint32_t count)
+{
+	int len = snprintf(f->message, sizeof(f->message), "Failed to connect to [%u] host(s): ", count);
+	f->len = len > 0 ? (uint32_t)len : 0;
+	f->count = count;
+	f->added = 0;
+	f->omitted = 0;
+}
+
+// List the next seed, with no message when it is NULL. A seed that does not fit, and every seed
+// after it, is counted in "; and N more". The first seed is cut to fit instead.
+static void
+as_seed_failures_add(as_seed_failures* f, const as_host* host, const char* message)
+{
+	uint32_t index = f->added++;
+
+	if (f->omitted > 0) {
+		f->omitted++;
+		return;
+	}
+
+	char entry[AS_ERROR_MESSAGE_MAX_SIZE];
+	int n = snprintf(entry, sizeof(entry), "%s%s %u%s%s", index > 0 ? "; " : "", host->name,
+		host->port, message ? " " : "", message ? message : "");
+	size_t len = n < 0 ? 0 : ((size_t)n < sizeof(entry) ? (size_t)n : sizeof(entry) - 1);
+	size_t reserve = index + 1 < f->count ? AS_SEED_FAILURES_TAIL : 0;
+	size_t room = sizeof(f->message) - 1 - f->len - reserve;
+
+	if (len > room) {
+		if (index > 0) {
+			f->omitted++;
+			return;
+		}
+		len = room;
+	}
+	memcpy(f->message + f->len, entry, len);
+	f->len += (uint32_t)len;
+	f->message[f->len] = 0;
+}
+
+static const char*
+as_seed_failures_end(as_seed_failures* f)
+{
+	if (f->omitted > 0) {
+		snprintf(f->message + f->len, sizeof(f->message) - f->len, "; and %u more", f->omitted);
+	}
+	return f->message;
+}
+
+// A seed is rejected, not unreachable, when it answers but its own advertised addresses cannot be
+// used: a strict translation miss, or a missing alternate address.
+bool
+as_cluster_is_seed_rejected(as_status status)
+{
+	return status == AEROSPIKE_ERR_TRANSLATION_MISS ||
+		status == AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING;
+}
+
 static as_status
 as_cluster_seed_node(
 	as_cluster* cluster, as_error* err, as_peers* peers, as_seed_snapshot* seeds,
@@ -617,6 +690,9 @@ as_cluster_seed_node(
 		return as_error_set_message(err, AEROSPIKE_ERR_CLIENT, "No seed host to connect to");
 	}
 
+	as_seed_failures failures;
+	as_seed_failures_init(&failures, hosts->size);
+
 	for (uint32_t i = 0; i < hosts->size && node == NULL; i++) {
 		as_host* seed = as_vector_get((as_vector*)hosts, i);
 
@@ -627,6 +703,7 @@ as_cluster_seed_node(
 		host.port = seed->port;
 
 		if (as_peers_find_invalid_host(peers, &host)) {
+			as_seed_failures_add(&failures, &host, NULL);
 			continue;
 		}
 
@@ -639,16 +716,19 @@ as_cluster_seed_node(
 			if (enable_warnings) {
 				as_log_warn("Failed to lookup %s %d. %s %s", host.name, host.port, as_error_string(status), error_local.message);
 			}
+			as_seed_failures_add(&failures, &host, error_local.message);
 			continue;
 		}
 
-		struct sockaddr* addr;
 		bool found_node = false;
+		bool listed = false;
+		bool rejected = false;
+		as_error rejection;
 		bool alternate_missing;
+		as_lookup_seed* addresses = as_lookup_seed_start(cluster, &host, &iter);
 
-		while (as_lookup_next(&iter, &addr)) {
-			status = as_lookup_node(cluster, &error_local, &host, addr, true, &node_info,
-				&alternate_missing);
+		while (as_lookup_seed_next(addresses, &error_local, &status, &node_info,
+			&alternate_missing)) {
 			
 			if (status == AEROSPIKE_OK) {
 				node = as_node_create(cluster, &node_info);
@@ -672,6 +752,11 @@ as_cluster_seed_node(
 					conn_status = status;
 					as_node_destroy(node);
 					node = NULL;
+
+					if (! listed) {
+						as_seed_failures_add(&failures, &host, error_local.message);
+						listed = true;
+					}
 					continue;
 				}
 				found_node = true;
@@ -697,22 +782,43 @@ as_cluster_seed_node(
 				break;
 			}
 			else {
-				if (enable_warnings) {
+				bool is_rejection = as_cluster_is_seed_rejected(status);
+
+				if (enable_warnings && ! is_rejection) {
 					as_log_warn("Failed to connect to seed %s %d. %s %s", host.name, host.port, as_error_string(status), error_local.message);
 				}
 				conn_status = status;
+
+				if (is_rejection && ! rejected) {
+					rejection = error_local;
+					rejected = true;
+				}
 
 				if (! has_topology_error &&
 					(alternate_missing || as_peers_is_topology_error(status))) {
 					topology_error = error_local;
 					has_topology_error = true;
 				}
+
+				if (! listed) {
+					as_seed_failures_add(&failures, &host, error_local.message);
+					listed = true;
+				}
 			}
 		}
+		as_lookup_seed_end(addresses);
 		as_lookup_end(&iter);
 
 		if (! found_node) {
 			as_peers_add_invalid_host(peers, &host);
+
+			if (rejected) {
+				as_log_warn("Seed %s %d failed: %s", host.name, host.port, rejection.message);
+			}
+
+			if (! listed) {
+				as_seed_failures_add(&failures, &host, NULL);
+			}
 		}
 	}
 
@@ -733,7 +839,7 @@ as_cluster_seed_node(
 			*err = peers->topology_error;
 			return err->code;
 		}
-		return as_error_set_message(err, conn_status, "Failed to connect");
+		return as_error_set_message(err, conn_status, as_seed_failures_end(&failures));
 	}
 
 	as_node_create_min_connections(node);
@@ -795,8 +901,9 @@ as_cluster_find_nodes_to_remove(as_cluster* cluster, as_peers* peers)
 					as_peers_append_unique_node(&peers->nodes_to_remove, node);
 				}
 			}
-			else {
-				// Node not responding. Remove it.
+			else if (! as_peers_has_move_candidate(node)) {
+				// Node not responding and has no other address of its hostname to move to.
+				// Remove it.
 				as_peers_append_unique_node(&peers->nodes_to_remove, node);
 			}
 		}
@@ -1046,7 +1153,6 @@ as_cluster_destroy_peers(as_peers* peers)
 {
 	as_vector_destroy(&peers->nodes);
 	as_vector_destroy(&peers->nodes_to_remove);
-	as_vector_destroy(&peers->collided);
 
 	as_vector* invalid_hosts = &peers->invalid_hosts;
 	
@@ -1096,7 +1202,6 @@ as_cluster_tend_nodes(as_cluster* cluster, as_error* err, bool is_init)
 	as_vector_inita(&peers.nodes, sizeof(as_node*), 16);
 	as_vector_inita(&peers.nodes_to_remove, sizeof(as_node*), 8);
 	as_vector_inita(&peers.invalid_hosts, sizeof(as_host), 4);
-	as_vector_inita(&peers.collided, sizeof(as_peers_collided), 4);
 	peers.refresh_count = 0;
 	peers.gen_changed = false;
 	peers.view_changed = false;
@@ -1134,11 +1239,11 @@ as_cluster_tend_nodes(as_cluster* cluster, as_error* err, bool is_init)
 
 		nodes = cluster->nodes;
 
-		// Abort cluster init if all peers of the seed are not reachable, or a peer has no
-		// alternate address, and fail_if_not_connected is true. Collisions and translation
-		// misses alone do not fail init.
+		// Abort cluster init if all peers of the seed are not reachable and fail_if_not_connected
+		// is true. A peer that is only missing from the alternate list, a collision and a
+		// translation miss are not invalid hosts: they are logged and retried on the next tend.
 		if (is_init && cluster->fail_if_not_connected && nodes->size == 1 &&
-			(peers.invalid_hosts.size > 0 || peers.alternate_missing)) {
+			peers.invalid_hosts.size > 0) {
 			if (peers.has_topology_error) {
 				*err = peers.topology_error;
 				status = err->code;
@@ -1346,11 +1451,12 @@ as_cluster_tender(void* data)
 
 	while (cluster->valid) {
 		status = as_cluster_tend(cluster, &err, false);
-		
-		if (status != AEROSPIKE_OK) {
+
+		// A rejected seed was already logged in full by as_cluster_seed_node().
+		if (status != AEROSPIKE_OK && ! as_cluster_is_seed_rejected(status)) {
 			as_log_warn("Tend error: %s %s", as_error_string(status), err.message);
 		}
-		
+
 		// Convert tend interval into absolute timeout.
 		cf_clock_current_add(&delta, &abstime);
 		
@@ -1434,7 +1540,13 @@ as_cluster_init(as_cluster* cluster, as_error* err)
 			return status;
 		}
 		else {
-			as_log_warn(err->message);
+			if (as_cluster_is_seed_rejected(status)) {
+				// The rejected seed was already logged in full by as_cluster_seed_node().
+				as_log_warn("Cluster seed(s) failed");
+			}
+			else {
+				as_log_warn("%s", err->message);
+			}
 			as_error_reset(err);
 		}
 	}
@@ -1608,24 +1720,34 @@ as_cluster_force_single_node(as_cluster* cluster, as_error* err)
 	}
 
 	as_node_info node_info;
-	struct sockaddr* addr;
 	as_node* node = NULL;
+	as_error first;
+	as_status first_status = AEROSPIKE_OK;
+	as_lookup_seed* addresses = as_lookup_seed_start(cluster, host, &iter);
 
-	while (as_lookup_next(&iter, &addr)) {
-		as_error_reset(err);
-		status = as_lookup_node(cluster, err, host, addr, true, &node_info, NULL);
+	as_error_reset(err);
 
+	while (as_lookup_seed_next(addresses, err, &status, &node_info, NULL)) {
 		if (status == AEROSPIKE_OK) {
 			node = as_node_create(cluster, &node_info);
 			break;
 		}
+
+		if (first_status == AEROSPIKE_OK) {
+			as_error_copy(&first, err);
+			first_status = status;
+		}
 	}
+	as_lookup_seed_end(addresses);
 	as_lookup_end(&iter);
 	as_seed_snapshot_release(seeds);
 
 	if (! node) {
-		// Return last error.
-		return status;
+		// Return first error.
+		if (first_status != AEROSPIKE_OK) {
+			as_error_copy(err, &first);
+		}
+		return first_status;
 	}
 
 	cluster->n_partitions = 4096;
@@ -1889,9 +2011,11 @@ as_cluster_create(aerospike* as, as_error* err)
 	// registered, configured seeds included.
 	if (config->ip_map && config->ip_map_size > 0) {
 		if (cluster->translator_registered) {
+			char label[AS_DISCOVERY_TRANSLATOR_LABEL_SIZE];
 			as_log_warn("ip_map is ignored while address translator %s is registered, configured "
 				"seeds included. Move the mappings into the translator (for example port-map "
-				"entries) and configure seeds with reachable addresses", cluster->translator.name);
+				"entries) and configure seeds with reachable addresses",
+				as_discovery_translator_label(label, cluster->translator.name));
 		}
 		else {
 			cluster->ip_map = as_vector_create(sizeof(as_addr_map), config->ip_map_size);

@@ -38,14 +38,21 @@ typedef enum as_status_e {
 	AEROSPIKE_ERR_TRANSLATION_MISS = -25,
 
 	/**
-	 * Address translation mapped two nodes to one transport endpoint.
+	 * A peer has no address that another node does not also have, or two nodes answer at one
+	 * transport endpoint.
 	 */
 	AEROSPIKE_ERR_TRANSLATION_COLLISION = -26,
 
 	/**
-	 * The seed provider failed at initialization and no configured seed is left.
+	 * The seed provider failed or returned no hosts at initialization and no configured seed is
+	 * left.
 	 */
 	AEROSPIKE_ERR_SEED_DISCOVERY_FAILED = -27,
+
+	/**
+	 * use_services_alternate is true and a node has no alternate access address.
+	 */
+	AEROSPIKE_ERR_ALTERNATE_ADDRESS_MISSING = -28,
 
 	/**
 	 * There is a conflict between metrics enable/disable and dynamic configuration metrics.
@@ -280,6 +287,10 @@ typedef enum as_status_e {
 	
 	/**
 	 * Operation not allowed at this time.
+	 *
+	 * For example, a server refuses a new Top-K query while it is running its
+	 * limit of Top-K queries. The client does not retry such a query. See
+	 * "Timeouts and Server Limits (Long Queries and Top-K)" in as_query.
 	 */
 	AEROSPIKE_ERR_FAIL_FORBIDDEN = 22,
 
@@ -559,7 +570,11 @@ typedef enum as_status_e {
 	AEROSPIKE_ERR_QUERY_QUEUE_FULL = 211,
 
 	/**
-	 * Secondary index query timed out on server.
+	 * Query timed out on server.
+	 *
+	 * For example, a server stops a long query that has run longer than its
+	 * run-time limit. The client does not retry such a query. See
+	 * "Timeouts and Server Limits (Long Queries and Top-K)" in as_query.
 	 */
 	AEROSPIKE_ERR_QUERY_TIMEOUT = 212,
 

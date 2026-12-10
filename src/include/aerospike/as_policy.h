@@ -461,6 +461,12 @@ typedef struct as_policy_base_s {
 	 * If connect, socket and total timeouts are zero, the actual socket connect timeout
 	 * is hard-coded to 2000ms.
 	 *
+	 * A synchronous clear text connection (including the 2000ms default) must complete its TCP
+	 * connect within this bound before authentication or the command is sent. A connect that does
+	 * not complete is reported as AEROSPIKE_ERR_TIMEOUT and retried according to the retry policy.
+	 * A TLS connect is bounded by connect_timeout when greater than zero, otherwise by
+	 * total_timeout. Async commands use their own timers.
+	 *
 	 * connect_timeout is useful when new connection creation is expensive (ie TLS connections)
 	 * and it's acceptable to allow extra time to create a new connection compared to using an
 	 * existing connection from the pool.
@@ -500,7 +506,8 @@ typedef struct as_policy_base_s {
 	 * transaction-max-ms (default 1000ms) for all commands except queries. For short
 	 * queries (`expected_duration == AS_QUERY_DURATION_SHORT`), the server
 	 * converts zero timeouts to a hard-coded 1000ms. For long queries, there is no
-	 * timeout conversion on the server.
+	 * timeout conversion on the server. See "Timeouts and Server Limits (Long Queries
+	 * and Top-K)" in as_query for how total_timeout and socket_timeout apply to them.
 	 *
 	 * Default for scan/query: 0
 	 *
@@ -1452,6 +1459,9 @@ typedef struct as_policy_query_s {
 	/**
 	 * Expected query duration. The server treats the query in different ways depending on the expected duration.
 	 * This field is ignored for aggregation queries, background queries and server versions &lt; 6.0.
+	 *
+	 * For the timeouts and server limits that apply to long queries, see
+	 * "Timeouts and Server Limits (Long Queries and Top-K)" in as_query.
 	 *
 	 * Default: AS_QUERY_DURATION_LONG
 	 */

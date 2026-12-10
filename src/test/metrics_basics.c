@@ -23,6 +23,7 @@
 #include <aerospike/aerospike_scan.h>
 #include <aerospike/as_atomic.h>
 #include <aerospike/as_cluster.h>
+#include <aerospike/as_command.h>
 #include <aerospike/as_config.h>
 #include <aerospike/as_config_file.h>
 #include <aerospike/as_error.h>
@@ -2664,9 +2665,6 @@ TEST(metrics_async_batch_cluster_latency, "an async batch records one cluster la
 	assert_true(after.batch_latency == before.batch_latency + 1);
 	assert_true(after.namespace_batch_latency > before.namespace_batch_latency);
 }
-
-// Defined in aerospike_batch.c.
-uint64_t as_batch_ns_bytes_share(uint64_t total, uint64_t cumulative, uint64_t sum);
 
 TEST(metrics_batch_ns_bytes_share, "the byte shares of a mixed namespace batch add up to the total without overflow")
 {

@@ -17,15 +17,18 @@
 
 #include <aerospike/aerospike.h>
 #include <aerospike/aerospike_batch.h>
+#include <aerospike/aerospike_info.h>
 #include <aerospike/aerospike_key.h>
 #include <aerospike/aerospike_query.h>
 #include <aerospike/aerospike_scan.h>
 #include <aerospike/as_atomic.h>
 #include <aerospike/as_cluster.h>
+#include <aerospike/as_command.h>
 #include <aerospike/as_config.h>
 #include <aerospike/as_config_file.h>
 #include <aerospike/as_error.h>
 #include <aerospike/as_event.h>
+#include <aerospike/as_info.h>
 #include <aerospike/as_key.h>
 #include <aerospike/as_metrics.h>
 #include <aerospike/as_metrics_internal.h>
@@ -64,7 +67,11 @@ typedef struct metrics_test_exporter_s {
 	as_metrics_exporter base;
 	uint32_t calls;
 	uint32_t enabled_calls;
-	bool fail;
+	// Calls whose snapshot had nodes_departed entries, by export result.
+	uint32_t departed_ok_calls;
+	uint32_t departed_failed_calls;
+	// uint8_t for as_load_uint8() and as_store_uint8(), which every platform has.
+	uint8_t fail;
 	bool last_operational;
 	uint64_t last_mem;
 	uint64_t last_write_latency;
@@ -147,8 +154,17 @@ metrics_test_export(
 		self->last_write_latency = metrics_write_latency_total(metrics_snapshot);
 	}
 
-	if (self->fail) {
+	bool has_departed = metrics_snapshot && metrics_snapshot->nodes_departed_count > 0;
+
+	if (as_load_uint8(&self->fail)) {
+		if (has_departed) {
+			as_incr_uint32(&self->departed_failed_calls);
+		}
 		return as_error_set_message(err, AEROSPIKE_ERR_CLIENT, "metrics test exporter failed");
+	}
+
+	if (has_departed) {
+		as_incr_uint32(&self->departed_ok_calls);
 	}
 	return AEROSPIKE_OK;
 }
@@ -503,96 +519,6 @@ metrics_file_line_has_memory(const char* line)
 	return *p >= '1' && *p <= '9';
 }
 
-// Skip one integer field and the comma after it. Returns NULL when the field is missing.
-static const char*
-metrics_skip_integer_field(const char* p)
-{
-	if (*p < '0' || *p > '9') {
-		return NULL;
-	}
-
-	while (*p >= '0' && *p <= '9') {
-		p++;
-	}
-
-	if (*p != ',') {
-		return NULL;
-	}
-	return p + 1;
-}
-
-// header(3) cluster fields after the label list are
-// cpu,mem,invalidNodeCount,commandCount,blockingCount,deferredCount,backgroundCount.
-static bool
-metrics_parse_usage_counts(const char* line, uint64_t* blocking, uint64_t* deferred, uint64_t* background)
-{
-	const char* cluster = strstr(line, " cluster[");
-
-	if (!cluster) {
-		return false;
-	}
-
-	const char* open = strchr(cluster, '[');
-
-	if (!open) {
-		return false;
-	}
-
-	// The next bracket is the label list. The usage columns follow it.
-	open = strchr(open + 1, '[');
-
-	if (!open) {
-		return false;
-	}
-
-	int depth = 0;
-	const char* p = open;
-
-	for (; *p; p++) {
-		if (*p == '[') {
-			depth++;
-		}
-		else if (*p == ']') {
-			depth--;
-
-			if (depth == 0) {
-				break;
-			}
-		}
-	}
-
-	if (*p != ']' || p[1] != ',') {
-		return false;
-	}
-
-	p += 2;
-
-	// cpu, mem, invalidNodeCount, commandCount.
-	for (int field = 0; field < 4; field++) {
-		p = metrics_skip_integer_field(p);
-
-		if (!p) {
-			return false;
-		}
-	}
-
-	unsigned long long blocking_value = 0;
-	unsigned long long deferred_value = 0;
-	unsigned long long background_value = 0;
-	int consumed = 0;
-	int parsed = sscanf(p, "%llu,%llu,%llu,%n",
-		&blocking_value, &deferred_value, &background_value, &consumed);
-
-	if (parsed != 3 || consumed <= 0) {
-		return false;
-	}
-
-	*blocking = (uint64_t)blocking_value;
-	*deferred = (uint64_t)deferred_value;
-	*background = (uint64_t)background_value;
-	return true;
-}
-
 static void
 metrics_remove_dir(const char* dir)
 {
@@ -658,6 +584,36 @@ metrics_identity_ok(const as_metrics_snapshot* metrics_snapshot)
 
 	// On-demand snapshots do not attach nodes removed since the last periodic export.
 	return metrics_snapshot->nodes_departed_count == 0 && metrics_snapshot->nodes_departed == NULL;
+}
+
+// Each recorded sample is at least one unit because elapsed time rounds up, so the
+// sum is zero without samples and at least the number of samples otherwise.
+static bool
+metrics_latency_sum_ok(const as_metrics_latency_snapshot* latency_snapshot)
+{
+	uint64_t total = 0;
+
+	for (uint8_t k = 0; k < latency_snapshot->bucket_count; k++) {
+		total += latency_snapshot->buckets[k];
+	}
+
+	if (total == 0) {
+		return latency_snapshot->sum == 0;
+	}
+	return latency_snapshot->sum >= total;
+}
+
+static const as_metrics_node_snapshot*
+metrics_find_node(const as_metrics_snapshot* metrics_snapshot, const char* name)
+{
+	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
+		const as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
+
+		if (strcmp(node_snapshot->name, name) == 0) {
+			return node_snapshot;
+		}
+	}
+	return NULL;
 }
 
 static bool
@@ -814,13 +770,12 @@ metrics_test_namespace_ok(const as_metrics_snapshot* metrics_snapshot, uint8_t b
 	return true;
 }
 
-// header(3) keeps camelCase names. syncConn/asyncConn are not arrays, and
-// latency has no unit. blockingCount, deferredCount, and backgroundCount
-// follow commandCount. See as_metrics_file_exporter.
+// header(2) keeps camelCase names. syncConn/asyncConn are not arrays, and
+// latency has no unit. Usage counters are not written. See as_metrics_file_exporter.
 static bool
 metrics_header_ok(const char* header, const char* latency_token)
 {
-	if (!strstr(header, " header(3) ")) {
+	if (!strstr(header, " header(2) ")) {
 		return false;
 	}
 
@@ -829,7 +784,7 @@ metrics_header_ok(const char* header, const char* latency_token)
 		"clientVersion",
 		"appId",
 		"invalidNodeCount",
-		"commandCount,blockingCount,deferredCount,backgroundCount,retryCount",
+		"commandCount,retryCount",
 		"delayQueueTimeoutCount",
 		"eventloop",
 		"processSize",
@@ -856,7 +811,8 @@ metrics_header_ok(const char* header, const char* latency_token)
 		"bytes_in",
 		"bytes_out",
 		"eventLoop",
-		"header(2)",
+		"header(3)",
+		"blockingCount",
 		"syncConn[]",
 		"asyncConn[]",
 		"milliseconds",
@@ -871,6 +827,38 @@ metrics_header_ok(const char* header, const char* latency_token)
 		}
 	}
 	return true;
+}
+
+// Count the top-level fields of a cluster line. Nested lists such as label[],
+// eventloop[], and node[] count as one field each, matching the header's
+// cluster[...] list.
+static uint32_t
+metrics_cluster_field_count(const char* line)
+{
+	const char* cluster = strstr(line, " cluster[");
+
+	if (!cluster) {
+		return 0;
+	}
+
+	uint32_t count = 1;
+	int depth = 0;
+
+	for (const char* p = cluster + strlen(" cluster["); *p; p++) {
+		if (*p == '[') {
+			depth++;
+		}
+		else if (*p == ']') {
+			if (depth == 0) {
+				return count;
+			}
+			depth--;
+		}
+		else if (*p == ',' && depth == 0) {
+			count++;
+		}
+	}
+	return 0;
 }
 
 static bool
@@ -1107,6 +1095,183 @@ TEST(metrics_operational_namespace_latency, "operational metrics copy namespace 
 
 	metrics_disable();
 	as_metrics_policy_destroy(&policy);
+}
+
+TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	assert_int_eq(metrics_put(&err, "metrics-sum-1"), AEROSPIKE_OK);
+	assert_int_eq(metrics_put(&err, "metrics-sum-2"), AEROSPIKE_OK);
+
+	as_metrics_snapshot* metrics_snapshot = NULL;
+	assert_int_eq(aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot), AEROSPIKE_OK);
+	metrics_disable();
+
+	const as_metrics_latency_snapshot* command_write =
+		&metrics_snapshot->command_latencies[AS_LATENCY_TYPE_WRITE];
+	bool command_ok = metrics_latency_sum_ok(command_write) && command_write->sum >= 2;
+	bool namespace_ok = true;
+	uint64_t namespace_write_sum = 0;
+
+	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
+		const as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
+
+		for (uint32_t j = 0; j < node_snapshot->namespace_count; j++) {
+			const as_metrics_namespace_snapshot* ns = &node_snapshot->namespaces[j];
+
+			for (uint8_t k = 0; k < AS_LATENCY_TYPE_MAX; k++) {
+				namespace_ok = namespace_ok && metrics_latency_sum_ok(&ns->latencies[k]);
+			}
+			namespace_write_sum += ns->latencies[AS_LATENCY_TYPE_WRITE].sum;
+		}
+	}
+	as_metrics_snapshot_destroy(metrics_snapshot);
+	as_metrics_policy_destroy(&policy);
+
+	assert_true(command_ok);
+	assert_true(namespace_ok);
+	assert_true(namespace_write_sum >= 2);
+}
+
+TEST(metrics_rejoin_leaves_nodes_departed, "a node that rejoins before export leaves nodes_departed and keeps its counters")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	as_cluster* cluster = as->cluster;
+	as_node* node = as_node_get_random(cluster);
+	assert_not_null(node);
+
+	// This simulates only the metrics side of a node leaving and rejoining, so
+	// the node stays in cluster->nodes throughout.
+	// A failed assert returns early, so the asserts run after the cleanup
+	// below. Otherwise metrics_prior stays on a live node and skews later tests.
+	pthread_mutex_lock(&cluster->metrics_lock);
+	as_status close_status = as_metrics_runtime_node_close(&err, cluster, node);
+	pthread_mutex_unlock(&cluster->metrics_lock);
+
+	as_metrics_snapshot* departed_snapshot = NULL;
+	as_status departed_status = aerospike_get_metrics_snapshot(as, &err, &departed_snapshot);
+	uint32_t departed_count = 0;
+	uint32_t departed_opened = 0;
+
+	if (departed_status == AEROSPIKE_OK) {
+		departed_count = departed_snapshot->nodes_departed_count;
+
+		if (departed_count == 1) {
+			departed_opened = departed_snapshot->nodes_departed[0]->sync.opened;
+		}
+		as_metrics_snapshot_destroy(departed_snapshot);
+	}
+
+	pthread_mutex_lock(&cluster->metrics_lock);
+	as_metrics_departed_move_to_prior(cluster, node);
+	uint32_t prior_opened = 0;
+
+	if (node->metrics_prior) {
+		prior_opened = node->metrics_prior->sync.opened;
+	}
+	pthread_mutex_unlock(&cluster->metrics_lock);
+
+	as_metrics_snapshot* rejoin_snapshot = NULL;
+	as_status rejoin_status = aerospike_get_metrics_snapshot(as, &err, &rejoin_snapshot);
+	uint32_t rejoin_departed_count = 0;
+	bool rejoined_found = false;
+
+	if (rejoin_status == AEROSPIKE_OK) {
+		rejoin_departed_count = rejoin_snapshot->nodes_departed_count;
+		rejoined_found = metrics_find_node(rejoin_snapshot, node->name) != NULL;
+		as_metrics_snapshot_destroy(rejoin_snapshot);
+	}
+
+	// The live node in this test never left, so drop the prior stint before
+	// other tests read its counters.
+	pthread_mutex_lock(&cluster->metrics_lock);
+	as_metrics_node_snapshot_destroy(node->metrics_prior);
+	node->metrics_prior = NULL;
+	pthread_mutex_unlock(&cluster->metrics_lock);
+	as_node_release(node);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(close_status, AEROSPIKE_OK);
+	assert_int_eq(departed_status, AEROSPIKE_OK);
+	assert_int_eq(departed_count, 1);
+	assert_true(departed_opened > 0);
+	assert_int_eq(prior_opened, departed_opened);
+	assert_int_eq(rejoin_status, AEROSPIKE_OK);
+	assert_int_eq(rejoin_departed_count, 0);
+	assert_true(rejoined_found);
+}
+
+// Wait up to 5 seconds for counter to reach min.
+static bool
+metrics_wait_count(uint32_t* counter, uint32_t min)
+{
+	for (uint32_t i = 0; i < 500; i++) {
+		if (as_load_uint32(counter) >= min) {
+			return true;
+		}
+		as_sleep(10);
+	}
+	return false;
+}
+
+TEST(metrics_departed_per_exporter, "a failing exporter still gets a departed node once its export succeeds")
+{
+	metrics_test_exporter* failing = metrics_exporter_new(true);
+	metrics_test_exporter* healthy = metrics_exporter_new(false);
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	strcpy(policy.export_interval, "50ms");
+	as_metrics_policy_add_exporter(&policy, &failing->base);
+	as_metrics_policy_add_exporter(&policy, &healthy->base);
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	as_cluster* cluster = as->cluster;
+	as_node* node = as_node_get_random(cluster);
+	assert_not_null(node);
+
+	// This simulates only the metrics side of a node leaving. See
+	// metrics_rejoin_leaves_nodes_departed.
+	pthread_mutex_lock(&cluster->metrics_lock);
+	as_status close_status = as_metrics_runtime_node_close(&err, cluster, node);
+	pthread_mutex_unlock(&cluster->metrics_lock);
+	as_node_release(node);
+
+	// The healthy export drains only its own copy, so the failing exporter keeps
+	// getting the departed node until one of its exports succeeds.
+	bool failing_saw = metrics_wait_count(&failing->departed_failed_calls, 1);
+	bool healthy_saw = metrics_wait_count(&healthy->departed_ok_calls, 1);
+	as_store_uint8(&failing->fail, 0);
+	bool failing_recovered = metrics_wait_count(&failing->departed_ok_calls, 1);
+
+	// Disable joins the metrics thread, so these counts are stable.
+	metrics_disable();
+	uint32_t failing_ok = as_load_uint32(&failing->departed_ok_calls);
+	uint32_t healthy_ok = as_load_uint32(&healthy->departed_ok_calls);
+	as_metrics_policy_destroy(&policy);
+	cf_free(failing);
+	cf_free(healthy);
+
+	assert_int_eq(close_status, AEROSPIKE_OK);
+	assert_true(failing_saw);
+	assert_true(healthy_saw);
+	assert_true(failing_recovered);
+	assert_int_eq(failing_ok, 1);
+	assert_int_eq(healthy_ok, 1);
 }
 
 TEST(metrics_disable_exports_operational_latencies, "disable exports the final namespace latencies")
@@ -1551,46 +1716,7 @@ TEST(metrics_file_writes_node_conn_latency, "the file writes node connection lat
 	as_metrics_policy_destroy(&policy);
 }
 
-TEST(metrics_file_keeps_usage_columns_when_usage_off, "header(3) keeps the usage columns when usage is off")
-{
-	char dir[256];
-	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
-
-	as_metrics_policy policy;
-	as_metrics_policy_init(&policy);
-	policy.interval = 3600;
-	as_metrics_policy_set_report_dir(&policy, dir);
-
-	as_error err;
-	as_status status = metrics_enable(&policy, &err);
-	as_status put_status = AEROSPIKE_ERR_CLIENT;
-
-	if (status == AEROSPIKE_OK) {
-		put_status = metrics_put(&err, "metrics-file-usage-off");
-	}
-
-	as_status disable_status = aerospike_disable_metrics(as, &err);
-	char header[2048];
-	char line[65536];
-	bool header_ok = metrics_read_header(dir, header, sizeof(header)) &&
-		metrics_header_ok(header, "latency(7,1)");
-	uint64_t blocking = 0;
-	uint64_t deferred = 0;
-	uint64_t background = 0;
-	bool line_ok = metrics_read_cluster_line(dir, line, sizeof(line)) &&
-		metrics_parse_usage_counts(line, &blocking, &deferred, &background);
-	metrics_remove_dir(dir);
-
-	assert_int_eq(status, AEROSPIKE_OK);
-	assert_int_eq(put_status, AEROSPIKE_OK);
-	assert_int_eq(disable_status, AEROSPIKE_OK);
-	assert_false(policy.usage_enabled);
-	assert_true(header_ok);
-	assert_true(line_ok);
-	as_metrics_policy_destroy(&policy);
-}
-
-TEST(metrics_file_writes_feature_api_when_usage_on, "the cluster line writes usage counts after commandCount")
+TEST(metrics_file_omits_usage_columns, "the header(2) file does not write usage counters when usage is on")
 {
 	char dir[256];
 	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
@@ -1609,50 +1735,23 @@ TEST(metrics_file_writes_feature_api_when_usage_on, "the cluster line writes usa
 		put_status = metrics_put(&err, "metrics-file-usage-on");
 	}
 
-	as_metrics_snapshot* metrics_snapshot = NULL;
-	as_status snapshot_status = AEROSPIKE_ERR_CLIENT;
-
-	if (status == AEROSPIKE_OK && put_status == AEROSPIKE_OK) {
-		snapshot_status = aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot);
-	}
-
 	as_status disable_status = aerospike_disable_metrics(as, &err);
 	char header[2048];
 	char line[65536];
 	bool header_ok = metrics_read_header(dir, header, sizeof(header)) &&
 		metrics_header_ok(header, "latency(7,1)");
-
-	uint64_t blocking = 0;
-	uint64_t deferred = 0;
-	uint64_t background = 0;
-	bool line_ok = metrics_read_cluster_line(dir, line, sizeof(line)) &&
-		metrics_parse_usage_counts(line, &blocking, &deferred, &background);
-	bool snapshot_present = metrics_snapshot != NULL;
-	bool usage_metrics_enabled = false;
-	bool counts_match = false;
-
-	// Save these before the snapshot is destroyed. The asserts run after cleanup.
-	if (snapshot_present) {
-		usage_metrics_enabled = metrics_snapshot->usage_metrics_enabled;
-		counts_match = line_ok &&
-			blocking == metrics_snapshot->api_blocking &&
-			deferred == metrics_snapshot->api_deferred &&
-			background == metrics_snapshot->api_background &&
-			blocking > 0;
-	}
-
-	as_metrics_snapshot_destroy(metrics_snapshot);
+	bool line_ok = metrics_read_cluster_line(dir, line, sizeof(line));
 	metrics_remove_dir(dir);
 
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_int_eq(put_status, AEROSPIKE_OK);
-	assert_int_eq(snapshot_status, AEROSPIKE_OK);
 	assert_int_eq(disable_status, AEROSPIKE_OK);
-	assert_true(snapshot_present);
-	assert_true(usage_metrics_enabled);
 	assert_true(header_ok);
 	assert_true(line_ok);
-	assert_true(counts_match);
+	// header(2) cluster[name,clientType,clientVersion,appId,label[],cpu,mem,
+	// invalidNodeCount,commandCount,retryCount,delayQueueTimeoutCount,
+	// eventloop[],node[]]. The usage counters would add three more.
+	assert_int_eq(metrics_cluster_field_count(line), 13);
 	as_metrics_policy_destroy(&policy);
 }
 
@@ -2264,6 +2363,10 @@ typedef struct metrics_command_counts_s {
 	uint64_t commands;
 	uint64_t batch_latency;
 	uint64_t read_latency;
+	uint64_t query_latency;
+	// Namespace latency on the "test" namespace.
+	uint64_t namespace_batch_latency;
+	uint64_t namespace_query_latency;
 } metrics_command_counts;
 
 static bool
@@ -2279,7 +2382,34 @@ metrics_read_command_counts(metrics_command_counts* counts)
 	counts->commands = metrics_snapshot->command_count;
 	counts->batch_latency = metrics_command_latency_total(metrics_snapshot, AS_LATENCY_TYPE_BATCH);
 	counts->read_latency = metrics_command_latency_total(metrics_snapshot, AS_LATENCY_TYPE_READ);
+	counts->query_latency = metrics_command_latency_total(metrics_snapshot, AS_LATENCY_TYPE_QUERY);
+	counts->namespace_batch_latency = metrics_namespace_latency_total(metrics_snapshot,
+		AS_LATENCY_TYPE_BATCH);
+	counts->namespace_query_latency = metrics_namespace_latency_total(metrics_snapshot,
+		AS_LATENCY_TYPE_QUERY);
 	as_metrics_snapshot_destroy(metrics_snapshot);
+	return true;
+}
+
+// A user call draws the sampler once. A sampled call records one cluster
+// latency sample and its node commands record namespace latency. An unsampled
+// call records neither.
+static bool
+metrics_query_sample_consistent(const metrics_command_counts* before, const metrics_command_counts* after)
+{
+	uint64_t commands = after->commands - before->commands;
+	uint64_t cluster_latency = after->query_latency - before->query_latency;
+	uint64_t namespace_latency = after->namespace_query_latency - before->namespace_query_latency;
+
+	if (commands == 0) {
+		return cluster_latency == 0 && namespace_latency == 0;
+	}
+	return commands == 1 && cluster_latency == 1 && namespace_latency >= 1;
+}
+
+static bool
+metrics_scan_callback(const as_val* val, void* udata)
+{
 	return true;
 }
 
@@ -2407,6 +2537,752 @@ TEST(metrics_async_batch_single_key, "an async single-key batch counts once as a
 	assert_true(after_get.commands == after_batch.commands + 1);
 	assert_true(after_get.batch_latency == after_batch.batch_latency);
 	assert_true(after_get.read_latency == after_batch.read_latency + 1);
+}
+
+#define METRICS_BATCH_KEYS 64
+
+static void
+metrics_batch_reserve_reads(as_batch_records* records)
+{
+	for (int64_t i = 0; i < METRICS_BATCH_KEYS; i++) {
+		as_batch_read_record* record = as_batch_read_reserve(records);
+		as_key_init_int64(&record->key, "test", "metrics", i);
+		record->read_all_bins = true;
+	}
+}
+
+TEST(metrics_batch_cluster_latency, "a batch records one cluster latency and namespace latency on its namespace")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	metrics_command_counts before;
+	assert_true(metrics_read_command_counts(&before));
+
+	// Each node gets a sub-batch of more than one key.
+	as_batch_records records;
+	as_batch_records_inita(&records, METRICS_BATCH_KEYS);
+	metrics_batch_reserve_reads(&records);
+	as_status batch_status = aerospike_batch_read(as, &err, NULL, &records);
+	as_batch_records_destroy(&records);
+
+	metrics_command_counts after;
+	bool counts_ok = metrics_read_command_counts(&after);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(batch_status, AEROSPIKE_OK);
+	assert_true(counts_ok);
+	assert_true(after.commands == before.commands + 1);
+	assert_true(after.batch_latency == before.batch_latency + 1);
+	assert_true(after.namespace_batch_latency > before.namespace_batch_latency);
+}
+
+TEST(metrics_async_batch_cluster_latency, "an async batch records one cluster latency and namespace latency on its namespace")
+{
+	if (as_event_loop_size == 0) {
+		info("Skip because no event loops are running");
+		return;
+	}
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	metrics_command_counts before;
+	assert_true(metrics_read_command_counts(&before));
+
+	as_monitor monitor;
+	as_monitor_init(&monitor);
+
+	// The listener destroys records.
+	as_batch_records* records = as_batch_records_create(METRICS_BATCH_KEYS);
+	metrics_batch_reserve_reads(records);
+	as_monitor_begin(&monitor);
+	as_status batch_status = aerospike_batch_read_async(as, &err, NULL, records, metrics_async_batch_listener,
+		&monitor, NULL);
+
+	if (batch_status == AEROSPIKE_OK) {
+		as_monitor_wait(&monitor);
+	}
+	as_monitor_destroy(&monitor);
+
+	metrics_command_counts after;
+	bool counts_ok = metrics_read_command_counts(&after);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(batch_status, AEROSPIKE_OK);
+	assert_true(counts_ok);
+	assert_true(after.commands == before.commands + 1);
+	assert_true(after.batch_latency == before.batch_latency + 1);
+	assert_true(after.namespace_batch_latency > before.namespace_batch_latency);
+}
+
+TEST(metrics_batch_ns_bytes_prorate, "the prorated bytes of a mixed namespace batch add up to the total without overflow")
+{
+	// A 3 to 7 split of 1000 bytes.
+	assert_true(as_batch_ns_bytes_prorate(1000, 3, 10) == 300);
+	assert_true(as_batch_ns_bytes_prorate(1000, 10, 10) == 1000);
+
+	// Three equal rows share 10 bytes as 3, 3, and 4.
+	assert_true(as_batch_ns_bytes_prorate(10, 1, 3) == 3);
+	assert_true(as_batch_ns_bytes_prorate(10, 2, 3) == 6);
+	assert_true(as_batch_ns_bytes_prorate(10, 3, 3) == 10);
+
+	// Compression makes the total smaller than the sum of the rows.
+	assert_true(as_batch_ns_bytes_prorate(5, 100, 200) == 2);
+	assert_true(as_batch_ns_bytes_prorate(5, 200, 200) == 5);
+
+	// A total or a product beyond 32 bits does not overflow.
+	assert_true(as_batch_ns_bytes_prorate(UINT64_C(1) << 40, UINT64_C(1) << 19, UINT64_C(1) << 20) ==
+		UINT64_C(1) << 39);
+	assert_true(as_batch_ns_bytes_prorate(UINT64_MAX, 1, 1) == UINT64_MAX);
+	assert_true(as_batch_ns_bytes_prorate(0, 5, 10) == 0);
+}
+
+// Copy the name of a namespace other than "test" into name. Return false if the server has none.
+static bool
+metrics_other_namespace(char* name, size_t size)
+{
+	as_error err;
+	char* response = NULL;
+
+	if (aerospike_info_any(as, &err, NULL, "namespaces", &response) != AEROSPIKE_OK) {
+		return false;
+	}
+
+	char* begin = NULL;
+	bool found = false;
+
+	if (as_info_parse_single_response(response, &begin) == AEROSPIKE_OK) {
+		size_t test_len = strlen("test");
+
+		// The names are separated by semicolons.
+		for (const char* item = begin; *item; ) {
+			size_t len = strcspn(item, ";\n");
+
+			if (len > 0 && len < size && (len != test_len || strncmp(item, "test", len) != 0)) {
+				memcpy(name, item, len);
+				name[len] = '\0';
+				found = true;
+				break;
+			}
+
+			item += len;
+
+			if (*item) {
+				item++;
+			}
+		}
+	}
+	cf_free(response);
+	return found;
+}
+
+static as_status
+metrics_put_in_namespace(as_error* err, const char* ns, int64_t key_value)
+{
+	as_key key;
+	as_key_init_int64(&key, ns, "metrics", key_value);
+
+	as_record rec;
+	as_record_init(&rec, 1);
+	as_record_set_int64(&rec, "v", 1);
+
+	as_status status = aerospike_key_put(as, err, NULL, &key, &rec);
+	as_record_destroy(&rec);
+	as_key_destroy(&key);
+	return status;
+}
+
+#define METRICS_MIXED_KEYS 32
+
+// Alternate keys of the "test" namespace and another namespace, so every node sub-batch
+// has keys from both namespaces.
+static void
+metrics_batch_reserve_mixed_reads(as_batch_records* records, const char* other_ns)
+{
+	for (int64_t i = 0; i < METRICS_MIXED_KEYS; i++) {
+		as_batch_read_record* record = as_batch_read_reserve(records);
+		as_key_init_int64(&record->key, "test", "metrics", i);
+		record->read_all_bins = true;
+
+		record = as_batch_read_reserve(records);
+		as_key_init_int64(&record->key, other_ns, "metrics", i);
+		record->read_all_bins = true;
+	}
+}
+
+static as_status
+metrics_put_mixed(as_error* err, const char* other_ns)
+{
+	for (int64_t i = 0; i < METRICS_MIXED_KEYS; i++) {
+		as_status status = metrics_put_in_namespace(err, "test", i);
+
+		if (status != AEROSPIKE_OK) {
+			return status;
+		}
+
+		status = metrics_put_in_namespace(err, other_ns, i);
+
+		if (status != AEROSPIKE_OK) {
+			return status;
+		}
+	}
+	return AEROSPIKE_OK;
+}
+
+typedef struct metrics_namespace_bytes_s {
+	uint64_t bytes_in;
+	uint64_t bytes_out;
+} metrics_namespace_bytes;
+
+typedef struct metrics_mixed_bytes_s {
+	metrics_namespace_bytes test;
+	metrics_namespace_bytes other;
+} metrics_mixed_bytes;
+
+static void
+metrics_add_namespace_bytes(
+	const as_metrics_snapshot* metrics_snapshot, const char* ns, metrics_namespace_bytes* bytes
+	)
+{
+	bytes->bytes_in = 0;
+	bytes->bytes_out = 0;
+
+	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
+		as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
+
+		for (uint32_t j = 0; j < node_snapshot->namespace_count; j++) {
+			as_metrics_namespace_snapshot* namespace_snapshot = &node_snapshot->namespaces[j];
+
+			if (!namespace_snapshot->name || strcmp(namespace_snapshot->name, ns) != 0) {
+				continue;
+			}
+
+			bytes->bytes_in += namespace_snapshot->bytes_in;
+			bytes->bytes_out += namespace_snapshot->bytes_out;
+		}
+	}
+}
+
+static bool
+metrics_read_mixed_bytes(const char* other_ns, metrics_mixed_bytes* bytes)
+{
+	as_error err;
+	as_metrics_snapshot* metrics_snapshot = NULL;
+
+	if (aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot) != AEROSPIKE_OK) {
+		return false;
+	}
+
+	metrics_add_namespace_bytes(metrics_snapshot, "test", &bytes->test);
+	metrics_add_namespace_bytes(metrics_snapshot, other_ns, &bytes->other);
+	as_metrics_snapshot_destroy(metrics_snapshot);
+	return true;
+}
+
+// Each namespace of the batch gets request and response bytes. Before the split, a mixed
+// namespace sub-batch recorded all of them under the empty namespace. That namespace is not
+// checked, because the tend thread's info requests also record bytes under it.
+static bool
+metrics_mixed_bytes_split(const metrics_mixed_bytes* before, const metrics_mixed_bytes* after)
+{
+	return after->test.bytes_out > before->test.bytes_out &&
+		after->test.bytes_in > before->test.bytes_in &&
+		after->other.bytes_out > before->other.bytes_out &&
+		after->other.bytes_in > before->other.bytes_in;
+}
+
+TEST(metrics_batch_mixed_namespace_bytes, "a batch across two namespaces records request and response bytes on each namespace")
+{
+	char other_ns[AS_NAMESPACE_MAX_SIZE];
+
+	if (! metrics_other_namespace(other_ns, sizeof(other_ns))) {
+		info("Skip because the server has only one namespace");
+		return;
+	}
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	assert_int_eq(metrics_put_mixed(&err, other_ns), AEROSPIKE_OK);
+
+	metrics_mixed_bytes before;
+	assert_true(metrics_read_mixed_bytes(other_ns, &before));
+
+	as_batch_records records;
+	as_batch_records_inita(&records, METRICS_MIXED_KEYS * 2);
+	metrics_batch_reserve_mixed_reads(&records, other_ns);
+	as_status batch_status = aerospike_batch_read(as, &err, NULL, &records);
+	as_batch_records_destroy(&records);
+
+	metrics_mixed_bytes after;
+	bool bytes_ok = metrics_read_mixed_bytes(other_ns, &after);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(batch_status, AEROSPIKE_OK);
+	assert_true(bytes_ok);
+	assert_true(metrics_mixed_bytes_split(&before, &after));
+}
+
+TEST(metrics_async_batch_mixed_namespace_bytes, "an async batch across two namespaces records request and response bytes on each namespace")
+{
+	if (as_event_loop_size == 0) {
+		info("Skip because no event loops are running");
+		return;
+	}
+
+	char other_ns[AS_NAMESPACE_MAX_SIZE];
+
+	if (! metrics_other_namespace(other_ns, sizeof(other_ns))) {
+		info("Skip because the server has only one namespace");
+		return;
+	}
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	assert_int_eq(metrics_put_mixed(&err, other_ns), AEROSPIKE_OK);
+
+	metrics_mixed_bytes before;
+	assert_true(metrics_read_mixed_bytes(other_ns, &before));
+
+	as_monitor monitor;
+	as_monitor_init(&monitor);
+
+	// The listener destroys records.
+	as_batch_records* records = as_batch_records_create(METRICS_MIXED_KEYS * 2);
+	metrics_batch_reserve_mixed_reads(records, other_ns);
+	as_monitor_begin(&monitor);
+	as_status batch_status = aerospike_batch_read_async(as, &err, NULL, records, metrics_async_batch_listener,
+		&monitor, NULL);
+
+	if (batch_status == AEROSPIKE_OK) {
+		as_monitor_wait(&monitor);
+	}
+	as_monitor_destroy(&monitor);
+
+	metrics_mixed_bytes after;
+	bool bytes_ok = metrics_read_mixed_bytes(other_ns, &after);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(batch_status, AEROSPIKE_OK);
+	assert_true(bytes_ok);
+	assert_true(metrics_mixed_bytes_split(&before, &after));
+}
+
+static bool
+metrics_batch_exists_callback(const as_batch_result* results, uint32_t n, void* udata)
+{
+	return true;
+}
+
+// A key batch sizes and parses its rows separately from a record batch.
+TEST(metrics_batch_keys_mixed_namespace_bytes, "a key batch across two namespaces records request and response bytes on each namespace")
+{
+	char other_ns[AS_NAMESPACE_MAX_SIZE];
+
+	if (! metrics_other_namespace(other_ns, sizeof(other_ns))) {
+		info("Skip because the server has only one namespace");
+		return;
+	}
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	assert_int_eq(metrics_put_mixed(&err, other_ns), AEROSPIKE_OK);
+
+	metrics_mixed_bytes before;
+	assert_true(metrics_read_mixed_bytes(other_ns, &before));
+
+	as_batch batch;
+	as_batch_inita(&batch, METRICS_MIXED_KEYS * 2);
+
+	for (uint32_t i = 0; i < METRICS_MIXED_KEYS; i++) {
+		as_key_init_int64(as_batch_keyat(&batch, i * 2), "test", "metrics", i);
+		as_key_init_int64(as_batch_keyat(&batch, i * 2 + 1), other_ns, "metrics", i);
+	}
+
+	as_status batch_status = aerospike_batch_exists(as, &err, NULL, &batch, metrics_batch_exists_callback, NULL);
+	as_batch_destroy(&batch);
+
+	metrics_mixed_bytes after;
+	bool bytes_ok = metrics_read_mixed_bytes(other_ns, &after);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(batch_status, AEROSPIKE_OK);
+	assert_true(bytes_ok);
+	assert_true(metrics_mixed_bytes_split(&before, &after));
+}
+
+#define METRICS_SAMPLER_CALLS 8
+
+TEST(metrics_scan_query_sample_once, "scan and query node commands reuse the user-call sampler decision")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+	// About half of the calls are sampled.
+	policy.sampler_range = 2;
+	policy.sampler_threshold = 1;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	as_policy_scan scan_policy;
+	as_policy_scan_init(&scan_policy);
+	scan_policy.max_records = 1;
+
+	as_scan scan;
+	as_scan_init(&scan, "test", "metrics");
+
+	as_policy_query query_policy;
+	as_policy_query_init(&query_policy);
+
+	as_query query;
+	as_query_init(&query, "test", "metrics");
+	query.max_records = 1;
+
+	bool consistent = true;
+
+	for (uint32_t i = 0; i < METRICS_SAMPLER_CALLS; i++) {
+		metrics_command_counts before;
+		metrics_command_counts after;
+
+		bool counts_ok = metrics_read_command_counts(&before);
+		as_status status = aerospike_scan_foreach(as, &err, &scan_policy, &scan, metrics_scan_callback,
+			NULL);
+		counts_ok = counts_ok && metrics_read_command_counts(&after);
+		consistent = consistent && counts_ok && status == AEROSPIKE_OK &&
+			metrics_query_sample_consistent(&before, &after);
+
+		counts_ok = metrics_read_command_counts(&before);
+		status = aerospike_query_foreach(as, &err, &query_policy, &query, metrics_scan_callback, NULL);
+		counts_ok = counts_ok && metrics_read_command_counts(&after);
+		consistent = consistent && counts_ok && status == AEROSPIKE_OK &&
+			metrics_query_sample_consistent(&before, &after);
+	}
+
+	as_query_destroy(&query);
+	as_scan_destroy(&scan);
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_true(consistent);
+}
+
+static bool
+metrics_async_query_listener(as_error* err, as_record* record, void* udata, as_event_loop* event_loop)
+{
+	if (err || !record) {
+		as_monitor_notify(udata);
+	}
+	return true;
+}
+
+TEST(metrics_async_scan_query_sample_once, "async scan and query node commands reuse the user-call sampler decision")
+{
+	if (as_event_loop_size == 0) {
+		info("Skip because no event loops are running");
+		return;
+	}
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+	// About half of the calls are sampled.
+	policy.sampler_range = 2;
+	policy.sampler_threshold = 1;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	as_policy_scan scan_policy;
+	as_policy_scan_init(&scan_policy);
+	scan_policy.max_records = 1;
+
+	as_scan scan;
+	as_scan_init(&scan, "test", "metrics");
+
+	as_policy_query query_policy;
+	as_policy_query_init(&query_policy);
+
+	as_query query;
+	as_query_init(&query, "test", "metrics");
+	query.max_records = 1;
+
+	as_monitor monitor;
+	as_monitor_init(&monitor);
+
+	bool consistent = true;
+
+	for (uint32_t i = 0; i < METRICS_SAMPLER_CALLS; i++) {
+		metrics_command_counts before;
+		metrics_command_counts after;
+
+		bool counts_ok = metrics_read_command_counts(&before);
+		as_monitor_begin(&monitor);
+		as_status status = aerospike_scan_async(as, &err, &scan_policy, &scan, NULL,
+			metrics_async_query_listener, &monitor, NULL);
+
+		if (status == AEROSPIKE_OK) {
+			as_monitor_wait(&monitor);
+		}
+		counts_ok = counts_ok && metrics_read_command_counts(&after);
+		consistent = consistent && counts_ok && status == AEROSPIKE_OK &&
+			metrics_query_sample_consistent(&before, &after);
+
+		counts_ok = metrics_read_command_counts(&before);
+		as_monitor_begin(&monitor);
+		status = aerospike_query_async(as, &err, &query_policy, &query, metrics_async_query_listener,
+			&monitor, NULL);
+
+		if (status == AEROSPIKE_OK) {
+			as_monitor_wait(&monitor);
+		}
+		counts_ok = counts_ok && metrics_read_command_counts(&after);
+		consistent = consistent && counts_ok && status == AEROSPIKE_OK &&
+			metrics_query_sample_consistent(&before, &after);
+	}
+
+	as_monitor_destroy(&monitor);
+	as_query_destroy(&query);
+	as_scan_destroy(&scan);
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_true(consistent);
+}
+
+TEST(metrics_attempt_failure_split, "each failed attempt increments one namespace snapshot counter")
+{
+	as_ns_metrics metrics;
+	memset(&metrics, 0, sizeof(metrics));
+
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_TIMEOUT, false);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_TIMEOUT, false);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_TIMEOUT, true);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_RECORD_BUSY, false);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_RECORD_TOO_BIG, false);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_DEVICE_OVERLOAD, false);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_RECORD_GENERATION, false);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_ASYNC_CONNECTION, false);
+
+	// Not failures on the node.
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_OK, false);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_RECORD_NOT_FOUND, false);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_NO_MORE_CONNECTIONS, false);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_MAX_ERROR_RATE, false);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_INVALID_NODE, false);
+
+	// An unsampled command has no metrics.
+	as_node_add_attempt_failure(NULL, AEROSPIKE_ERR_TIMEOUT, false);
+
+	assert_int_eq(metrics.client_timeout_count, 2);
+	assert_int_eq(metrics.server_timeout_count, 1);
+	assert_int_eq(metrics.snapshot_key_busy_count, 1);
+	assert_int_eq(metrics.record_too_big_count, 1);
+	assert_int_eq(metrics.device_overload_count, 1);
+	assert_int_eq(metrics.snapshot_error_count, 2);
+
+	// as_node_stats counters are recorded separately.
+	assert_int_eq(metrics.error_count, 0);
+	assert_int_eq(metrics.timeout_count, 0);
+	assert_int_eq(metrics.key_busy_count, 0);
+}
+
+typedef struct metrics_namespace_totals_s {
+	uint64_t errors;
+	uint64_t bytes_in;
+	uint64_t bytes_out;
+} metrics_namespace_totals;
+
+// Sums the "test" namespace counters over all nodes.
+static bool
+metrics_read_test_namespace_totals(metrics_namespace_totals* totals)
+{
+	memset(totals, 0, sizeof(*totals));
+
+	as_error err;
+	as_metrics_snapshot* metrics_snapshot = NULL;
+
+	if (aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot) != AEROSPIKE_OK) {
+		return false;
+	}
+
+	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
+		const as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
+
+		for (uint32_t j = 0; j < node_snapshot->namespace_count; j++) {
+			const as_metrics_namespace_snapshot* ns = &node_snapshot->namespaces[j];
+
+			if (strcmp(ns->name, "test") != 0) {
+				continue;
+			}
+			totals->errors += ns->errors;
+			totals->bytes_in += ns->bytes_in;
+			totals->bytes_out += ns->bytes_out;
+		}
+	}
+	as_metrics_snapshot_destroy(metrics_snapshot);
+	return true;
+}
+
+// The record exists with a lower generation, so the server rejects this write.
+static void
+metrics_generation_mismatch_record(as_record* rec, as_policy_write* policy)
+{
+	as_record_init(rec, 1);
+	as_record_set_int64(rec, "v", 2);
+	rec->gen = 60000;
+
+	as_policy_write_init(policy);
+	policy->gen = AS_POLICY_GEN_EQ;
+}
+
+TEST(metrics_failed_attempt_adds_no_bytes, "a failed write adds one namespace error and no bytes")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	assert_int_eq(metrics_put(&err, "metrics-failed-attempt"), AEROSPIKE_OK);
+
+	metrics_namespace_totals before;
+	bool before_ok = metrics_read_test_namespace_totals(&before);
+
+	as_key key;
+	as_key_init_str(&key, "test", "metrics", "metrics-failed-attempt");
+	as_record rec;
+	as_policy_write write_policy;
+	metrics_generation_mismatch_record(&rec, &write_policy);
+	as_status write_status = aerospike_key_put(as, &err, &write_policy, &key, &rec);
+	as_record_destroy(&rec);
+	as_key_destroy(&key);
+
+	metrics_namespace_totals after_failure;
+	bool after_failure_ok = metrics_read_test_namespace_totals(&after_failure);
+
+	as_status put_status = metrics_put(&err, "metrics-failed-attempt");
+
+	metrics_namespace_totals after_success;
+	bool after_success_ok = metrics_read_test_namespace_totals(&after_success);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_true(before_ok);
+	assert_int_eq(write_status, AEROSPIKE_ERR_RECORD_GENERATION);
+	assert_true(after_failure_ok);
+	assert_true(after_failure.errors == before.errors + 1);
+	assert_true(after_failure.bytes_in == before.bytes_in);
+	assert_true(after_failure.bytes_out == before.bytes_out);
+
+	assert_int_eq(put_status, AEROSPIKE_OK);
+	assert_true(after_success_ok);
+	assert_true(after_success.errors == after_failure.errors);
+	assert_true(after_success.bytes_in > after_failure.bytes_in);
+	assert_true(after_success.bytes_out > after_failure.bytes_out);
+}
+
+typedef struct metrics_async_write_result_s {
+	as_monitor monitor;
+	as_status status;
+} metrics_async_write_result;
+
+static void
+metrics_async_write_listener(as_error* err, void* udata, as_event_loop* event_loop)
+{
+	metrics_async_write_result* result = udata;
+
+	if (err) {
+		result->status = err->code;
+	}
+	else {
+		result->status = AEROSPIKE_OK;
+	}
+	as_monitor_notify(&result->monitor);
+}
+
+TEST(metrics_async_failed_attempt_adds_no_bytes, "a failed async write adds one namespace error and no bytes")
+{
+	if (as_event_loop_size == 0) {
+		info("Skip because no event loops are running");
+		return;
+	}
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	assert_int_eq(metrics_put(&err, "metrics-async-failed-attempt"), AEROSPIKE_OK);
+
+	metrics_namespace_totals before;
+	bool before_ok = metrics_read_test_namespace_totals(&before);
+
+	metrics_async_write_result result;
+	as_monitor_init(&result.monitor);
+	result.status = AEROSPIKE_OK;
+
+	as_key key;
+	as_key_init_str(&key, "test", "metrics", "metrics-async-failed-attempt");
+	as_record rec;
+	as_policy_write write_policy;
+	metrics_generation_mismatch_record(&rec, &write_policy);
+	as_monitor_begin(&result.monitor);
+	as_status write_status = aerospike_key_put_async(as, &err, &write_policy, &key, &rec,
+		metrics_async_write_listener, &result, NULL, NULL);
+
+	if (write_status == AEROSPIKE_OK) {
+		as_monitor_wait(&result.monitor);
+	}
+	as_record_destroy(&rec);
+	as_key_destroy(&key);
+	as_monitor_destroy(&result.monitor);
+
+	metrics_namespace_totals after_failure;
+	bool after_failure_ok = metrics_read_test_namespace_totals(&after_failure);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_true(before_ok);
+	assert_int_eq(write_status, AEROSPIKE_OK);
+	assert_int_eq(result.status, AEROSPIKE_ERR_RECORD_GENERATION);
+	assert_true(after_failure_ok);
+	assert_true(after_failure.errors == before.errors + 1);
+	assert_true(after_failure.bytes_in == before.bytes_in);
+	assert_true(after_failure.bytes_out == before.bytes_out);
 }
 
 static bool
@@ -2728,6 +3604,9 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_export_interval);
 	suite_add(metrics_enable_leaves_operational_off);
 	suite_add(metrics_operational_namespace_latency);
+	suite_add(metrics_latency_sum);
+	suite_add(metrics_rejoin_leaves_nodes_departed);
+	suite_add(metrics_departed_per_exporter);
 	suite_add(metrics_disable_exports_operational_latencies);
 	suite_add(metrics_async_conn_latency);
 	suite_add(metrics_latency_unit_microseconds);
@@ -2737,8 +3616,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_file_header_microseconds);
 	suite_add(metrics_file_turns_operational_on);
 	suite_add(metrics_file_writes_node_conn_latency);
-	suite_add(metrics_file_keeps_usage_columns_when_usage_off);
-	suite_add(metrics_file_writes_feature_api_when_usage_on);
+	suite_add(metrics_file_omits_usage_columns);
 	suite_add(metrics_empty_report_dir);
 	suite_add(metrics_exporter_suppresses_file);
 	suite_add(metrics_exporter_none_or_file_skips_added_exporters);
@@ -2759,6 +3637,17 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_operational_sampler_off);
 	suite_add(metrics_batch_single_key);
 	suite_add(metrics_async_batch_single_key);
+	suite_add(metrics_batch_cluster_latency);
+	suite_add(metrics_async_batch_cluster_latency);
+	suite_add(metrics_batch_ns_bytes_prorate);
+	suite_add(metrics_batch_mixed_namespace_bytes);
+	suite_add(metrics_async_batch_mixed_namespace_bytes);
+	suite_add(metrics_batch_keys_mixed_namespace_bytes);
+	suite_add(metrics_scan_query_sample_once);
+	suite_add(metrics_async_scan_query_sample_once);
+	suite_add(metrics_attempt_failure_split);
+	suite_add(metrics_failed_attempt_adds_no_bytes);
+	suite_add(metrics_async_failed_attempt_adds_no_bytes);
 	suite_add(metrics_dynamic_config_export);
 	suite_add(metrics_dynamic_config_keeps_export_interval);
 	suite_add(metrics_dynamic_config_rejects_unknown_exporter);

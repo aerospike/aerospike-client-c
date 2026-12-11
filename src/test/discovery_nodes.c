@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include <aerospike/aerospike.h>
+#include <aerospike/aerospike_info.h>
 #include <aerospike/aerospike_key.h>
 #include <aerospike/aerospike_stats.h>
 #include <aerospike/as_cluster.h>
@@ -6360,6 +6361,34 @@ cw_get_run(void* arg)
 	return NULL;
 }
 
+typedef struct {
+	aerospike* client;
+	as_node* node;
+	cw_get r;
+	uint8_t done;
+} cw_info_thread;
+
+// Run the info command "build" on the node, with no timeout.
+static void*
+cw_info_run(void* arg)
+{
+	cw_info_thread* t = arg;
+	as_policy_info policy;
+	as_policy_info_init(&policy);
+	policy.timeout = 0;
+
+	char* res = NULL;
+	uint64_t begin = cf_getms();
+	t->r.status = aerospike_info_node(t->client, &t->r.err, &policy, t->node, "build", &res);
+	t->r.elapsed_ms = cf_getms() - begin;
+
+	if (res) {
+		cf_free(res);
+	}
+	as_store_uint8(&t->done, 1);
+	return NULL;
+}
+
 static void
 cw_addr(struct sockaddr_in* addr, const char* ip, uint16_t port)
 {
@@ -6599,6 +6628,56 @@ TEST(nodes_connect_wait_command_all_zero_2000,
 	assert_that(t.r.elapsed_ms >= 2000 - 50 && t.r.elapsed_ms <= 3000, "command took %llu ms",
 		(unsigned long long)t.r.elapsed_ms);
 	assert_int_eq(after.opened, before.opened);
+	assert_int_eq(after.error_rate, before.error_rate + 1);
+}
+
+TEST(nodes_connect_wait_info_zero_timeout_2000,
+	"CLIENT-6269 a sync info command with timeout 0 waits 2000 ms for a new connection")
+{
+	move_setup_env(env);
+	DISCOVERY_SCOPED(fnode, n, fnode_stop);
+	as_node* node = cw_command_node(&env, &n, false);
+	assert_not_null(node);
+	assert_silent(&n, node);
+
+	cw_counts before;
+	cw_counts after;
+	cw_read(node, &before);
+
+	// The info command runs on a thread, so that a connect that is not bounded does not hold the
+	// test: after 4 seconds the node stops, and the next retransmitted SYN gets a reset.
+	cw_info_thread t = {.client = env.client, .node = node};
+	cw_metrics(env.client->cluster, true);
+	pthread_t thread;
+	bool created = pthread_create(&thread, NULL, cw_info_run, &t) == 0;
+	bool halted = false;
+
+	if (created) {
+		uint64_t end = cf_getms() + 4000;
+
+		while (!as_load_uint8(&t.done) && cf_getms() < end) {
+			as_sleep(10);
+		}
+
+		if (!as_load_uint8(&t.done)) {
+			fnode_halt(&n);
+			halted = true;
+		}
+		pthread_join(thread, NULL);
+	}
+	cw_metrics(env.client->cluster, false);
+	cw_read(node, &after);
+	as_node_release(node);
+	info("%d %s", t.r.status, t.r.err.message);
+
+	assert_true(created);
+	assert_that(!halted, "the info command was still waiting for the connect after 4 s");
+	assert_int_eq(t.r.status, AEROSPIKE_ERR_TIMEOUT);
+	assert_that(t.r.elapsed_ms >= 2000 - 50 && t.r.elapsed_ms <= 3000, "info command took %llu ms",
+		(unsigned long long)t.r.elapsed_ms);
+	assert_that(strncmp(t.r.err.message, "Connect timed out", 17) == 0, "%s", t.r.err.message);
+	assert_int_eq(after.opened, before.opened);
+	assert_int_eq(after.open_failures, before.open_failures + 1);
 	assert_int_eq(after.error_rate, before.error_rate + 1);
 }
 
@@ -7395,6 +7474,7 @@ SUITE(discovery_nodes, "pluggable discovery node lifecycle tests")
 	suite_add(nodes_connect_wait_command_no_user);
 	suite_add(nodes_connect_wait_command_with_user);
 	suite_add(nodes_connect_wait_command_all_zero_2000);
+	suite_add(nodes_connect_wait_info_zero_timeout_2000);
 	suite_add(nodes_connect_wait_command_connect_timeout);
 	suite_add(nodes_connect_wait_min_conns_no_unconnected_socket);
 	suite_add(nodes_connect_wait_multi_address_silent_primary_stops);

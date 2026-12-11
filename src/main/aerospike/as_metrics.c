@@ -1270,7 +1270,7 @@ as_metrics_departed_add(as_cluster* cluster, as_node* node)
 }
 
 void
-as_metrics_node_rejoin(as_cluster* cluster, as_node* node)
+as_metrics_departed_move_to_prior(as_cluster* cluster, as_node* node)
 {
 	as_vector* departed = cluster->metrics_nodes_departed;
 	int idx = as_metrics_departed_find(departed, node->name);

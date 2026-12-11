@@ -241,7 +241,7 @@ as_cluster_add_nodes_copy(as_cluster* cluster, as_vector* /* <as_node*> */ nodes
 
 	for (uint32_t i = 0; i < nodes_to_add->size; i++) {
 		as_node* node = as_vector_get_ptr(nodes_to_add, i);
-		as_metrics_node_rejoin(cluster, node);
+		as_metrics_departed_move_to_prior(cluster, node);
 	}
 	pthread_mutex_unlock(&cluster->metrics_lock);
 	

@@ -519,96 +519,6 @@ metrics_file_line_has_memory(const char* line)
 	return *p >= '1' && *p <= '9';
 }
 
-// Skip one integer field and the comma after it. Returns NULL when the field is missing.
-static const char*
-metrics_skip_integer_field(const char* p)
-{
-	if (*p < '0' || *p > '9') {
-		return NULL;
-	}
-
-	while (*p >= '0' && *p <= '9') {
-		p++;
-	}
-
-	if (*p != ',') {
-		return NULL;
-	}
-	return p + 1;
-}
-
-// header(3) cluster fields after the label list are
-// cpu,mem,invalidNodeCount,commandCount,blockingCount,deferredCount,backgroundCount.
-static bool
-metrics_parse_usage_counts(const char* line, uint64_t* blocking, uint64_t* deferred, uint64_t* background)
-{
-	const char* cluster = strstr(line, " cluster[");
-
-	if (!cluster) {
-		return false;
-	}
-
-	const char* open = strchr(cluster, '[');
-
-	if (!open) {
-		return false;
-	}
-
-	// The next bracket is the label list. The usage columns follow it.
-	open = strchr(open + 1, '[');
-
-	if (!open) {
-		return false;
-	}
-
-	int depth = 0;
-	const char* p = open;
-
-	for (; *p; p++) {
-		if (*p == '[') {
-			depth++;
-		}
-		else if (*p == ']') {
-			depth--;
-
-			if (depth == 0) {
-				break;
-			}
-		}
-	}
-
-	if (*p != ']' || p[1] != ',') {
-		return false;
-	}
-
-	p += 2;
-
-	// cpu, mem, invalidNodeCount, commandCount.
-	for (int field = 0; field < 4; field++) {
-		p = metrics_skip_integer_field(p);
-
-		if (!p) {
-			return false;
-		}
-	}
-
-	unsigned long long blocking_value = 0;
-	unsigned long long deferred_value = 0;
-	unsigned long long background_value = 0;
-	int consumed = 0;
-	int parsed = sscanf(p, "%llu,%llu,%llu,%n",
-		&blocking_value, &deferred_value, &background_value, &consumed);
-
-	if (parsed != 3 || consumed <= 0) {
-		return false;
-	}
-
-	*blocking = (uint64_t)blocking_value;
-	*deferred = (uint64_t)deferred_value;
-	*background = (uint64_t)background_value;
-	return true;
-}
-
 static void
 metrics_remove_dir(const char* dir)
 {
@@ -860,13 +770,12 @@ metrics_test_namespace_ok(const as_metrics_snapshot* metrics_snapshot, uint8_t b
 	return true;
 }
 
-// header(3) keeps camelCase names. syncConn/asyncConn are not arrays, and
-// latency has no unit. blockingCount, deferredCount, and backgroundCount
-// follow commandCount. See as_metrics_file_exporter.
+// header(2) keeps camelCase names. syncConn/asyncConn are not arrays, and
+// latency has no unit. Usage counters are not written. See as_metrics_file_exporter.
 static bool
 metrics_header_ok(const char* header, const char* latency_token)
 {
-	if (!strstr(header, " header(3) ")) {
+	if (!strstr(header, " header(2) ")) {
 		return false;
 	}
 
@@ -875,7 +784,7 @@ metrics_header_ok(const char* header, const char* latency_token)
 		"clientVersion",
 		"appId",
 		"invalidNodeCount",
-		"commandCount,blockingCount,deferredCount,backgroundCount,retryCount",
+		"commandCount,retryCount",
 		"delayQueueTimeoutCount",
 		"eventloop",
 		"processSize",
@@ -902,7 +811,8 @@ metrics_header_ok(const char* header, const char* latency_token)
 		"bytes_in",
 		"bytes_out",
 		"eventLoop",
-		"header(2)",
+		"header(3)",
+		"blockingCount",
 		"syncConn[]",
 		"asyncConn[]",
 		"milliseconds",
@@ -917,6 +827,38 @@ metrics_header_ok(const char* header, const char* latency_token)
 		}
 	}
 	return true;
+}
+
+// Count the top-level fields of a cluster line. Nested lists such as label[],
+// eventloop[], and node[] count as one field each, matching the header's
+// cluster[...] list.
+static uint32_t
+metrics_cluster_field_count(const char* line)
+{
+	const char* cluster = strstr(line, " cluster[");
+
+	if (!cluster) {
+		return 0;
+	}
+
+	uint32_t count = 1;
+	int depth = 0;
+
+	for (const char* p = cluster + strlen(" cluster["); *p; p++) {
+		if (*p == '[') {
+			depth++;
+		}
+		else if (*p == ']') {
+			if (depth == 0) {
+				return count;
+			}
+			depth--;
+		}
+		else if (*p == ',' && depth == 0) {
+			count++;
+		}
+	}
+	return 0;
 }
 
 static bool
@@ -1774,46 +1716,7 @@ TEST(metrics_file_writes_node_conn_latency, "the file writes node connection lat
 	as_metrics_policy_destroy(&policy);
 }
 
-TEST(metrics_file_keeps_usage_columns_when_usage_off, "header(3) keeps the usage columns when usage is off")
-{
-	char dir[256];
-	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
-
-	as_metrics_policy policy;
-	as_metrics_policy_init(&policy);
-	policy.interval = 3600;
-	as_metrics_policy_set_report_dir(&policy, dir);
-
-	as_error err;
-	as_status status = metrics_enable(&policy, &err);
-	as_status put_status = AEROSPIKE_ERR_CLIENT;
-
-	if (status == AEROSPIKE_OK) {
-		put_status = metrics_put(&err, "metrics-file-usage-off");
-	}
-
-	as_status disable_status = aerospike_disable_metrics(as, &err);
-	char header[2048];
-	char line[65536];
-	bool header_ok = metrics_read_header(dir, header, sizeof(header)) &&
-		metrics_header_ok(header, "latency(7,1)");
-	uint64_t blocking = 0;
-	uint64_t deferred = 0;
-	uint64_t background = 0;
-	bool line_ok = metrics_read_cluster_line(dir, line, sizeof(line)) &&
-		metrics_parse_usage_counts(line, &blocking, &deferred, &background);
-	metrics_remove_dir(dir);
-
-	assert_int_eq(status, AEROSPIKE_OK);
-	assert_int_eq(put_status, AEROSPIKE_OK);
-	assert_int_eq(disable_status, AEROSPIKE_OK);
-	assert_false(policy.usage_enabled);
-	assert_true(header_ok);
-	assert_true(line_ok);
-	as_metrics_policy_destroy(&policy);
-}
-
-TEST(metrics_file_writes_feature_api_when_usage_on, "the cluster line writes usage counts after commandCount")
+TEST(metrics_file_omits_usage_columns, "the header(2) file does not write usage counters when usage is on")
 {
 	char dir[256];
 	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
@@ -1832,50 +1735,23 @@ TEST(metrics_file_writes_feature_api_when_usage_on, "the cluster line writes usa
 		put_status = metrics_put(&err, "metrics-file-usage-on");
 	}
 
-	as_metrics_snapshot* metrics_snapshot = NULL;
-	as_status snapshot_status = AEROSPIKE_ERR_CLIENT;
-
-	if (status == AEROSPIKE_OK && put_status == AEROSPIKE_OK) {
-		snapshot_status = aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot);
-	}
-
 	as_status disable_status = aerospike_disable_metrics(as, &err);
 	char header[2048];
 	char line[65536];
 	bool header_ok = metrics_read_header(dir, header, sizeof(header)) &&
 		metrics_header_ok(header, "latency(7,1)");
-
-	uint64_t blocking = 0;
-	uint64_t deferred = 0;
-	uint64_t background = 0;
-	bool line_ok = metrics_read_cluster_line(dir, line, sizeof(line)) &&
-		metrics_parse_usage_counts(line, &blocking, &deferred, &background);
-	bool snapshot_present = metrics_snapshot != NULL;
-	bool usage_metrics_enabled = false;
-	bool counts_match = false;
-
-	// Save these before the snapshot is destroyed. The asserts run after cleanup.
-	if (snapshot_present) {
-		usage_metrics_enabled = metrics_snapshot->usage_metrics_enabled;
-		counts_match = line_ok &&
-			blocking == metrics_snapshot->api_blocking &&
-			deferred == metrics_snapshot->api_deferred &&
-			background == metrics_snapshot->api_background &&
-			blocking > 0;
-	}
-
-	as_metrics_snapshot_destroy(metrics_snapshot);
+	bool line_ok = metrics_read_cluster_line(dir, line, sizeof(line));
 	metrics_remove_dir(dir);
 
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_int_eq(put_status, AEROSPIKE_OK);
-	assert_int_eq(snapshot_status, AEROSPIKE_OK);
 	assert_int_eq(disable_status, AEROSPIKE_OK);
-	assert_true(snapshot_present);
-	assert_true(usage_metrics_enabled);
 	assert_true(header_ok);
 	assert_true(line_ok);
-	assert_true(counts_match);
+	// header(2) cluster[name,clientType,clientVersion,appId,label[],cpu,mem,
+	// invalidNodeCount,commandCount,retryCount,delayQueueTimeoutCount,
+	// eventloop[],node[]]. The usage counters would add three more.
+	assert_int_eq(metrics_cluster_field_count(line), 13);
 	as_metrics_policy_destroy(&policy);
 }
 
@@ -3740,8 +3616,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_file_header_microseconds);
 	suite_add(metrics_file_turns_operational_on);
 	suite_add(metrics_file_writes_node_conn_latency);
-	suite_add(metrics_file_keeps_usage_columns_when_usage_off);
-	suite_add(metrics_file_writes_feature_api_when_usage_on);
+	suite_add(metrics_file_omits_usage_columns);
 	suite_add(metrics_empty_report_dir);
 	suite_add(metrics_exporter_suppresses_file);
 	suite_add(metrics_exporter_none_or_file_skips_added_exporters);

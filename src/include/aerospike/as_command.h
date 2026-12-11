@@ -882,12 +882,14 @@ as_command_parse_key(uint8_t* p, uint32_t n_fields, as_key* key, uint64_t* bval)
 
 /**
  * @private
- * Return the share of total that rows of cumulative bytes have of rows of sum bytes. A node
- * command whose keys are in more than one namespace uses it to split its bytes between the
- * namespaces. Defined in aerospike_batch.c. Exported for the Windows test link.
+ * Return actual_bytes * row_bytes_through / row_bytes_total, rounded down, without overflow.
+ * See as_batch_ns_bytes_record() in aerospike_batch.c for what it is used for. Exported for the
+ * Windows test link.
  */
 AS_EXTERN uint64_t
-as_batch_ns_bytes_share(uint64_t total, uint64_t cumulative, uint64_t sum);
+as_batch_ns_bytes_prorate(
+	uint64_t actual_bytes, uint64_t row_bytes_through, uint64_t row_bytes_total
+	);
 
 /**
  * @private

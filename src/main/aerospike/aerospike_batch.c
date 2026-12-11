@@ -168,7 +168,7 @@ typedef struct {
 	uint64_t* versions;
 	// Not owned. Receives the request bytes of each row. NULL when the command's namespace
 	// metrics are not split by namespace. See as_batch_ns_bytes_create().
-	as_vector* ns_bytes;
+	as_vector* row_bytes_by_ns;
 	uint32_t versions_capacity;
 	uint16_t field_count_header;
 	uint8_t read_attr; // old batch only
@@ -225,7 +225,7 @@ typedef struct as_batch_task_s {
 	bool metrics_sampled;
 	// Not owned. Set only while the node command runs. Request and response bytes of each
 	// row by namespace. See as_batch_ns_bytes_create().
-	as_vector* ns_bytes;
+	as_vector* row_bytes_by_ns;
 } as_batch_task;
 
 typedef struct as_batch_task_records_s {
@@ -270,7 +270,7 @@ typedef struct as_async_batch_command {
 	as_event_command command;
 	// Owned. Request and response bytes of each row by namespace, or NULL.
 	// See as_batch_ns_bytes_create().
-	as_vector* ns_bytes;
+	as_vector* row_bytes_by_ns;
 	uint8_t space[];
 } as_async_batch_command;
 
@@ -278,7 +278,7 @@ typedef struct {
 	as_node* node;
 	as_vector offsets;
 	// Owned until the retry command takes it. See as_batch_ns_bytes_create().
-	as_vector* ns_bytes;
+	as_vector* row_bytes_by_ns;
 	uint32_t size;
 	bool can_repeat;
 } as_batch_retry_node;
@@ -317,8 +317,8 @@ destroy_versions(uint64_t* versions)
 	}
 }
 
-// Return a tally of the request and response bytes of each row by namespace, or NULL when it
-// is not needed. A node command whose keys are in one namespace (ns is set) records its bytes
+// Return the request and response bytes of each row by namespace, or NULL when they are not
+// needed. A node command whose keys are in one namespace (ns is set) records its bytes
 // under that namespace. A sampled node command whose keys are in more than one namespace
 // (ns is NULL) splits its bytes between those namespaces in proportion to the bytes of their
 // rows. See as_batch_ns_bytes_record().
@@ -332,22 +332,22 @@ as_batch_ns_bytes_create(bool sampled, const char* ns)
 }
 
 static inline void
-as_batch_ns_bytes_destroy(as_vector* tally)
+as_batch_ns_bytes_destroy(as_vector* row_bytes_by_ns)
 {
-	if (tally) {
-		as_vector_destroy(tally);
+	if (row_bytes_by_ns) {
+		as_vector_destroy(row_bytes_by_ns);
 	}
 }
 
 static void
-as_batch_ns_bytes_add(as_vector* tally, const char* ns, uint64_t out, uint64_t in)
+as_batch_ns_bytes_add(as_vector* row_bytes_by_ns, const char* ns, uint64_t out, uint64_t in)
 {
-	if (! tally) {
+	if (! row_bytes_by_ns) {
 		return;
 	}
 
-	for (uint32_t i = 0; i < tally->size; i++) {
-		as_batch_ns_bytes* entry = as_vector_get(tally, i);
+	for (uint32_t i = 0; i < row_bytes_by_ns->size; i++) {
+		as_batch_ns_bytes* entry = as_vector_get(row_bytes_by_ns, i);
 
 		if (strcmp(entry->ns, ns) == 0) {
 			entry->out += out;
@@ -357,15 +357,16 @@ as_batch_ns_bytes_add(as_vector* tally, const char* ns, uint64_t out, uint64_t i
 	}
 
 	as_batch_ns_bytes entry = {.ns = ns, .out = out, .in = in};
-	as_vector_append(tally, &entry);
+	as_vector_append(row_bytes_by_ns, &entry);
 }
 
-// Forget the response bytes of the tally. A retry of the node command reads its response again.
+// Forget the response bytes of row_bytes_by_ns. A retry of the node command reads its response
+// again.
 static void
-as_batch_ns_bytes_clear_in(as_vector* tally)
+as_batch_ns_bytes_clear_in(as_vector* row_bytes_by_ns)
 {
-	for (uint32_t i = 0; i < tally->size; i++) {
-		as_batch_ns_bytes* entry = as_vector_get(tally, i);
+	for (uint32_t i = 0; i < row_bytes_by_ns->size; i++) {
+		as_batch_ns_bytes* entry = as_vector_get(row_bytes_by_ns, i);
 		entry->in = 0;
 	}
 }
@@ -391,19 +392,19 @@ as_batch_ns_bytes_prorate(
 // as_batch_ns_bytes_prorate() through its own rows minus what the earlier namespaces recorded, so
 // rounding never loses or adds a byte.
 // Bytes with no row, such as a response that has only its last message, go to metrics, which are
-// the metrics of the command's own namespace. The response bytes of the tally are consumed. See
-// as_batch_ns_bytes_clear_in().
+// the metrics of the command's own namespace. The response bytes of row_bytes_by_ns are
+// consumed. See as_batch_ns_bytes_clear_in().
 static void
 as_batch_ns_bytes_record(
-	as_cluster* cluster, as_node* node, as_ns_metrics* metrics, as_vector* tally,
+	as_cluster* cluster, as_node* node, as_ns_metrics* metrics, as_vector* row_bytes_by_ns,
 	uint64_t bytes_out, uint64_t bytes_in
 	)
 {
 	uint64_t sum_out = 0;
 	uint64_t sum_in = 0;
 
-	for (uint32_t i = 0; i < tally->size; i++) {
-		as_batch_ns_bytes* entry = as_vector_get(tally, i);
+	for (uint32_t i = 0; i < row_bytes_by_ns->size; i++) {
+		as_batch_ns_bytes* entry = as_vector_get(row_bytes_by_ns, i);
 		sum_out += entry->out;
 		sum_in += entry->in;
 	}
@@ -421,8 +422,8 @@ as_batch_ns_bytes_record(
 	uint64_t recorded_out = 0;
 	uint64_t recorded_in = 0;
 
-	for (uint32_t i = 0; i < tally->size; i++) {
-		as_batch_ns_bytes* entry = as_vector_get(tally, i);
+	for (uint32_t i = 0; i < row_bytes_by_ns->size; i++) {
+		as_batch_ns_bytes* entry = as_vector_get(row_bytes_by_ns, i);
 		// Must use global namespace due to reference equality logic in as_node_find_namespace().
 		const char* ns = as_partition_tables_get_ns(cluster, entry->ns);
 		as_ns_metrics* ns_metrics = as_node_prepare_metrics(node, ns);
@@ -442,7 +443,7 @@ as_batch_ns_bytes_record(
 			recorded_in = recorded;
 		}
 	}
-	as_batch_ns_bytes_clear_in(tally);
+	as_batch_ns_bytes_clear_in(row_bytes_by_ns);
 }
 
 static inline void
@@ -761,7 +762,7 @@ as_batch_async_parse_records(as_event_command* cmd)
 				break;
 		}
 		as_async_batch_command* bc = (as_async_batch_command*)cmd;
-		as_batch_ns_bytes_add(bc->ns_bytes, rec->key.ns, 0, (uint64_t)(p - row_begin));
+		as_batch_ns_bytes_add(bc->row_bytes_by_ns, rec->key.ns, 0, (uint64_t)(p - row_begin));
 	}
 	return false;
 }
@@ -857,7 +858,7 @@ as_batch_parse_records(as_error* err, as_command* cmd, as_node* node, uint8_t* b
 						}
 						break;
 				}
-				as_batch_ns_bytes_add(task->ns_bytes, rec->key.ns, 0, (uint64_t)(p - row_begin));
+				as_batch_ns_bytes_add(task->row_bytes_by_ns, rec->key.ns, 0, (uint64_t)(p - row_begin));
 				break;
 			}
 
@@ -917,7 +918,7 @@ as_batch_parse_records(as_error* err, as_command* cmd, as_node* node, uint8_t* b
 						}
 						break;
 				}
-				as_batch_ns_bytes_add(task->ns_bytes, res->key->ns, 0, (uint64_t)(p - row_begin));
+				as_batch_ns_bytes_add(task->row_bytes_by_ns, res->key->ns, 0, (uint64_t)(p - row_begin));
 				break;
 			}
 		}
@@ -933,11 +934,11 @@ as_batch_add_ns_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, ui
 {
 	as_batch_task* task = cmd->udata;
 
-	if (! task->ns_bytes) {
+	if (! task->row_bytes_by_ns) {
 		return false;
 	}
 
-	as_batch_ns_bytes_record(cmd->cluster, node, metrics, task->ns_bytes, cmd->buf_size, bytes_in);
+	as_batch_ns_bytes_record(cmd->cluster, node, metrics, task->row_bytes_by_ns, cmd->buf_size, bytes_in);
 	return true;
 }
 
@@ -948,8 +949,8 @@ as_batch_ns_bytes_begin_attempt(as_command* cmd)
 {
 	as_batch_task* task = cmd->udata;
 
-	if (task->ns_bytes) {
-		as_batch_ns_bytes_clear_in(task->ns_bytes);
+	if (task->row_bytes_by_ns) {
+		as_batch_ns_bytes_clear_in(task->row_bytes_by_ns);
 	}
 }
 
@@ -959,11 +960,11 @@ as_batch_async_add_ns_bytes(as_event_command* cmd)
 {
 	as_async_batch_command* bc = (as_async_batch_command*)cmd;
 
-	if (! bc->ns_bytes) {
+	if (! bc->row_bytes_by_ns) {
 		return false;
 	}
 
-	as_batch_ns_bytes_record(cmd->cluster, cmd->node, cmd->metrics, bc->ns_bytes, cmd->bytes_out,
+	as_batch_ns_bytes_record(cmd->cluster, cmd->node, cmd->metrics, bc->row_bytes_by_ns, cmd->bytes_out,
 		cmd->bytes_in);
 	return true;
 }
@@ -979,8 +980,8 @@ as_batch_async_ns_bytes_begin_attempt(as_event_command* cmd)
 
 	as_async_batch_command* bc = (as_async_batch_command*)cmd;
 
-	if (bc->ns_bytes) {
-		as_batch_ns_bytes_clear_in(bc->ns_bytes);
+	if (bc->row_bytes_by_ns) {
+		as_batch_ns_bytes_clear_in(bc->row_bytes_by_ns);
 	}
 }
 
@@ -992,7 +993,7 @@ as_batch_async_ns_bytes_destroy(as_event_command* cmd)
 	}
 
 	as_async_batch_command* bc = (as_async_batch_command*)cmd;
-	as_batch_ns_bytes_destroy(bc->ns_bytes);
+	as_batch_ns_bytes_destroy(bc->row_bytes_by_ns);
 }
 
 static inline uint8_t
@@ -1148,7 +1149,7 @@ as_batch_records_size_old(
 			}
 			prev = rec;
 		}
-		as_batch_ns_bytes_add(bb->ns_bytes, rec->key.ns, bb->size - row_begin, 0);
+		as_batch_ns_bytes_add(bb->row_bytes_by_ns, rec->key.ns, bb->size - row_begin, 0);
 	}
 	return AEROSPIKE_OK;
 }
@@ -1181,7 +1182,7 @@ as_batch_keys_size_old(
 			}
 			prev = key;
 		}
-		as_batch_ns_bytes_add(bb->ns_bytes, key->ns, bb->size - row_begin, 0);
+		as_batch_ns_bytes_add(bb->row_bytes_by_ns, key->ns, bb->size - row_begin, 0);
 	}
 	return AEROSPIKE_OK;
 }
@@ -1715,7 +1716,7 @@ as_batch_records_size_new(
 			prev = rec;
 			ver_prev = ver;
 		}
-		as_batch_ns_bytes_add(bb->ns_bytes, rec->key.ns, bb->size - row_begin, 0);
+		as_batch_ns_bytes_add(bb->row_bytes_by_ns, rec->key.ns, bb->size - row_begin, 0);
 	}
 	return AEROSPIKE_OK;
 }
@@ -2643,7 +2644,7 @@ as_batch_execute_records(as_batch_task_records* btr, as_error* err, as_command* 
 	as_queue_inita(&buffers, sizeof(as_buffer), 8);
 
 	const char* ns = as_batch_command_ns(task, parent);
-	as_vector* ns_bytes = as_batch_ns_bytes_create(task->metrics_sampled, ns);
+	as_vector* row_bytes_by_ns = as_batch_ns_bytes_create(task->metrics_sampled, ns);
 
 	as_batch_builder bb = {
 		.defs = btr->defs,
@@ -2652,7 +2653,7 @@ as_batch_execute_records(as_batch_task_records* btr, as_error* err, as_command* 
 		.buffers = &buffers,
 		.txn = btr->base.txn,
 		.versions = btr->base.versions,
-		.ns_bytes = ns_bytes,
+		.row_bytes_by_ns = row_bytes_by_ns,
 		.txn_attr = btr->base.txn_attr
 	};
 
@@ -2662,7 +2663,7 @@ as_batch_execute_records(as_batch_task_records* btr, as_error* err, as_command* 
 
 	if (status != AEROSPIKE_OK) {
 		as_batch_builder_destroy(&bb);
-		as_batch_ns_bytes_destroy(ns_bytes);
+		as_batch_ns_bytes_destroy(row_bytes_by_ns);
 		return status;
 	}
 
@@ -2686,7 +2687,7 @@ as_batch_execute_records(as_batch_task_records* btr, as_error* err, as_command* 
 
 		if (status != AEROSPIKE_OK) {
 			as_command_buffer_free(comp_buf, comp_capacity);
-			as_batch_ns_bytes_destroy(ns_bytes);
+			as_batch_ns_bytes_destroy(row_bytes_by_ns);
 			return status;
 		}
 		capacity = comp_capacity;
@@ -2697,10 +2698,10 @@ as_batch_execute_records(as_batch_task_records* btr, as_error* err, as_command* 
 	as_command cmd;
 	as_batch_command_init(&cmd, task, policy, buf, size, ns, parent);
 
-	task->ns_bytes = ns_bytes;
+	task->row_bytes_by_ns = row_bytes_by_ns;
 	status = as_command_execute_sample(&cmd, err, true, task->metrics_sampled);
-	task->ns_bytes = NULL;
-	as_batch_ns_bytes_destroy(ns_bytes);
+	task->row_bytes_by_ns = NULL;
+	as_batch_ns_bytes_destroy(row_bytes_by_ns);
 
 	// Set in_doubt for keys associated this batch command when
 	// the command was not retried and split. If a split retry occurred,
@@ -2783,7 +2784,7 @@ as_batch_keys_size_new(
 			prev = key;
 			ver_prev = ver;
 		}
-		as_batch_ns_bytes_add(bb->ns_bytes, key->ns, bb->size - row_begin, 0);
+		as_batch_ns_bytes_add(bb->row_bytes_by_ns, key->ns, bb->size - row_begin, 0);
 	}
 	return AEROSPIKE_OK;
 }
@@ -2912,7 +2913,7 @@ as_batch_execute_keys(as_batch_task_keys* btk, as_error* err, as_command* parent
 	as_queue_inita(&buffers, sizeof(as_buffer), 8);
 
 	const char* ns = as_batch_command_ns(task, parent);
-	as_vector* ns_bytes = as_batch_ns_bytes_create(task->metrics_sampled, ns);
+	as_vector* row_bytes_by_ns = as_batch_ns_bytes_create(task->metrics_sampled, ns);
 
 	as_batch_builder bb = {
 		.defs = &config->policies,
@@ -2921,7 +2922,7 @@ as_batch_execute_keys(as_batch_task_keys* btk, as_error* err, as_command* parent
 		.buffers = &buffers,
 		.txn = btk->base.txn,
 		.versions = btk->base.versions,
-		.ns_bytes = ns_bytes,
+		.row_bytes_by_ns = row_bytes_by_ns,
 		.txn_attr = btk->base.txn_attr,
 	};
 
@@ -2931,7 +2932,7 @@ as_batch_execute_keys(as_batch_task_keys* btk, as_error* err, as_command* parent
 
 	if (status != AEROSPIKE_OK) {
 		as_batch_builder_destroy(&bb);
-		as_batch_ns_bytes_destroy(ns_bytes);
+		as_batch_ns_bytes_destroy(row_bytes_by_ns);
 		return status;
 	}
 
@@ -2956,7 +2957,7 @@ as_batch_execute_keys(as_batch_task_keys* btk, as_error* err, as_command* parent
 
 		if (status != AEROSPIKE_OK) {
 			as_command_buffer_free(comp_buf, comp_capacity);
-			as_batch_ns_bytes_destroy(ns_bytes);
+			as_batch_ns_bytes_destroy(row_bytes_by_ns);
 			return status;
 		}
 		capacity = comp_capacity;
@@ -2967,10 +2968,10 @@ as_batch_execute_keys(as_batch_task_keys* btk, as_error* err, as_command* parent
 	as_command cmd;
 	as_batch_command_init(&cmd, task, policy, buf, size, ns, parent);
 
-	task->ns_bytes = ns_bytes;
+	task->row_bytes_by_ns = row_bytes_by_ns;
 	status = as_command_execute_sample(&cmd, err, true, task->metrics_sampled);
-	task->ns_bytes = NULL;
-	as_batch_ns_bytes_destroy(ns_bytes);
+	task->row_bytes_by_ns = NULL;
+	as_batch_ns_bytes_destroy(row_bytes_by_ns);
 
 	// Set in_doubt for keys associated this batch command when
 	// the command was not retried and split. If a split retry occurred,
@@ -4259,8 +4260,8 @@ as_batch_command_create(
 	// Reuse the user-batch sampler decision. The user batch already counted command.count.
 	// See as_event_command_apply_sample().
 	as_event_command_apply_sample(cmd, executor->executor.metrics_sample_decision, false);
-	// The caller sets the tally once the command is ready to execute.
-	bc->ns_bytes = NULL;
+	// The caller sets row_bytes_by_ns once the command is ready to execute.
+	bc->row_bytes_by_ns = NULL;
 	return bc;
 }
 
@@ -4311,14 +4312,14 @@ as_batch_execute_async(
 			as_batch_builder_set_node(&bb, batch_node->node);
 
 			const char* ns = as_batch_offsets_ns(as->cluster, &batch_node->offsets, records, NULL);
-			as_vector* ns_bytes = as_batch_ns_bytes_create(exec->metrics_sample_decision, ns);
-			bb.ns_bytes = ns_bytes;
+			as_vector* row_bytes_by_ns = as_batch_ns_bytes_create(exec->metrics_sample_decision, ns);
+			bb.row_bytes_by_ns = row_bytes_by_ns;
 
 			// Estimate buffer size.
 			status = as_batch_records_size(records, &batch_node->offsets, &bb, err);
 
 			if (status != AEROSPIKE_OK) {
-				as_batch_ns_bytes_destroy(ns_bytes);
+				as_batch_ns_bytes_destroy(row_bytes_by_ns);
 				as_event_executor_cancel(exec, i);
 				as_batch_release_nodes_cancel_async(batch_nodes, i);
 				break;
@@ -4337,7 +4338,7 @@ as_batch_execute_async(
 				if (cmd->write_len > bb.size) {
 					as_log_warn("Batch command buffer size %u exceeded capacity %zu", cmd->write_len, bb.size);
 				}
-				bc->ns_bytes = ns_bytes;
+				bc->row_bytes_by_ns = row_bytes_by_ns;
 				status = as_event_command_execute(cmd, err);
 			}
 			else {
@@ -4359,7 +4360,7 @@ as_batch_execute_async(
 				status = as_command_compress(err, ubuf, size, cmd->buf, &comp_size);
 
 				if (status != AEROSPIKE_OK) {
-					as_batch_ns_bytes_destroy(ns_bytes);
+					as_batch_ns_bytes_destroy(row_bytes_by_ns);
 					as_event_executor_cancel(exec, i);
 					// Current node not released, so start at current node.
 					as_batch_release_nodes_cancel_async(batch_nodes, i);
@@ -4368,7 +4369,7 @@ as_batch_execute_async(
 					break;
 				}
 				cmd->write_len = (uint32_t)comp_size;
-				bc->ns_bytes = ns_bytes;
+				bc->row_bytes_by_ns = row_bytes_by_ns;
 				status = as_event_command_execute(cmd, err);
 			}
 		}
@@ -4841,8 +4842,8 @@ as_batch_retry_command_create(
 	// Remaining keys are a new sub-batch under the same user-batch decision.
 	// See as_event_command_apply_sample().
 	as_event_command_apply_sample(cmd, parent->metrics_sample_decision, false);
-	// The caller sets the tally once the command is ready to schedule.
-	bc->ns_bytes = NULL;
+	// The caller sets row_bytes_by_ns once the command is ready to schedule.
+	bc->row_bytes_by_ns = NULL;
 	return bc;
 }
 
@@ -4905,7 +4906,7 @@ as_batch_retry_release_nodes(as_vector* bnodes)
 	for (uint32_t i = 0; i < n_bnodes; i++) {
 		as_node_release(bnode->node);
 		as_vector_destroy(&bnode->offsets);
-		as_batch_ns_bytes_destroy(bnode->ns_bytes);
+		as_batch_ns_bytes_destroy(bnode->row_bytes_by_ns);
 		bnode++;
 	}
 	as_vector_destroy(bnodes);
@@ -4934,7 +4935,7 @@ as_batch_retry_release_nodes_after_async(as_vector* bnodes)
 	for (uint32_t i = 0; i < n_bnodes; i++) {
 		as_vector_destroy(&bnode->offsets);
 		// NULL when the retry command took it.
-		as_batch_ns_bytes_destroy(bnode->ns_bytes);
+		as_batch_ns_bytes_destroy(bnode->row_bytes_by_ns);
 		bnode++;
 	}
 	as_vector_destroy(bnodes);
@@ -5105,7 +5106,7 @@ as_batch_retry_async(as_event_command* parent, bool timeout)
 			bnode->node = node;  // Transfer node
 			bnode->size = header_size + 5;  // Add n_offsets(4) + flags(1) to header.
 			as_vector_init(&bnode->offsets, sizeof(as_batch_retry_offset), n_offsets);
-			bnode->ns_bytes = as_batch_ns_bytes_create(parent->metrics_sample_decision, parent->ns);
+			bnode->row_bytes_by_ns = as_batch_ns_bytes_create(parent->metrics_sample_decision, parent->ns);
 		}
 
 		if (type != BATCH_MSG_REPEAT) {
@@ -5126,7 +5127,7 @@ as_batch_retry_async(as_event_command* parent, bool timeout)
 		}
 		bnode->size += off.size;
 		as_vector_append(&bnode->offsets, &off);
-		as_batch_ns_bytes_add(bnode->ns_bytes, key->ns, off.size, 0);
+		as_batch_ns_bytes_add(bnode->row_bytes_by_ns, key->ns, off.size, 0);
 	}
 
 	if (bnodes.size == 0) {
@@ -5179,8 +5180,8 @@ as_batch_retry_async(as_event_command* parent, bool timeout)
 			cmd->write_len = (uint32_t)as_batch_retry_write(cmd->buf, header, header_size,
 				header_flags, batch_field, &bnode->offsets);
 
-			bc->ns_bytes = bnode->ns_bytes;
-			bnode->ns_bytes = NULL;
+			bc->row_bytes_by_ns = bnode->row_bytes_by_ns;
+			bnode->row_bytes_by_ns = NULL;
 
 			// Retry command at the end of the queue so other commands have a chance to run first.
 			as_event_command_schedule(cmd);
@@ -5215,8 +5216,8 @@ as_batch_retry_async(as_event_command* parent, bool timeout)
 			}
 			cmd->write_len = (uint32_t)comp_size;
 
-			bc->ns_bytes = bnode->ns_bytes;
-			bnode->ns_bytes = NULL;
+			bc->row_bytes_by_ns = bnode->row_bytes_by_ns;
+			bnode->row_bytes_by_ns = NULL;
 
 			// Retry command at the end of the queue so other commands have a chance to run first.
 			as_event_command_schedule(cmd);

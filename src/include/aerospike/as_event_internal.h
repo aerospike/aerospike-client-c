@@ -177,6 +177,8 @@ typedef struct as_event_command {
 	as_latency_type latency_type;
 	// See as_command.metrics_sample_decision.
 	bool metrics_sample_decision;
+	// See as_command.metrics_whole_call.
+	bool metrics_whole_call;
 } as_event_command;
 
 typedef struct {
@@ -201,18 +203,23 @@ typedef struct as_event_executor {
 	bool valid;
 	// User-call sampler decision. Partition retries reuse it.
 	bool metrics_sample_decision;
+	// Start of the user call's cluster latency sample. 0 when not sampled.
+	// Partition retries reuse it. See as_cluster_add_call_latency().
+	uint64_t metrics_call_begin;
 } as_event_executor;
 
 /**
  * @private
- * Store a sampler decision on this command. count_command increments
- * cluster.command.count for a user call. Node sub-commands pass false.
- * See as_command.metrics_sample_decision.
+ * Store a sampler decision on this command. count_command is true when this
+ * command is the whole user call. It increments cluster.command.count and
+ * records v3 command latency. Node sub-commands pass false.
+ * See as_command.metrics_sample_decision and as_command.metrics_whole_call.
  */
 static inline void
 as_event_command_apply_sample(as_event_command* cmd, bool sampled, bool count_command)
 {
 	cmd->metrics_sample_decision = sampled;
+	cmd->metrics_whole_call = count_command;
 
 	if (cmd->metrics_sample_decision && count_command) {
 		as_incr_uint64(&cmd->cluster->command_count);
@@ -269,9 +276,32 @@ as_event_conn_begin(as_event_command* cmd)
 	}
 }
 
+/**
+ * @private
+ * Record the failure of this attempt once. Clears cmd->metrics so a later error
+ * path for the same attempt does not count it again. as_event_command_begin()
+ * sets it for the next attempt. See as_node_add_attempt_failure().
+ */
+static inline void
+as_event_add_attempt_failure(as_event_command* cmd, as_status status, bool server_timeout)
+{
+	as_ns_metrics* metrics = cmd->metrics;
+	cmd->metrics = NULL;
+	as_node_add_attempt_failure(metrics, status, server_timeout);
+}
+
 //---------------------------------
 // Common Functions
 //---------------------------------
+
+/**
+ * @private
+ * as_event_add_attempt_failure() for an error. A timeout with an empty message,
+ * or a message that starts with "Client timeout" or "Pipeline timeout", is a
+ * client timeout. Any other timeout came from the server.
+ */
+void
+as_event_add_attempt_error(as_event_command* cmd, as_error* err);
 
 as_status
 as_event_command_execute(as_event_command* cmd, as_error* err);
@@ -381,6 +411,11 @@ as_event_command_parse_info(as_event_command* cmd);
 
 void
 as_event_command_free(as_event_command* cmd);
+
+// Free the row bytes by namespace of cmd if cmd is an async batch node command.
+// Defined in aerospike_batch.c.
+void
+as_batch_async_ns_bytes_destroy(as_event_command* cmd);
 
 void
 as_event_connector_success(as_event_command* cmd);
@@ -978,6 +1013,8 @@ as_event_command_destroy(as_event_command* cmd)
 	if (cmd->node) {
 		as_node_release(cmd->node);
 	}
+
+	as_batch_async_ns_bytes_destroy(cmd);
 
 	if (cmd->ubuf) {
 		cf_free(cmd->ubuf);

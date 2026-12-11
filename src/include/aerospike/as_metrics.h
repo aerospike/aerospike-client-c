@@ -996,11 +996,12 @@ as_metrics_departed_destroy(struct as_cluster_s* cluster);
 
 /**
  * @private
- * Move a rejoined node's nodes_departed entry to as_node.metrics_prior.
+ * Move a rejoined node's nodes_departed entry to as_node.metrics_prior. Does nothing if the
+ * node has no entry.
  * Caller holds as_cluster.metrics_lock.
  */
 AS_EXTERN void
-as_metrics_node_rejoin(struct as_cluster_s* cluster, struct as_node_s* node);
+as_metrics_departed_move_to_prior(struct as_cluster_s* cluster, struct as_node_s* node);
 
 /**
  * Enable periodic metrics collection and the export timer.

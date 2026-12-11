@@ -1212,7 +1212,7 @@ TEST(metrics_rejoin_leaves_nodes_departed, "a node that rejoins before export le
 	}
 
 	pthread_mutex_lock(&cluster->metrics_lock);
-	as_metrics_node_rejoin(cluster, node);
+	as_metrics_departed_move_to_prior(cluster, node);
 	uint32_t prior_opened = 0;
 
 	if (node->metrics_prior) {

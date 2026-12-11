@@ -143,8 +143,10 @@ jobs:
           }
         }
       valgrind:    true
-      run-mac:     ${{ fromJSON(vars.PR_EXTRA_PLATFORMS || '{}').mac == true }}
-      run-windows: ${{ fromJSON(vars.PR_EXTRA_PLATFORMS || '{}').win == true }}
+      # CLIENT-6275: never schedule fork PRs on self-hosted macOS/Windows runners.
+      # Same-repo PRs and manual runs keep the extra platforms.
+      run-mac:     ${{ fromJSON(vars.PR_EXTRA_PLATFORMS || '{}').mac == true && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      run-windows: ${{ fromJSON(vars.PR_EXTRA_PLATFORMS || '{}').win == true && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
       enforce-doxygen-warnings: ${{ vars.ENFORCE_DOXYGEN_WARNINGS != 'false' }} # default on
     secrets: inherit
 

@@ -124,6 +124,21 @@ typedef struct as_metrics_latency_snapshot_s {
 	 * as_metrics_snapshot.latency_unit.
 	 */
 	uint64_t sum;
+
+	/**
+	 * Number of recorded samples. Equal to the sum of the bucket totals.
+	 */
+	uint64_t count;
+
+	/**
+	 * Smallest recorded sample, in the histogram unit. Zero when count is zero.
+	 */
+	uint64_t min;
+
+	/**
+	 * Largest recorded sample, in the histogram unit. Zero when count is zero.
+	 */
+	uint64_t max;
 } as_metrics_latency_snapshot;
 
 /**
@@ -381,7 +396,8 @@ typedef struct as_metrics_snapshot_s {
 	char* client_version;
 
 	/**
-	 * Application identifier. Empty string when unset.
+	 * Application identifier. When `as_config.app_id` is unset, this is the
+	 * client user name, or "not-set" without one.
 	 */
 	char* app_id;
 
@@ -402,7 +418,7 @@ typedef struct as_metrics_snapshot_s {
 	uint32_t recover_queue_size;
 
 	/**
-	 * Add-node failures in the most recent cluster tend iteration.
+	 * Peers that failed node validation. Cumulative since the cluster was created.
 	 */
 	uint32_t invalid_node_count;
 
@@ -430,13 +446,15 @@ typedef struct as_metrics_snapshot_s {
 	uint64_t delay_queue_timeout_count;
 
 	/**
-	 * Commands issued. Cumulative since the cluster started.
+	 * User calls chosen by the operational sampler. Cumulative since the
+	 * cluster started. Increments only while operational metrics are enabled.
 	 */
 	uint64_t command_count;
 
 	/**
-	 * Command retries since the cluster started. There can be multiple retries
-	 * for one command. Same counter as `as_cluster_stats.retry_count`.
+	 * Retries of sampled commands since the cluster started. There can be
+	 * multiple retries for one command. Increments only while operational
+	 * metrics are enabled. Same counter as `as_cluster_stats.retry_count`.
 	 */
 	uint64_t retry_count;
 
@@ -692,7 +710,14 @@ typedef struct as_metrics_policy_s {
 	 *   listeners are used, and leaves it as set for added exporters or an empty
 	 *   report_dir.
 	 *
-	 * Default: false
+	 * Default: true, so aerospike_enable_metrics() turns on metrics and
+	 * operational metrics, and applications that already call it keep their
+	 * latency and namespace metrics. This intentionally differs from dynamic
+	 * configuration, where extended.operational.enabled defaults to false and
+	 * metrics.enabled alone does not turn operational metrics on.
+	 * `as_config.policies.metrics` uses the dynamic configuration default. Set
+	 * extended.operational.enabled in the dynamic configuration file to make
+	 * both agree.
 	 */
 	bool operational_enabled;
 
@@ -998,6 +1023,8 @@ aerospike_get_metrics_snapshot(struct aerospike_s* as, as_error* err, as_metrics
 
 /**
  * Disable extended periodic cluster and node latency metrics.
+ * Each exporter receives a final snapshot, then collection and periodic export
+ * stop. Exporters are not destroyed. The application owns them.
  */
 AS_EXTERN as_status
 aerospike_disable_metrics(struct aerospike_s* as, as_error* err);

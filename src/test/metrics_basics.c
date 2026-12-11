@@ -441,24 +441,26 @@ metrics_read_cluster_line(const char* dir, char* line, size_t line_size)
 #endif
 }
 
-// Return true when the first "<type>[" entry on the line has a nonzero bucket.
+// Return true when any "<type>[" entry on the line has a nonzero bucket.
+// Each namespace has its own entry, and the empty namespace used by info and
+// admin commands can be written before the namespace under test.
 static bool
 metrics_file_line_has_latency(const char* line, const char* type)
 {
 	char token[16];
 	snprintf(token, sizeof(token), "%s[", type);
+	size_t token_len = strlen(token);
 	const char* p = strstr(line, token);
 
-	if (!p) {
-		return false;
-	}
+	while (p) {
+		p += token_len;
 
-	p += strlen(token);
-
-	for (; *p && *p != ']'; p++) {
-		if (*p >= '1' && *p <= '9') {
-			return true;
+		for (; *p && *p != ']'; p++) {
+			if (*p >= '1' && *p <= '9') {
+				return true;
+			}
 		}
+		p = strstr(p, token);
 	}
 	return false;
 }
@@ -586,10 +588,10 @@ metrics_identity_ok(const as_metrics_snapshot* metrics_snapshot)
 	return metrics_snapshot->nodes_departed_count == 0 && metrics_snapshot->nodes_departed == NULL;
 }
 
-// Each recorded sample is at least one unit because elapsed time rounds up, so the
-// sum is zero without samples and at least the number of samples otherwise.
+// count matches the bucket totals, and each recorded sample is at least one
+// unit because elapsed time rounds up.
 static bool
-metrics_latency_sum_ok(const as_metrics_latency_snapshot* latency_snapshot)
+metrics_latency_summary_ok(const as_metrics_latency_snapshot* latency_snapshot)
 {
 	uint64_t total = 0;
 
@@ -597,10 +599,16 @@ metrics_latency_sum_ok(const as_metrics_latency_snapshot* latency_snapshot)
 		total += latency_snapshot->buckets[k];
 	}
 
-	if (total == 0) {
-		return latency_snapshot->sum == 0;
+	if (total != latency_snapshot->count) {
+		return false;
 	}
-	return latency_snapshot->sum >= total;
+
+	if (latency_snapshot->count == 0) {
+		return latency_snapshot->sum == 0 && latency_snapshot->min == 0 && latency_snapshot->max == 0;
+	}
+	return latency_snapshot->min >= 1 && latency_snapshot->min <= latency_snapshot->max &&
+		latency_snapshot->sum >= latency_snapshot->count * latency_snapshot->min &&
+		latency_snapshot->sum <= latency_snapshot->count * latency_snapshot->max;
 }
 
 static const as_metrics_node_snapshot*
@@ -873,13 +881,19 @@ metrics_suite_cleanup(atf_suite* suite)
  * TEST CASES
  *****************************************************************************/
 
-TEST(metrics_policy_defaults, "metrics policy defaults leave operational and usage off")
+TEST(metrics_policy_defaults, "metrics policy defaults turn operational on and leave usage off")
 {
 	as_metrics_policy policy;
 	as_metrics_policy_init(&policy);
 
-	assert_false(policy.operational_enabled);
+	assert_true(policy.operational_enabled);
 	assert_false(policy.usage_enabled);
+
+	// The dynamic configuration base policy leaves operational off.
+	as_config config;
+	as_config_init(&config);
+	assert_false(config.policies.metrics.operational_enabled);
+	as_config_destroy(&config);
 	assert_int_eq(policy.sampler_range, 1);
 	assert_int_eq(policy.sampler_threshold, 1);
 	assert_false(policy.enable);
@@ -1011,10 +1025,36 @@ TEST(metrics_snapshot_before_enable, "on-demand snapshot works while periodic ex
 	as_metrics_snapshot_destroy(metrics_snapshot);
 }
 
-TEST(metrics_enable_leaves_operational_off, "aerospike_enable_metrics leaves operational and usage off by default")
+TEST(metrics_enable_turns_operational_on, "aerospike_enable_metrics turns operational on by default for added exporters")
+{
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	as_metrics_policy_add_exporter(&policy, &exporter->base);
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	as_metrics_snapshot* metrics_snapshot = NULL;
+	assert_int_eq(aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot), AEROSPIKE_OK);
+	bool operational = metrics_snapshot->operational_metrics_enabled;
+	bool usage = metrics_snapshot->usage_metrics_enabled;
+	as_metrics_snapshot_destroy(metrics_snapshot);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+	cf_free(exporter);
+
+	assert_true(operational);
+	assert_false(usage);
+}
+
+TEST(metrics_enable_operational_off, "operational_enabled false leaves operational and usage off")
 {
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = false;
 
 	as_error err;
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
@@ -1097,16 +1137,15 @@ TEST(metrics_operational_namespace_latency, "operational metrics copy namespace 
 	as_metrics_policy_destroy(&policy);
 }
 
-TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
+TEST(metrics_latency_summary, "latency histograms carry sum, count, min, and max")
 {
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
-	policy.operational_enabled = true;
 
 	as_error err;
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
-	assert_int_eq(metrics_put(&err, "metrics-sum-1"), AEROSPIKE_OK);
-	assert_int_eq(metrics_put(&err, "metrics-sum-2"), AEROSPIKE_OK);
+	assert_int_eq(metrics_put(&err, "metrics-summary-1"), AEROSPIKE_OK);
+	assert_int_eq(metrics_put(&err, "metrics-summary-2"), AEROSPIKE_OK);
 
 	as_metrics_snapshot* metrics_snapshot = NULL;
 	assert_int_eq(aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot), AEROSPIKE_OK);
@@ -1114,9 +1153,9 @@ TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
 
 	const as_metrics_latency_snapshot* command_write =
 		&metrics_snapshot->command_latencies[AS_LATENCY_TYPE_WRITE];
-	bool command_ok = metrics_latency_sum_ok(command_write) && command_write->sum >= 2;
+	bool command_ok = metrics_latency_summary_ok(command_write) && command_write->count == 2;
 	bool namespace_ok = true;
-	uint64_t namespace_write_sum = 0;
+	uint64_t namespace_write_count = 0;
 
 	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
 		const as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
@@ -1125,9 +1164,9 @@ TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
 			const as_metrics_namespace_snapshot* ns = &node_snapshot->namespaces[j];
 
 			for (uint8_t k = 0; k < AS_LATENCY_TYPE_MAX; k++) {
-				namespace_ok = namespace_ok && metrics_latency_sum_ok(&ns->latencies[k]);
+				namespace_ok = namespace_ok && metrics_latency_summary_ok(&ns->latencies[k]);
 			}
-			namespace_write_sum += ns->latencies[AS_LATENCY_TYPE_WRITE].sum;
+			namespace_write_count += ns->latencies[AS_LATENCY_TYPE_WRITE].count;
 		}
 	}
 	as_metrics_snapshot_destroy(metrics_snapshot);
@@ -1135,7 +1174,7 @@ TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
 
 	assert_true(command_ok);
 	assert_true(namespace_ok);
-	assert_true(namespace_write_sum >= 2);
+	assert_int_eq(namespace_write_count, 2);
 }
 
 TEST(metrics_rejoin_leaves_nodes_departed, "a node that rejoins before export leaves nodes_departed and keeps its counters")
@@ -1400,6 +1439,8 @@ metrics_dynamic_enable_operational(const char* yaml_body, bool file_exporter, bo
 
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
+	// Off, so a true result comes from dynamic configuration or the file exporter rule.
+	policy.operational_enabled = false;
 	policy.interval = 3600;
 
 	if (file_exporter) {
@@ -1953,24 +1994,21 @@ TEST(metrics_exporter_suspend, "an exporter is suspended after consecutive failu
 
 	// Disable joins the metrics thread, so these counts are stable.
 	//
-	// Three consecutive failures call the failing exporter, then skip it for the
-	// next three cycles. The healthy exporter runs on every cycle. The shortest
-	// periodic sequence that includes a skip is fail, fail, fail, skip:
-	// failing == 3 and healthy == 4.
+	// Three consecutive failures call the failing exporter, then suspend it. A
+	// suspended exporter is next offered on the 10th interval after that, which
+	// eight seconds does not reach. The healthy exporter runs on every cycle.
 	//
-	// Disable force-exports both exporters once, including a suspended one, so it
-	// adds 1 to each count and leaves the gap unchanged. healthy > failing means
-	// at least one cycle was skipped. Later cycles may call both again; after a
-	// skip the healthy count stays ahead.
+	// Disable force-exports both exporters once, including a suspended one, so
+	// failing == 4. healthy >= 5 shows that at least one cycle skipped the
+	// suspended exporter.
 	uint32_t failing_calls = as_load_uint32(&failing->calls);
 	uint32_t healthy_calls = as_load_uint32(&healthy->calls);
 	as_metrics_policy_destroy(&policy);
 	cf_free(failing);
 	cf_free(healthy);
 
-	assert_true(failing_calls >= 3);
-	assert_true(healthy_calls >= 4);
-	assert_true(healthy_calls > failing_calls);
+	assert_int_eq(failing_calls, 4);
+	assert_true(healthy_calls >= 5);
 }
 
 TEST(metrics_periodic_export_stops_on_disable, "disable stops the export thread and still exports once")
@@ -3170,7 +3208,6 @@ TEST(metrics_failed_attempt_adds_no_bytes, "a failed write adds one namespace er
 {
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
-	policy.operational_enabled = true;
 
 	as_error err;
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
@@ -3241,7 +3278,6 @@ TEST(metrics_async_failed_attempt_adds_no_bytes, "a failed async write adds one 
 
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
-	policy.operational_enabled = true;
 
 	as_error err;
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
@@ -3602,9 +3638,10 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_snapshot_without_cluster);
 	suite_add(metrics_snapshot_before_enable);
 	suite_add(metrics_export_interval);
-	suite_add(metrics_enable_leaves_operational_off);
+	suite_add(metrics_enable_turns_operational_on);
+	suite_add(metrics_enable_operational_off);
 	suite_add(metrics_operational_namespace_latency);
-	suite_add(metrics_latency_sum);
+	suite_add(metrics_latency_summary);
 	suite_add(metrics_rejoin_leaves_nodes_departed);
 	suite_add(metrics_departed_per_exporter);
 	suite_add(metrics_disable_exports_operational_latencies);

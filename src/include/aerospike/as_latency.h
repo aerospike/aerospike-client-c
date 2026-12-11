@@ -62,10 +62,13 @@ typedef struct as_latency_s {
 	as_metrics_latency_unit unit;
 
 	/**
-	 * Sum of the recorded samples, in the histogram unit. See
-	 * as_metrics_latency_snapshot.
+	 * Sum, count, min, and max of the recorded samples, in the histogram unit.
+	 * min is UINT64_MAX until the first sample. See as_metrics_latency_snapshot.
 	 */
 	uint64_t sum;
+	uint64_t count;
+	uint64_t min;
+	uint64_t max;
 	uint64_t buckets[];
 } as_latency;
 

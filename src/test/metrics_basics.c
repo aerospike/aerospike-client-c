@@ -2628,26 +2628,26 @@ TEST(metrics_async_batch_cluster_latency, "an async batch records one cluster la
 	assert_true(after.namespace_batch_latency > before.namespace_batch_latency);
 }
 
-TEST(metrics_batch_ns_bytes_share, "the byte shares of a mixed namespace batch add up to the total without overflow")
+TEST(metrics_batch_ns_bytes_prorate, "the prorated bytes of a mixed namespace batch add up to the total without overflow")
 {
 	// A 3 to 7 split of 1000 bytes.
-	assert_true(as_batch_ns_bytes_share(1000, 3, 10) == 300);
-	assert_true(as_batch_ns_bytes_share(1000, 10, 10) == 1000);
+	assert_true(as_batch_ns_bytes_prorate(1000, 3, 10) == 300);
+	assert_true(as_batch_ns_bytes_prorate(1000, 10, 10) == 1000);
 
 	// Three equal rows share 10 bytes as 3, 3, and 4.
-	assert_true(as_batch_ns_bytes_share(10, 1, 3) == 3);
-	assert_true(as_batch_ns_bytes_share(10, 2, 3) == 6);
-	assert_true(as_batch_ns_bytes_share(10, 3, 3) == 10);
+	assert_true(as_batch_ns_bytes_prorate(10, 1, 3) == 3);
+	assert_true(as_batch_ns_bytes_prorate(10, 2, 3) == 6);
+	assert_true(as_batch_ns_bytes_prorate(10, 3, 3) == 10);
 
 	// Compression makes the total smaller than the sum of the rows.
-	assert_true(as_batch_ns_bytes_share(5, 100, 200) == 2);
-	assert_true(as_batch_ns_bytes_share(5, 200, 200) == 5);
+	assert_true(as_batch_ns_bytes_prorate(5, 100, 200) == 2);
+	assert_true(as_batch_ns_bytes_prorate(5, 200, 200) == 5);
 
 	// A total or a product beyond 32 bits does not overflow.
-	assert_true(as_batch_ns_bytes_share(UINT64_C(1) << 40, UINT64_C(1) << 19, UINT64_C(1) << 20) ==
+	assert_true(as_batch_ns_bytes_prorate(UINT64_C(1) << 40, UINT64_C(1) << 19, UINT64_C(1) << 20) ==
 		UINT64_C(1) << 39);
-	assert_true(as_batch_ns_bytes_share(UINT64_MAX, 1, 1) == UINT64_MAX);
-	assert_true(as_batch_ns_bytes_share(0, 5, 10) == 0);
+	assert_true(as_batch_ns_bytes_prorate(UINT64_MAX, 1, 1) == UINT64_MAX);
+	assert_true(as_batch_ns_bytes_prorate(0, 5, 10) == 0);
 }
 
 // Copy the name of a namespace other than "test" into name. Return false if the server has none.
@@ -3639,7 +3639,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_async_batch_single_key);
 	suite_add(metrics_batch_cluster_latency);
 	suite_add(metrics_async_batch_cluster_latency);
-	suite_add(metrics_batch_ns_bytes_share);
+	suite_add(metrics_batch_ns_bytes_prorate);
 	suite_add(metrics_batch_mixed_namespace_bytes);
 	suite_add(metrics_async_batch_mixed_namespace_bytes);
 	suite_add(metrics_batch_keys_mixed_namespace_bytes);

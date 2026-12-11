@@ -370,17 +370,26 @@ as_batch_ns_bytes_clear_in(as_vector* tally)
 	}
 }
 
-// Return total * cumulative / sum without overflow. sum must not be zero and cumulative must not
-// exceed sum. Row bytes of one command are far below 4 GB, so (total % sum) * cumulative fits.
+// Return actual_bytes * row_bytes_through / row_bytes_total, rounded down, without overflow.
+// row_bytes_total must not be zero and row_bytes_through must not exceed it. Row bytes of one
+// command are far below 4 GB, so (actual_bytes % row_bytes_total) * row_bytes_through fits. See
+// as_batch_ns_bytes_record() for what it is used for.
 uint64_t
-as_batch_ns_bytes_share(uint64_t total, uint64_t cumulative, uint64_t sum)
+as_batch_ns_bytes_prorate(
+	uint64_t actual_bytes, uint64_t row_bytes_through, uint64_t row_bytes_total
+	)
 {
-	return (total / sum) * cumulative + ((total % sum) * cumulative) / sum;
+	return (actual_bytes / row_bytes_total) * row_bytes_through +
+		((actual_bytes % row_bytes_total) * row_bytes_through) / row_bytes_total;
 }
 
 // Add the request and response bytes of one attempt of a node command to the namespaces of its
-// rows. Each namespace gets the share of the total that its rows have of all rows, so the
-// namespaces add up to the total even when the command was compressed or has framing bytes.
+// rows. Only the whole command has an exact number of bytes. The rows have none of their own,
+// because compression covers the whole message and the framing bytes belong to no row. Each
+// namespace therefore gets the actual bytes in proportion to the bytes of its rows, so the
+// namespaces add up to the actual total, as a command of one namespace does. A namespace records
+// as_batch_ns_bytes_prorate() through its own rows minus what the earlier namespaces recorded, so
+// rounding never loses or adds a byte.
 // Bytes with no row, such as a response that has only its last message, go to metrics, which are
 // the metrics of the command's own namespace. The response bytes of the tally are consumed. See
 // as_batch_ns_bytes_clear_in().
@@ -422,13 +431,13 @@ as_batch_ns_bytes_record(
 		cumulative_in += entry->in;
 
 		if (sum_out > 0) {
-			uint64_t recorded = as_batch_ns_bytes_share(bytes_out, cumulative_out, sum_out);
+			uint64_t recorded = as_batch_ns_bytes_prorate(bytes_out, cumulative_out, sum_out);
 			as_node_add_bytes_out(ns_metrics, recorded - recorded_out);
 			recorded_out = recorded;
 		}
 
 		if (sum_in > 0) {
-			uint64_t recorded = as_batch_ns_bytes_share(bytes_in, cumulative_in, sum_in);
+			uint64_t recorded = as_batch_ns_bytes_prorate(bytes_in, cumulative_in, sum_in);
 			as_node_add_bytes_in(ns_metrics, recorded - recorded_in);
 			recorded_in = recorded;
 		}

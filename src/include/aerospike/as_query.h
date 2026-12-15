@@ -671,6 +671,8 @@ typedef struct as_query_s {
 	 * - as_query_select_inita() - To initialize on the stack.
 	 *
 	 * Use as_query_select() to populate.
+	 *
+	 * Mutually exclusive with ops. Setting both results in AEROSPIKE_ERR_PARAM.
 	 */
 	as_query_bins select;
 
@@ -695,6 +697,8 @@ typedef struct as_query_s {
 	/**
 	 * Perform write operations on a background query.
 	 * If ops is set, ops will be destroyed when as_query_destroy() is called.
+	 *
+	 * Mutually exclusive with select. Setting both results in AEROSPIKE_ERR_PARAM.
 	 */
 	struct as_operations_s* ops;
 

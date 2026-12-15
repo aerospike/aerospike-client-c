@@ -407,8 +407,8 @@ as_scan_command_size(
 
 	// Providing bin names (via .select) and operations to perform (via .ops) at the same time is not allowed.
 	if (scan->select.size > 0 && as_operations_defined(scan->ops)) {
-		// This will become an AEROSPIKE_ERR_PARAM error in the next major release of the client.
-		as_log_warn("Operations and bin names are mutually exclusive.");
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"Operations and bin names are mutually exclusive.");
 	}
 
 	if (sb->np) {

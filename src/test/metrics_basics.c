@@ -72,6 +72,9 @@ typedef struct metrics_test_exporter_s {
 	uint32_t departed_failed_calls;
 	// uint8_t for as_load_uint8() and as_store_uint8(), which every platform has.
 	uint8_t fail;
+	// While hold is set, an export increments held and waits until hold is cleared.
+	uint8_t hold;
+	uint32_t held;
 	bool last_operational;
 	uint64_t last_mem;
 	uint64_t last_write_latency;
@@ -142,6 +145,14 @@ metrics_test_export(
 	as_metrics_exporter* exporter, as_error* err, const as_metrics_snapshot* metrics_snapshot)
 {
 	metrics_test_exporter* self = (metrics_test_exporter*)exporter;
+
+	if (as_load_uint8(&self->hold)) {
+		as_incr_uint32(&self->held);
+
+		for (int i = 0; i < 1000 && as_load_uint8(&self->hold); i++) {
+			as_sleep(10);
+		}
+	}
 	as_incr_uint32(&self->calls);
 
 	if (metrics_snapshot && metrics_snapshot->metrics_enabled) {
@@ -1312,6 +1323,51 @@ TEST(metrics_departed_per_exporter, "a failing exporter still gets a departed no
 	assert_true(failing_recovered);
 	assert_int_eq(failing_ok, 1);
 	assert_int_eq(healthy_ok, 1);
+}
+
+TEST(metrics_export_outside_lock, "an exporter runs without the metrics lock and a node that departs meanwhile is exported next")
+{
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+	exporter->hold = 1;
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	strcpy(policy.export_interval, "50ms");
+	as_metrics_policy_add_exporter(&policy, &exporter->base);
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	as_cluster* cluster = as->cluster;
+	bool held = metrics_wait_count(&exporter->held, 1);
+
+	// Tend takes this lock. It must be free while the exporter runs.
+	int lock_rc = pthread_mutex_trylock(&cluster->metrics_lock);
+	as_status close_status = AEROSPIKE_ERR_CLIENT;
+
+	if (lock_rc == 0) {
+		// A node departs after the held export's snapshot. See
+		// metrics_departed_per_exporter.
+		as_node* node = as_node_get_random(cluster);
+
+		if (node) {
+			close_status = as_metrics_runtime_node_close(&err, cluster, node);
+			as_node_release(node);
+		}
+		pthread_mutex_unlock(&cluster->metrics_lock);
+	}
+
+	as_store_uint8(&exporter->hold, 0);
+	bool departed_exported = metrics_wait_count(&exporter->departed_ok_calls, 1);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+	cf_free(exporter);
+
+	assert_true(held);
+	assert_int_eq(lock_rc, 0);
+	assert_int_eq(close_status, AEROSPIKE_OK);
+	assert_true(departed_exported);
 }
 
 TEST(metrics_disable_skips_added_exporters, "disable does not call an added exporter and a pull keeps the final latencies")
@@ -3792,6 +3848,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_latency_summary);
 	suite_add(metrics_rejoin_leaves_nodes_departed);
 	suite_add(metrics_departed_per_exporter);
+	suite_add(metrics_export_outside_lock);
 	suite_add(metrics_disable_skips_added_exporters);
 	suite_add(metrics_async_conn_latency);
 	suite_add(metrics_latency_unit_microseconds);

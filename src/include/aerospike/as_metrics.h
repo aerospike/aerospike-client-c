@@ -580,6 +580,8 @@ typedef struct as_metrics_snapshot_s {
 
 /**
  * Export one snapshot. The snapshot is valid only for this call.
+ * Periodic exports run on the metrics thread without the client's metrics lock,
+ * so a slow export does not delay cluster tend.
  * Return AEROSPIKE_OK on success. The client isolates a failure to this exporter.
  * A returned error, or a call that takes longer than 10 seconds, is a failed
  * export. The client does not interrupt a slow call. After 3 consecutive failed

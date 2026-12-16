@@ -434,7 +434,7 @@ struct as_metrics_runtime_s {
 	bool thread_running;
 };
 
-static as_status as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool force, as_error* err);
+static as_status as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool final_export, as_error* err);
 static void as_metrics_runtime_free(as_metrics_runtime* rt);
 static void as_metrics_snapshot_clone_nodes_departed(const as_cluster* cluster, as_metrics_snapshot* snap);
 static void as_metrics_node_snapshot_merge(as_metrics_node_snapshot* snap, const as_metrics_node_snapshot* prev);
@@ -1369,7 +1369,9 @@ as_metrics_departed_drain(as_cluster* cluster, as_metrics_runtime* rt)
 }
 
 static void
-as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_snapshot* snap, bool force)
+as_metrics_export_slots(
+	as_cluster* cluster, as_metrics_runtime* rt, as_metrics_snapshot* snap, bool final_export
+	)
 {
 	// Each exporter gets the departed entries it has not exported, so an exporter
 	// that fails or is suspended still gets a departed node's final sample later.
@@ -1384,7 +1386,14 @@ as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_
 	for (uint32_t i = 0; i < rt->slots->size; i++) {
 		as_metrics_exporter_slot* slot = as_vector_get(rt->slots, i);
 
-		if (!force && slot->suspend_remaining > 0) {
+		// The final export on disable goes only to the client-owned file exporter,
+		// even when it is suspended, so the log ends with a final cluster line.
+		// Exporters the application added are not called once metrics are disabled.
+		if (final_export && !slot->owned) {
+			continue;
+		}
+
+		if (!final_export && slot->suspend_remaining > 0) {
 			slot->suspend_remaining--;
 			continue;
 		}
@@ -1445,6 +1454,23 @@ as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_
 }
 
 static bool
+as_metrics_runtime_has_owned_exporter(as_metrics_runtime* rt)
+{
+	if (!rt->slots) {
+		return false;
+	}
+
+	for (uint32_t i = 0; i < rt->slots->size; i++) {
+		as_metrics_exporter_slot* slot = as_vector_get(rt->slots, i);
+
+		if (slot->owned) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
 as_metrics_runtime_has_file_exporter(as_metrics_runtime* rt)
 {
 	if (!rt->slots) {
@@ -1462,7 +1488,7 @@ as_metrics_runtime_has_file_exporter(as_metrics_runtime* rt)
 }
 
 static as_status
-as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool force, as_error* err)
+as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool final_export, as_error* err)
 {
 	as_metrics_snapshot* snap = NULL;
 	// One snapshot is shared by every exporter. When the file exporter is present,
@@ -1481,7 +1507,7 @@ as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool forc
 	}
 
 	as_metrics_snapshot_clone_nodes_departed(cluster, snap);
-	as_metrics_export_slots(cluster, rt, snap, force);
+	as_metrics_export_slots(cluster, rt, snap, final_export);
 	as_metrics_departed_drain(cluster, rt);
 	as_metrics_snapshot_destroy(snap);
 	return AEROSPIKE_OK;
@@ -1843,7 +1869,9 @@ as_metrics_runtime_disable(as_error* err, as_cluster* cluster)
 	as_error export_err;
 	as_error_reset(&export_err);
 
-	if (rt && rt->slots && rt->slots->size > 0) {
+	// Only the client-owned file exporter gets a final export. See
+	// as_metrics_export_slots().
+	if (rt && as_metrics_runtime_has_owned_exporter(rt)) {
 		status = as_metrics_runtime_export(cluster, rt, true, &export_err);
 	}
 

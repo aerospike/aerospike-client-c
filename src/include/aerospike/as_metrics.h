@@ -841,6 +841,8 @@ as_metrics_policy_set_report_dir(as_metrics_policy* policy, const char* report_d
 /**
  * Append an exporter. The application owns `exporter` and destroys it after
  * metrics are disabled. The snapshot passed to export_fn is valid only for that call.
+ * The exporter is called only by the periodic export. Disabling metrics stops
+ * those calls and does not call the exporter again.
  */
 static inline void
 as_metrics_policy_add_exporter(as_metrics_policy* policy, as_metrics_exporter* exporter)
@@ -963,7 +965,8 @@ as_metrics_runtime_enable(as_error* err, struct as_cluster_s* cluster, const as_
 
 /**
  * @private
- * Stop the metrics thread, push a final snapshot, and release client-owned exporters.
+ * Stop the metrics thread, write a final snapshot to the client-owned file exporter,
+ * and release it. Exporters the application added are not called.
  * Called with cluster->metrics_lock held. May drop and reacquire that lock to join the thread.
  */
 AS_EXTERN as_status
@@ -1013,6 +1016,9 @@ aerospike_get_metrics_snapshot(struct aerospike_s* as, as_error* err, as_metrics
 
 /**
  * Disable extended periodic cluster and node latency metrics.
+ * Stops collection and periodic export. Exporters added with
+ * as_metrics_policy_add_exporter() are not called again. The file exporter that
+ * enable installed from report_dir writes a final cluster line and closes its file.
  */
 AS_EXTERN as_status
 aerospike_disable_metrics(struct aerospike_s* as, as_error* err);

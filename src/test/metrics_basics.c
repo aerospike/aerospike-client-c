@@ -1274,7 +1274,7 @@ TEST(metrics_departed_per_exporter, "a failing exporter still gets a departed no
 	assert_int_eq(healthy_ok, 1);
 }
 
-TEST(metrics_disable_exports_operational_latencies, "disable exports the final namespace latencies")
+TEST(metrics_disable_skips_added_exporters, "disable does not call an added exporter and a pull keeps the final latencies")
 {
 	metrics_test_exporter* exporter = metrics_exporter_new(false);
 
@@ -1290,24 +1290,27 @@ TEST(metrics_disable_exports_operational_latencies, "disable exports the final n
 	assert_int_eq(metrics_put(&err, "metrics-disable-latency"), AEROSPIKE_OK);
 	assert_int_eq(aerospike_disable_metrics(as, &err), AEROSPIKE_OK);
 
-	bool operational = exporter->last_operational;
-	uint64_t mem = exporter->last_mem;
-	uint64_t write_latency = exporter->last_write_latency;
 	uint32_t calls = as_load_uint32(&exporter->calls);
 
+	// The final values are still available on demand after disable.
 	as_metrics_snapshot* metrics_snapshot = NULL;
-	assert_int_eq(aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot), AEROSPIKE_OK);
-	bool metrics_off = metrics_snapshot && !metrics_snapshot->metrics_enabled;
-	as_metrics_snapshot_destroy(metrics_snapshot);
+	as_status status = aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot);
+	bool metrics_off = false;
+	uint64_t write_latency = 0;
+
+	if (status == AEROSPIKE_OK) {
+		metrics_off = !metrics_snapshot->metrics_enabled;
+		write_latency = metrics_write_latency_total(metrics_snapshot);
+		as_metrics_snapshot_destroy(metrics_snapshot);
+	}
 
 	as_metrics_policy_destroy(&policy);
 	cf_free(exporter);
 
-	assert_int_eq(calls, 1);
-	assert_true(operational);
-	assert_true(mem > 0);
-	assert_true(write_latency > 0);
+	assert_int_eq(calls, 0);
+	assert_int_eq(status, AEROSPIKE_OK);
 	assert_true(metrics_off);
+	assert_true(write_latency > 0);
 }
 
 static void
@@ -1800,11 +1803,15 @@ TEST(metrics_exporter_suppresses_file, "a registered exporter receives the snaps
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
 	as_metrics_policy_set_report_dir(&policy, dir);
+	strcpy(policy.export_interval, "50ms");
 	as_metrics_policy_add_exporter(&policy, &exporter->base);
 
 	as_error err;
 	as_status status = metrics_enable(&policy, &err);
-	uint32_t calls_before_disable = as_load_uint32(&exporter->calls);
+
+	for (int i = 0; i < 200 && as_load_uint32(&exporter->calls) == 0; i++) {
+		as_sleep(10);
+	}
 
 	metrics_disable();
 
@@ -1815,8 +1822,7 @@ TEST(metrics_exporter_suppresses_file, "a registered exporter receives the snaps
 	cf_free(exporter);
 
 	assert_int_eq(status, AEROSPIKE_OK);
-	assert_int_eq(calls_before_disable, 0);
-	assert_int_eq(calls, 1);
+	assert_true(calls >= 1);
 	assert_int_eq(logs, 0);
 }
 
@@ -1915,20 +1921,31 @@ TEST(metrics_exporter_isolation, "one exporter failure does not skip the others"
 
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
+	strcpy(policy.export_interval, "200ms");
 	as_metrics_policy_add_exporter(&policy, &failing->base);
 	as_metrics_policy_add_exporter(&policy, &healthy->base);
 
 	as_error err;
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
 
-	// Disable force-exports every exporter. A failure is isolated to that exporter.
-	assert_int_eq(aerospike_disable_metrics(as, &err), AEROSPIKE_OK);
-	assert_int_eq(as_load_uint32(&failing->calls), 1);
-	assert_int_eq(as_load_uint32(&healthy->calls), 1);
+	// Disable right after the first periodic export, well before the 3 failures
+	// that would suspend the failing exporter.
+	for (int i = 0; i < 300 && as_load_uint32(&healthy->calls) == 0; i++) {
+		as_sleep(10);
+	}
 
+	assert_int_eq(aerospike_disable_metrics(as, &err), AEROSPIKE_OK);
+
+	// Disable joins the metrics thread, so these counts are stable. A failure is
+	// isolated to that exporter, so both are called on every export.
+	uint32_t failing_calls = as_load_uint32(&failing->calls);
+	uint32_t healthy_calls = as_load_uint32(&healthy->calls);
 	as_metrics_policy_destroy(&policy);
 	cf_free(failing);
 	cf_free(healthy);
+
+	assert_true(healthy_calls >= 1);
+	assert_int_eq(failing_calls, healthy_calls);
 }
 
 TEST(metrics_exporter_suspend, "a suspended exporter is retried on every 10th export")
@@ -1950,8 +1967,7 @@ TEST(metrics_exporter_suspend, "a suspended exporter is retried on every 10th ex
 	metrics_disable();
 
 	// Disable joins the metrics thread, so these counts are stable. Both
-	// exporters see the same periodic exports, and disable force-exports each
-	// once more, including a suspended one.
+	// exporters see the same periodic exports. Disable does not call either.
 	uint32_t failing_calls = as_load_uint32(&failing->calls);
 	uint32_t healthy_calls = as_load_uint32(&healthy->calls);
 	as_metrics_policy_destroy(&policy);
@@ -1959,7 +1975,7 @@ TEST(metrics_exporter_suspend, "a suspended exporter is retried on every 10th ex
 	cf_free(healthy);
 
 	// The healthy exporter runs on every periodic export.
-	uint32_t periodic = healthy_calls - 1;
+	uint32_t periodic = healthy_calls;
 
 	// Exports 1 to 3 fail and suspend the exporter. It is retried on exports
 	// 13, 23, 33, and so on, and each failed retry keeps it suspended.
@@ -1970,7 +1986,7 @@ TEST(metrics_exporter_suspend, "a suspended exporter is retried on every 10th ex
 	}
 
 	assert_true(periodic >= 13);
-	assert_int_eq(failing_calls, expected + 1);
+	assert_int_eq(failing_calls, expected);
 }
 
 TEST(metrics_exporter_resumes, "a suspended exporter that succeeds is called on every export again")
@@ -2091,7 +2107,7 @@ TEST(metrics_disable_freezes_failure_counters, "connection failure counters stay
 	assert_int_eq(disabled_validation, enabled_validation);
 }
 
-TEST(metrics_periodic_export_stops_on_disable, "disable stops the export thread and still exports once")
+TEST(metrics_periodic_export_stops_on_disable, "disable stops the periodic export")
 {
 	metrics_test_exporter* exporter = metrics_exporter_new(false);
 
@@ -2106,11 +2122,12 @@ TEST(metrics_periodic_export_stops_on_disable, "disable stops the export thread 
 	as_sleep(3000);
 	assert_true(as_load_uint32(&exporter->enabled_calls) >= 1);
 
-	uint32_t calls = as_load_uint32(&exporter->calls);
 	assert_int_eq(aerospike_disable_metrics(as, &err), AEROSPIKE_OK);
 
+	// Disable joins the metrics thread. That disable makes no export of its own
+	// is checked by metrics_disable_skips_added_exporters, which has no periodic
+	// export to race with.
 	uint32_t after_disable = as_load_uint32(&exporter->calls);
-	assert_true(after_disable > calls);
 
 	as_sleep(1500);
 	assert_int_eq(as_load_uint32(&exporter->calls), after_disable);
@@ -3725,7 +3742,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_latency_sum);
 	suite_add(metrics_rejoin_leaves_nodes_departed);
 	suite_add(metrics_departed_per_exporter);
-	suite_add(metrics_disable_exports_operational_latencies);
+	suite_add(metrics_disable_skips_added_exporters);
 	suite_add(metrics_async_conn_latency);
 	suite_add(metrics_latency_unit_microseconds);
 	suite_add(metrics_labels);

@@ -6271,13 +6271,25 @@ cw_read(as_node* node, cw_counts* c)
 }
 
 // The failure counters record only while metrics and operational metrics are both enabled. See
-// as_cluster_operational_recording(). Set them only around a failing call: a successful connect
+// as_cluster_operational_recording(). Enable them only around a failing call: a successful connect
 // would then record its latency.
 static void
-cw_metrics(as_cluster* cluster, bool on)
+cw_metrics(aerospike* client, bool on)
 {
-	cluster->metrics_enabled = on;
-	cluster->metrics_operational_enabled = on;
+	as_error err;
+
+	if (!on) {
+		aerospike_disable_metrics(client, &err);
+		return;
+	}
+
+	as_metrics_policy policy;
+	as_metrics_policy_init(&policy);
+	// Empty report_dir installs no file exporter.
+	policy.report_dir[0] = '\0';
+	policy.operational_enabled = true;
+	aerospike_enable_metrics(client, &err, &policy);
+	as_metrics_policy_destroy(&policy);
 }
 
 // Start n, which owns every partition, as the only node of a client, and return its node
@@ -6426,7 +6438,7 @@ TEST(nodes_connect_wait_tend_login_silent,
 	uint32_t logins = fnode_get(&n, &n.logins);
 
 	// A tend ends by resetting the error rate of every node, once per error_rate_window tends.
-	cw_metrics(cluster, true);
+	cw_metrics(env.client, true);
 	log_count_start("Connect timed out");
 	pthread_mutex_lock(&cluster->tend_lock);
 	uint32_t window = cluster->error_rate_window;
@@ -6438,7 +6450,7 @@ TEST(nodes_connect_wait_tend_login_silent,
 	cluster->error_rate_window = window;
 	pthread_mutex_unlock(&cluster->tend_lock);
 	uint32_t logged = log_count_stop();
-	cw_metrics(cluster, false);
+	cw_metrics(env.client, false);
 	cw_read(node, &after);
 	uint32_t logins_after = fnode_get(&n, &n.logins);
 	bool kept = holds_name(cluster, node);
@@ -6522,10 +6534,10 @@ TEST(nodes_connect_wait_peer_single_address_counters,
 
 	uint32_t open = as_load_uint32(&cluster->metrics_validation_open_failures);
 	uint32_t auth = as_load_uint32(&cluster->metrics_validation_auth_failures);
-	cw_metrics(cluster, true);
+	cw_metrics(env.client, true);
 	stagger_result r;
 	validate(cluster, hostname, port, &r);
-	cw_metrics(cluster, false);
+	cw_metrics(env.client, false);
 	uint32_t open_after = as_load_uint32(&cluster->metrics_validation_open_failures);
 	uint32_t auth_after = as_load_uint32(&cluster->metrics_validation_auth_failures);
 
@@ -6547,16 +6559,15 @@ cw_command_silent(atf_test_result* __result__, bool user, uint32_t total, uint32
 	DISCOVERY_SCOPED(fnode, n, fnode_stop);
 	as_node* node = cw_command_node(&env, &n, user);
 	assert_not_null(node);
-	as_cluster* cluster = env.client->cluster;
 	assert_silent(&n, node);
 
 	cw_counts before;
 	cw_counts after;
 	cw_read(node, &before);
-	cw_metrics(cluster, true);
+	cw_metrics(env.client, true);
 	cw_get r;
 	cw_key_get(env.client, total, socket, connect, &r);
-	cw_metrics(cluster, false);
+	cw_metrics(env.client, false);
 	cw_read(node, &after);
 	as_node_release(node);
 	info("%d %s", r.status, r.err.message);
@@ -6601,7 +6612,7 @@ TEST(nodes_connect_wait_command_all_zero_2000,
 	// The command runs on a thread, so that a connect that is not bounded does not hold the test:
 	// after 4 seconds the node stops, and the next retransmitted SYN gets a reset.
 	cw_get_thread t = {.client = env.client};
-	cw_metrics(env.client->cluster, true);
+	cw_metrics(env.client, true);
 	pthread_t thread;
 	bool created = pthread_create(&thread, NULL, cw_get_run, &t) == 0;
 	bool halted = false;
@@ -6619,7 +6630,7 @@ TEST(nodes_connect_wait_command_all_zero_2000,
 		}
 		pthread_join(thread, NULL);
 	}
-	cw_metrics(env.client->cluster, false);
+	cw_metrics(env.client, false);
 	cw_read(node, &after);
 	as_node_release(node);
 	info("%d %s", t.r.status, t.r.err.message);
@@ -6649,7 +6660,7 @@ TEST(nodes_connect_wait_info_zero_timeout_2000,
 	// The info command runs on a thread, so that a connect that is not bounded does not hold the
 	// test: after 4 seconds the node stops, and the next retransmitted SYN gets a reset.
 	cw_info_thread t = {.client = env.client, .node = node};
-	cw_metrics(env.client->cluster, true);
+	cw_metrics(env.client, true);
 	pthread_t thread;
 	bool created = pthread_create(&thread, NULL, cw_info_run, &t) == 0;
 	bool halted = false;
@@ -6667,7 +6678,7 @@ TEST(nodes_connect_wait_info_zero_timeout_2000,
 		}
 		pthread_join(thread, NULL);
 	}
-	cw_metrics(env.client->cluster, false);
+	cw_metrics(env.client, false);
 	cw_read(node, &after);
 	as_node_release(node);
 	info("%d %s", t.r.status, t.r.err.message);
@@ -6704,7 +6715,7 @@ TEST(nodes_connect_wait_min_conns_no_unconnected_socket,
 	cw_counts after;
 	cw_read(node, &before);
 	pool->min_size = 2;
-	cw_metrics(cluster, true);
+	cw_metrics(env.client, true);
 	uint64_t begin = cf_getms();
 
 	// The balance runs on the tend thread, under its lock.
@@ -6712,7 +6723,7 @@ TEST(nodes_connect_wait_min_conns_no_unconnected_socket,
 	as_node_balance_connections(node);
 	pthread_mutex_unlock(&cluster->tend_lock);
 	uint64_t elapsed = cf_getms() - begin;
-	cw_metrics(cluster, false);
+	cw_metrics(env.client, false);
 	pool->min_size = 0;
 	cw_read(node, &after);
 	as_node_release(node);
@@ -6780,14 +6791,14 @@ TEST(nodes_connect_wait_multi_address_silent_primary_stops,
 	char expected[128];
 	snprintf(expected, sizeof(expected), "Connect timed out: %s %s:%u", MOVE_NODE, FIRST, a.port);
 
-	cw_metrics(env.client->cluster, true);
+	cw_metrics(env.client, true);
 	as_error err;
 	as_socket sock;
 	uint64_t begin = cf_getms();
 	as_status status = as_node_get_connection(&err, node, NULL, as_socket_deadline(CW_CONN_MS),
 		&sock, NULL);
 	uint64_t elapsed = cf_getms() - begin;
-	cw_metrics(env.client->cluster, false);
+	cw_metrics(env.client, false);
 	cw_close(node, status, &sock);
 	cw_read(node, &after);
 	uint32_t accepts_after = fnode_get(&b, &b.accepts);
@@ -6852,14 +6863,14 @@ cw_refused_fails_over(atf_test_result* __result__, uint32_t refused)
 	as_sleep(100);
 	int fds = discovery_fd_count();
 
-	cw_metrics(env.client->cluster, true);
+	cw_metrics(env.client, true);
 	as_error err;
 	as_socket sock;
 	uint64_t begin = cf_getms();
 	as_status status = as_node_get_connection(&err, node, NULL, as_socket_deadline(CW_LONG_MS),
 		&sock, NULL);
 	uint64_t elapsed = cf_getms() - begin;
-	cw_metrics(env.client->cluster, false);
+	cw_metrics(env.client, false);
 	cw_close(node, status, &sock);
 	cw_read(node, &after);
 	bool at_b = node_at(node, &b);
@@ -6928,12 +6939,12 @@ TEST(nodes_connect_wait_tls_refused_address_renews_socket,
 	as_sleep(100);
 	int fds = discovery_fd_count();
 
-	cw_metrics(cluster, true);
+	cw_metrics(env.client, true);
 	as_error err;
 	as_socket sock;
 	as_status status = as_node_get_connection(&err, node, NULL, as_socket_deadline(CW_LONG_MS),
 		&sock, NULL);
-	cw_metrics(cluster, false);
+	cw_metrics(env.client, false);
 	cw_close(node, status, &sock);
 	cw_read(node, &after);
 	uint32_t handshakes_after = as_load_uint32(&node->conn_tls_handshake_failures);
@@ -6977,14 +6988,14 @@ TEST(nodes_connect_wait_all_refused_addresses_raise_error_rate,
 	cw_read(node, &before);
 	as_sleep(100);
 
-	cw_metrics(env.client->cluster, true);
+	cw_metrics(env.client, true);
 	as_error err;
 	as_socket sock;
 	uint64_t begin = cf_getms();
 	as_status status = as_node_get_connection(&err, node, NULL, as_socket_deadline(CW_LONG_MS),
 		&sock, NULL);
 	uint64_t elapsed = cf_getms() - begin;
-	cw_metrics(env.client->cluster, false);
+	cw_metrics(env.client, false);
 	cw_close(node, status, &sock);
 	cw_read(node, &after);
 	as_node_release(node);

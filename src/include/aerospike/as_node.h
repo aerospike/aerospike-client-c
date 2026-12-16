@@ -865,8 +865,9 @@ as_node_incr_sync_conns_aborted(as_node* node)
 /**
  * @private
  * Record connection.open.failure when operational metrics are enabled.
+ * Exported for the Windows test link.
  */
-void
+AS_EXTERN void
 as_node_add_conn_open_failure(as_node* node);
 
 /**

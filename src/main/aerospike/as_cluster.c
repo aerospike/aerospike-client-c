@@ -931,7 +931,7 @@ as_cluster_find_node_by_reference(as_vector* /* <as_node*> */ nodes_to_remove, a
 bool
 as_cluster_sample_operational(as_cluster* cluster)
 {
-	if (!cluster->metrics_enabled || !cluster->metrics_operational_enabled) {
+	if (!as_cluster_operational_recording(cluster)) {
 		return false;
 	}
 

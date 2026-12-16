@@ -391,7 +391,8 @@ typedef struct as_metrics_snapshot_s {
 	char* client_version;
 
 	/**
-	 * Application identifier. Empty string when unset.
+	 * Application identifier. as_config.app_id when set, otherwise the
+	 * authenticated user name, otherwise "not-set".
 	 */
 	char* app_id;
 
@@ -563,6 +564,10 @@ typedef struct as_metrics_snapshot_s {
 /**
  * Export one snapshot. The snapshot is valid only for this call.
  * Return AEROSPIKE_OK on success. The client isolates a failure to this exporter.
+ * A returned error, or a call that takes longer than 10 seconds, is a failed
+ * export. The client does not interrupt a slow call. After 3 consecutive failed
+ * exports, the exporter is suspended and retried on every 10th export until one
+ * export succeeds.
  */
 typedef as_status (*as_metrics_export_fn)(
 	struct as_metrics_exporter_s* exporter, as_error* err, const as_metrics_snapshot* snapshot);

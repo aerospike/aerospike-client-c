@@ -1931,46 +1931,164 @@ TEST(metrics_exporter_isolation, "one exporter failure does not skip the others"
 	cf_free(healthy);
 }
 
-TEST(metrics_exporter_suspend, "an exporter is suspended after consecutive failures")
+TEST(metrics_exporter_suspend, "a suspended exporter is retried on every 10th export")
 {
 	metrics_test_exporter* failing = metrics_exporter_new(true);
 	metrics_test_exporter* healthy = metrics_exporter_new(false);
 
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
-	policy.interval = 1;
+	strcpy(policy.export_interval, "50ms");
 	as_metrics_policy_add_exporter(&policy, &failing->base);
 	as_metrics_policy_add_exporter(&policy, &healthy->base);
 
 	as_error err;
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
 
-	// interval 1 sleeps one tend interval (1s). The first export is after that wait,
-	// then every 1s. Eight seconds covers the sequence below; timing can add more
-	// cycles, so the asserts are the minimum that shows a suspension.
-	as_sleep(8000);
+	// About 30 exports at 50ms. Timing only changes how many there are.
+	as_sleep(1500);
 	metrics_disable();
 
-	// Disable joins the metrics thread, so these counts are stable.
-	//
-	// Three consecutive failures call the failing exporter, then skip it for the
-	// next three cycles. The healthy exporter runs on every cycle. The shortest
-	// periodic sequence that includes a skip is fail, fail, fail, skip:
-	// failing == 3 and healthy == 4.
-	//
-	// Disable force-exports both exporters once, including a suspended one, so it
-	// adds 1 to each count and leaves the gap unchanged. healthy > failing means
-	// at least one cycle was skipped. Later cycles may call both again; after a
-	// skip the healthy count stays ahead.
+	// Disable joins the metrics thread, so these counts are stable. Both
+	// exporters see the same periodic exports, and disable force-exports each
+	// once more, including a suspended one.
 	uint32_t failing_calls = as_load_uint32(&failing->calls);
 	uint32_t healthy_calls = as_load_uint32(&healthy->calls);
 	as_metrics_policy_destroy(&policy);
 	cf_free(failing);
 	cf_free(healthy);
 
-	assert_true(failing_calls >= 3);
-	assert_true(healthy_calls >= 4);
-	assert_true(healthy_calls > failing_calls);
+	// The healthy exporter runs on every periodic export.
+	uint32_t periodic = healthy_calls - 1;
+
+	// Exports 1 to 3 fail and suspend the exporter. It is retried on exports
+	// 13, 23, 33, and so on, and each failed retry keeps it suspended.
+	uint32_t expected = periodic;
+
+	if (periodic > 3) {
+		expected = 3 + (periodic - 3) / 10;
+	}
+
+	assert_true(periodic >= 13);
+	assert_int_eq(failing_calls, expected + 1);
+}
+
+TEST(metrics_exporter_resumes, "a suspended exporter that succeeds is called on every export again")
+{
+	metrics_test_exporter* exporter = metrics_exporter_new(true);
+	metrics_test_exporter* healthy = metrics_exporter_new(false);
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	strcpy(policy.export_interval, "50ms");
+	as_metrics_policy_add_exporter(&policy, &exporter->base);
+	as_metrics_policy_add_exporter(&policy, &healthy->base);
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	// Wait until 3 failures have suspended the exporter, then let it succeed.
+	for (int i = 0; i < 100 && as_load_uint32(&healthy->calls) < 5; i++) {
+		as_sleep(50);
+	}
+
+	uint32_t suspended_calls = as_load_uint32(&exporter->calls);
+	as_store_uint8(&exporter->fail, 0);
+
+	// The next retry is at most 10 exports later and succeeds.
+	for (int i = 0; i < 100 && as_load_uint32(&exporter->calls) == suspended_calls; i++) {
+		as_sleep(50);
+	}
+
+	uint32_t exporter_before = as_load_uint32(&exporter->calls);
+	uint32_t healthy_before = as_load_uint32(&healthy->calls);
+	as_sleep(1000);
+	uint32_t exporter_delta = as_load_uint32(&exporter->calls) - exporter_before;
+	uint32_t healthy_delta = as_load_uint32(&healthy->calls) - healthy_before;
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+	cf_free(exporter);
+	cf_free(healthy);
+
+	assert_int_eq(suspended_calls, 3);
+	assert_true(exporter_before > suspended_calls);
+	assert_true(healthy_delta >= 10);
+
+	// The two reads can fall on either side of one export, so allow 1.
+	uint32_t gap = healthy_delta > exporter_delta ?
+		healthy_delta - exporter_delta : exporter_delta - healthy_delta;
+	assert_true(gap <= 1);
+}
+
+static uint32_t
+metrics_conn_open_failures_total(const as_metrics_snapshot* metrics_snapshot)
+{
+	uint32_t total = 0;
+
+	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
+		total += metrics_snapshot->nodes[i]->conn_open_failures;
+	}
+	return total;
+}
+
+TEST(metrics_disable_freezes_failure_counters, "connection failure counters stay frozen while metrics are disabled")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	as_cluster* cluster = as->cluster;
+	as_nodes* nodes = as_nodes_reserve(cluster);
+	assert_true(nodes->size > 0);
+	as_node* node = nodes->array[0];
+
+	as_node_add_conn_open_failure(node);
+	as_cluster_add_validation_open_failure(cluster);
+
+	as_metrics_snapshot* enabled_snapshot = NULL;
+	as_status enabled_status = aerospike_get_metrics_snapshot(as, &err, &enabled_snapshot);
+	uint32_t enabled_conn = 0;
+	uint32_t enabled_validation = 0;
+
+	if (enabled_status == AEROSPIKE_OK) {
+		enabled_conn = metrics_conn_open_failures_total(enabled_snapshot);
+		enabled_validation = enabled_snapshot->validation_open_failures;
+		as_metrics_snapshot_destroy(enabled_snapshot);
+	}
+
+	metrics_disable();
+
+	// Collection is off, so these must not count.
+	as_node_add_conn_open_failure(node);
+	as_cluster_add_validation_open_failure(cluster);
+
+	as_metrics_snapshot* disabled_snapshot = NULL;
+	as_status disabled_status = aerospike_get_metrics_snapshot(as, &err, &disabled_snapshot);
+	uint32_t disabled_conn = 0;
+	uint32_t disabled_validation = 0;
+
+	if (disabled_status == AEROSPIKE_OK) {
+		disabled_conn = metrics_conn_open_failures_total(disabled_snapshot);
+		disabled_validation = disabled_snapshot->validation_open_failures;
+		as_metrics_snapshot_destroy(disabled_snapshot);
+	}
+
+	// Undo the enabled increments so later tests that expect no failures pass.
+	as_decr_uint32(&node->conn_open_failures);
+	as_decr_uint32(&cluster->metrics_validation_open_failures);
+	as_nodes_release(nodes);
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(enabled_status, AEROSPIKE_OK);
+	assert_int_eq(disabled_status, AEROSPIKE_OK);
+	assert_true(enabled_conn >= 1);
+	assert_true(enabled_validation >= 1);
+	assert_int_eq(disabled_conn, enabled_conn);
+	assert_int_eq(disabled_validation, enabled_validation);
 }
 
 TEST(metrics_periodic_export_stops_on_disable, "disable stops the export thread and still exports once")
@@ -3622,6 +3740,8 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_exporter_none_or_file_skips_added_exporters);
 	suite_add(metrics_exporter_isolation);
 	suite_add(metrics_exporter_suspend);
+	suite_add(metrics_exporter_resumes);
+	suite_add(metrics_disable_freezes_failure_counters);
 	suite_add(metrics_periodic_export_stops_on_disable);
 	suite_add(metrics_invalid_report_dir);
 	suite_add(metrics_listeners_require_all_callbacks);

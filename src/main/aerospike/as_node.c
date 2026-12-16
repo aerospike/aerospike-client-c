@@ -440,7 +440,7 @@ as_node_set_hostname(as_node* node, const char* hostname)
 void
 as_node_add_conn_open_failure(as_node* node)
 {
-	if (node->cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(node->cluster)) {
 		as_incr_uint32(&node->conn_open_failures);
 	}
 }
@@ -448,7 +448,7 @@ as_node_add_conn_open_failure(as_node* node)
 void
 as_node_add_conn_tls_handshake_failure(as_node* node)
 {
-	if (node->cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(node->cluster)) {
 		as_incr_uint32(&node->conn_tls_handshake_failures);
 		as_incr_uint32(&node->conn_open_failures);
 	}
@@ -457,7 +457,7 @@ as_node_add_conn_tls_handshake_failure(as_node* node)
 void
 as_node_add_conn_auth_failure(as_node* node)
 {
-	if (node->cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(node->cluster)) {
 		as_incr_uint32(&node->conn_auth_failures);
 		as_incr_uint32(&node->conn_open_failures);
 	}
@@ -699,7 +699,7 @@ as_node_create_connection(
 	// view. Re-reading the flag could leave begin at 0 if operational metrics
 	// are turned on during connection setup. See as_node_add_conn_latency().
 	// The async path is as_event_add_conn_latency().
-	bool record_conn_open = node->cluster->metrics_operational_enabled;
+	bool record_conn_open = as_cluster_operational_recording(node->cluster);
 	uint64_t begin = 0;
 
 	if (record_conn_open) {

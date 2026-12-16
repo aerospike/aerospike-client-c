@@ -38,7 +38,7 @@ extern "C" {
  * each namespace's conn entry repeats the node's
  * as_metrics_node_snapshot.conn_latency. Read one namespace's conn entry per
  * node; summing conn across a node's namespaces overcounts connection opens.
- * Fields added by metrics v3 are not written until the next major release, so
+ * Fields added by metrics v3 are not written until a future major release, so
  * existing shippers keep parsing the line. These are cluster command latency,
  * the feature.api usage counters, the validation and connection failure
  * counters, and the record too big and device overload counters. They are on

@@ -662,7 +662,7 @@ as_event_add_conn_latency(as_event_command* cmd)
 	cmd->conn_begin = 0;
 
 	// Same histogram and gate as as_node_create_connection().
-	if (cmd->cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(cmd->cluster)) {
 		as_node_add_conn_latency(cmd->node, elapsed);
 	}
 }

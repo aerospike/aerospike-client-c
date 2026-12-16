@@ -235,7 +235,7 @@ typedef struct as_config_lua_s {
  * Deprecated: when that match fails, the previous matching is still accepted as a fallback: a
  * match against the subject CN (even when SAN entries are present), or a TLS name that is an IP
  * address or shaped like one, matched as text against a SAN dNSName entry or the CN. A fallback
- * match logs a warning once per TLS name per process. The fallback will be removed in the next
+ * match logs a warning once per TLS name per process. The fallback will be removed in a future
  * major release; issue certificates with a matching SAN dNSName or iPAddress entry. See
  * https://github.com/aerospike/aerospike-client-c/blob/master/docs/discovery-plugin-guide.md
  *

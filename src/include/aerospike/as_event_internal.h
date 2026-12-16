@@ -271,7 +271,7 @@ as_event_conn_begin(as_event_command* cmd)
 {
 	cmd->conn_begin = 0;
 
-	if (cmd->cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(cmd->cluster)) {
 		cmd->conn_begin = cf_getns();
 	}
 }

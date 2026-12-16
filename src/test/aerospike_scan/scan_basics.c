@@ -1051,11 +1051,10 @@ TEST(scan_operate_background_selects, "scan operate background with selects")
 
 	uint64_t scanid = 0;
 	as_status status = aerospike_scan_background(as, &err, NULL, &scan, &scanid);
-	// This will eventually become an AEROSPIKE_ERR_PARAM in the next major release.
-	assert_int_eq(status, AEROSPIKE_OK);
+	// Operations and bin names are mutually exclusive.
+	assert_int_eq(status, AEROSPIKE_ERR_PARAM);
+	assert_string_eq(err.message, "Operations and bin names are mutually exclusive.");
 	as_scan_destroy(&scan);
-
-	aerospike_scan_wait(as, &err, NULL, scanid, 0);
 }
 
 TEST(scan_operate_background_reads_and_writes, "scan operate background with reads and writes")

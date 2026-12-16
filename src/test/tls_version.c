@@ -221,7 +221,9 @@ tv_connect(tv_env* e, as_error* err)
 		return AEROSPIKE_ERR_CLIENT;
 	}
 
-	// The failure counters are gated by this flag.
+	// The failure counters record only while metrics and operational metrics
+	// are both enabled. See as_cluster_operational_recording().
+	e->client->cluster->metrics_enabled = true;
 	e->client->cluster->metrics_operational_enabled = true;
 	return AEROSPIKE_OK;
 }

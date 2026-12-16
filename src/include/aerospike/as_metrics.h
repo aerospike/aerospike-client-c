@@ -35,22 +35,32 @@ struct aerospike_s;
 /**
  * @deprecated
  * Callbacks for the four-callback metrics listener. Prefer as_metrics_exporter.
- * The listener remains until the next major release.
- *
- * Callbacks for metrics listener operations.
+ * The listener remains until a future major release.
  */
 typedef as_status(*as_metrics_enable_listener)(as_error* err, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_snapshot_listener)(as_error* err, struct as_cluster_s* cluster, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_node_close_listener)(as_error* err, struct as_node_s* node, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_disable_listener)(as_error* err, struct as_cluster_s* cluster, void* udata);
 
 /**
  * @deprecated
  * Metrics listener callbacks. Prefer registering an as_metrics_exporter.
- * Retained until the next major release. Exporters do not receive these callbacks.
+ * Retained until a future major release. Exporters do not receive these callbacks.
  */
 typedef struct as_metrics_listeners_s {
 	/**
@@ -396,8 +406,8 @@ typedef struct as_metrics_snapshot_s {
 	char* client_version;
 
 	/**
-	 * Application identifier. When `as_config.app_id` is unset, this is the
-	 * client user name, or "not-set" without one.
+	 * Application identifier. as_config.app_id when set, otherwise the
+	 * authenticated user name, otherwise "not-set".
 	 */
 	char* app_id;
 
@@ -571,6 +581,10 @@ typedef struct as_metrics_snapshot_s {
 /**
  * Export one snapshot. The snapshot is valid only for this call.
  * Return AEROSPIKE_OK on success. The client isolates a failure to this exporter.
+ * A returned error, or a call that takes longer than 10 seconds, is a failed
+ * export. The client does not interrupt a slow call. After 3 consecutive failed
+ * exports, the exporter is suspended and retried on every 10th export until one
+ * export succeeds.
  */
 typedef as_status (*as_metrics_export_fn)(
 	struct as_metrics_exporter_s* exporter, as_error* err, const as_metrics_snapshot* snapshot);
@@ -598,7 +612,7 @@ typedef struct as_metrics_policy_s {
 	 * @deprecated
 	 * Four-callback listener. Prefer exporters. When listeners are set, a non-empty
 	 * report_dir does not also install the file exporter (existing listener behavior).
-	 * Retained until the next major release.
+	 * Retained until a future major release.
 	 */
 	as_metrics_listeners metrics_listeners;
 
@@ -851,6 +865,8 @@ as_metrics_policy_set_report_dir(as_metrics_policy* policy, const char* report_d
 /**
  * Append an exporter. The application owns `exporter` and destroys it after
  * metrics are disabled. The snapshot passed to export_fn is valid only for that call.
+ * The exporter is called only by the periodic export. Disabling metrics stops
+ * those calls and does not call the exporter again.
  */
 static inline void
 as_metrics_policy_add_exporter(as_metrics_policy* policy, as_metrics_exporter* exporter)
@@ -865,7 +881,7 @@ as_metrics_policy_add_exporter(as_metrics_policy* policy, as_metrics_exporter* e
 /**
  * @deprecated
  * Set the four-callback metrics listener. Prefer as_metrics_policy_add_exporter().
- * Retained until the next major release.
+ * Retained until a future major release.
  */
 static inline void
 as_metrics_policy_set_listeners(
@@ -973,7 +989,8 @@ as_metrics_runtime_enable(as_error* err, struct as_cluster_s* cluster, const as_
 
 /**
  * @private
- * Stop the metrics thread, push a final snapshot, and release client-owned exporters.
+ * Stop the metrics thread, write a final snapshot to the client-owned file exporter,
+ * and release it. Exporters the application added are not called.
  * Called with cluster->metrics_lock held. May drop and reacquire that lock to join the thread.
  */
 AS_EXTERN as_status
@@ -1023,8 +1040,9 @@ aerospike_get_metrics_snapshot(struct aerospike_s* as, as_error* err, as_metrics
 
 /**
  * Disable extended periodic cluster and node latency metrics.
- * Each exporter receives a final snapshot, then collection and periodic export
- * stop. Exporters are not destroyed. The application owns them.
+ * Stops collection and periodic export. Exporters added with
+ * as_metrics_policy_add_exporter() are not called again. The file exporter that
+ * enable installed from report_dir writes a final cluster line and closes its file.
  */
 AS_EXTERN as_status
 aerospike_disable_metrics(struct aerospike_s* as, as_error* err);

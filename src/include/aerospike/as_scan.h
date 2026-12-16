@@ -281,6 +281,8 @@ typedef struct as_scan_s {
 	 * - as_scan_select_inita() - To initialize on the stack.
 	 *
 	 * Use as_scan_select() to populate.
+	 *
+	 * Mutually exclusive with ops. Setting both results in AEROSPIKE_ERR_PARAM.
 	 */
 	as_scan_bins select;
 
@@ -294,6 +296,8 @@ typedef struct as_scan_s {
 	/**
 	 * Perform write operations on a background scan.
 	 * If ops is set, ops will be destroyed when as_scan_destroy() is called.
+	 *
+	 * Mutually exclusive with select. Setting both results in AEROSPIKE_ERR_PARAM.
 	 */
 	struct as_operations_s* ops;
 

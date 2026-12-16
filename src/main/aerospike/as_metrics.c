@@ -33,6 +33,7 @@
 #include <citrusleaf/cf_clock.h>
 
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdint.h>
 #include <pthread.h>
@@ -381,8 +382,13 @@ as_metrics_policy_add_label(as_metrics_policy* policy, const char* name, const c
 // Snapshot and export runtime
 //---------------------------------
 
+// A suspended exporter is retried on every AS_METRICS_EXPORTER_RETRY_INTERVAL
+// export until one export succeeds. An export that takes longer than
+// AS_METRICS_EXPORTER_TIMEOUT_MS counts as a failure, except for the built-in
+// file exporter, which has no call timeout.
 #define AS_METRICS_EXPORTER_MAX_FAILURES 3
-#define AS_METRICS_EXPORTER_RETRY_INTERVALS 10
+#define AS_METRICS_EXPORTER_RETRY_INTERVAL 10
+#define AS_METRICS_EXPORTER_TIMEOUT_MS 10000
 
 extern char* aerospike_client_language;
 
@@ -392,7 +398,9 @@ typedef struct as_metrics_exporter_slot_s {
 	// See as_cluster.metrics_departed_seq.
 	uint64_t departed_seq;
 	uint32_t consecutive_failures;
+	// Periodic exports to skip before the next retry of a suspended exporter.
 	uint32_t suspend_remaining;
+	bool suspended;
 	bool owned;
 } as_metrics_exporter_slot;
 
@@ -426,7 +434,7 @@ struct as_metrics_runtime_s {
 	bool thread_running;
 };
 
-static as_status as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool force, as_error* err);
+static as_status as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool final_export, as_error* err);
 static void as_metrics_runtime_free(as_metrics_runtime* rt);
 static void as_metrics_snapshot_clone_nodes_departed(const as_cluster* cluster, as_metrics_snapshot* snap);
 static void as_metrics_node_snapshot_merge(as_metrics_node_snapshot* snap, const as_metrics_node_snapshot* prev);
@@ -899,7 +907,7 @@ as_metrics_snapshot_create_impl(
 	)
 {
 	*snapshot = NULL;
-	bool operational = cluster->metrics_enabled && cluster->metrics_operational_enabled;
+	bool operational = as_cluster_operational_recording(cluster);
 	uint32_t cpu_usage = 0;
 	uint64_t mem = 0;
 
@@ -924,7 +932,10 @@ as_metrics_snapshot_create_impl(
 	snap->mem = mem;
 	snap->invalid_node_count = cluster->invalid_node_count;
 
-	if (operational) {
+	// Disable leaves metrics_operational_enabled set, so an on-demand snapshot
+	// after disable returns the frozen values. Same rule as the node connection
+	// failure counters in as_metrics_node_snapshot_create().
+	if (cluster->metrics_operational_enabled) {
 		snap->validation_open_failures = as_load_uint32(&cluster->metrics_validation_open_failures);
 		snap->validation_tls_handshake_failures =
 			as_load_uint32(&cluster->metrics_validation_tls_handshake_failures);
@@ -1152,7 +1163,7 @@ as_metrics_snapshot_clone_nodes_departed(const as_cluster* cluster, as_metrics_s
 }
 
 // Buckets from a different histogram layout cannot be added, so the newer
-// final keeps its own. Copies src buckets when dst has none.
+// final keeps its own. Copies src buckets and sum when dst has no buckets.
 static void
 as_metrics_add_latency_buckets(
 	as_metrics_latency_snapshot* dst, const as_metrics_latency_snapshot* src
@@ -1383,7 +1394,9 @@ as_metrics_departed_drain(as_cluster* cluster, as_metrics_runtime* rt)
 }
 
 static void
-as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_snapshot* snap, bool force)
+as_metrics_export_slots(
+	as_cluster* cluster, as_metrics_runtime* rt, as_metrics_snapshot* snap, bool final_export
+	)
 {
 	// Each exporter gets the departed entries it has not exported, so an exporter
 	// that fails or is suspended still gets a departed node's final sample later.
@@ -1398,7 +1411,14 @@ as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_
 	for (uint32_t i = 0; i < rt->slots->size; i++) {
 		as_metrics_exporter_slot* slot = as_vector_get(rt->slots, i);
 
-		if (!force && slot->suspend_remaining > 0) {
+		// The final export on disable goes only to the client-owned file exporter,
+		// even when it is suspended, so the log ends with a final cluster line.
+		// Exporters the application added are not called once metrics are disabled.
+		if (final_export && !slot->owned) {
+			continue;
+		}
+
+		if (!final_export && slot->suspend_remaining > 0) {
 			slot->suspend_remaining--;
 			continue;
 		}
@@ -1410,7 +1430,14 @@ as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_
 		as_metrics_snapshot_set_departed(cluster, slot->departed_seq, all, all_count, subset, snap);
 
 		if (slot->exporter && slot->exporter->export_fn) {
+			uint64_t begin = cf_getms();
 			status = slot->exporter->export_fn(slot->exporter, &err, snap);
+			uint64_t elapsed = cf_getms() - begin;
+
+			if (status == AEROSPIKE_OK && !slot->owned && elapsed > AS_METRICS_EXPORTER_TIMEOUT_MS) {
+				status = AEROSPIKE_ERR_TIMEOUT;
+				as_error_update(&err, status, "Metrics export took %" PRIu64 " ms", elapsed);
+			}
 		}
 		else {
 			as_error_set_message(&err, AEROSPIKE_ERR_CLIENT, "Metrics exporter is missing an export function");
@@ -1418,22 +1445,30 @@ as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_
 
 		if (status != AEROSPIKE_OK) {
 			as_log_warn("Metrics exporter error: %s %s", as_error_string(status), err.message);
+
+			if (slot->suspended) {
+				// A failed retry keeps the exporter suspended until the next retry.
+				slot->suspend_remaining = AS_METRICS_EXPORTER_RETRY_INTERVAL - 1;
+				continue;
+			}
+
 			slot->consecutive_failures++;
 
-			// A suspended exporter is offered every 10th interval. Each failed
-			// retry suspends it again until one export succeeds.
 			if (slot->consecutive_failures >= AS_METRICS_EXPORTER_MAX_FAILURES) {
-				slot->suspend_remaining = AS_METRICS_EXPORTER_RETRY_INTERVALS - 1;
-
-				if (slot->consecutive_failures == AS_METRICS_EXPORTER_MAX_FAILURES) {
-					as_log_warn("Metrics exporter suspended after %u consecutive failures",
-						AS_METRICS_EXPORTER_MAX_FAILURES);
-				}
+				slot->suspended = true;
+				slot->suspend_remaining = AS_METRICS_EXPORTER_RETRY_INTERVAL - 1;
+				slot->consecutive_failures = 0;
+				as_log_warn("Metrics exporter suspended after %u consecutive failures. Retry every %u exports",
+					AS_METRICS_EXPORTER_MAX_FAILURES, AS_METRICS_EXPORTER_RETRY_INTERVAL);
 			}
 		}
 		else {
+			if (slot->suspended) {
+				as_log_info("Metrics exporter resumed");
+			}
 			slot->consecutive_failures = 0;
 			slot->suspend_remaining = 0;
+			slot->suspended = false;
 			slot->departed_seq = cluster->metrics_departed_seq;
 		}
 	}
@@ -1441,6 +1476,23 @@ as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_
 	snap->nodes_departed = all;
 	snap->nodes_departed_count = all_count;
 	cf_free(subset);
+}
+
+static bool
+as_metrics_runtime_has_owned_exporter(as_metrics_runtime* rt)
+{
+	if (!rt->slots) {
+		return false;
+	}
+
+	for (uint32_t i = 0; i < rt->slots->size; i++) {
+		as_metrics_exporter_slot* slot = as_vector_get(rt->slots, i);
+
+		if (slot->owned) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static bool
@@ -1461,7 +1513,7 @@ as_metrics_runtime_has_file_exporter(as_metrics_runtime* rt)
 }
 
 static as_status
-as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool force, as_error* err)
+as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool final_export, as_error* err)
 {
 	as_metrics_snapshot* snap = NULL;
 	// One snapshot is shared by every exporter. When the file exporter is present,
@@ -1480,7 +1532,7 @@ as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool forc
 	}
 
 	as_metrics_snapshot_clone_nodes_departed(cluster, snap);
-	as_metrics_export_slots(cluster, rt, snap, force);
+	as_metrics_export_slots(cluster, rt, snap, final_export);
 	as_metrics_departed_drain(cluster, rt);
 	as_metrics_snapshot_destroy(snap);
 	return AEROSPIKE_OK;
@@ -1842,7 +1894,9 @@ as_metrics_runtime_disable(as_error* err, as_cluster* cluster)
 	as_error export_err;
 	as_error_reset(&export_err);
 
-	if (rt && rt->slots && rt->slots->size > 0) {
+	// Only the client-owned file exporter gets a final export. See
+	// as_metrics_export_slots().
+	if (rt && as_metrics_runtime_has_owned_exporter(rt)) {
 		status = as_metrics_runtime_export(cluster, rt, true, &export_err);
 	}
 

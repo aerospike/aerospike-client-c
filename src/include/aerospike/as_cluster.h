@@ -1079,6 +1079,19 @@ as_cluster_add_command_latency(as_cluster* cluster, as_latency_type latency_type
 
 /**
  * @private
+ * True when operational metrics are recording. Disable leaves
+ * metrics_operational_enabled set so an on-demand snapshot still returns the
+ * last values, so recording also requires metrics_enabled. That keeps
+ * operational counters frozen while metrics are disabled.
+ */
+static inline bool
+as_cluster_operational_recording(const as_cluster* cluster)
+{
+	return cluster->metrics_enabled && cluster->metrics_operational_enabled;
+}
+
+/**
+ * @private
  * True when this draw should record command-path operational metrics.
  * One call is one decision. Draw before the retry loop and reuse the result.
  */
@@ -1193,7 +1206,7 @@ as_cluster_add_delay_queue_timeout(as_cluster* cluster)
 static inline void
 as_cluster_add_validation_open_failure(as_cluster* cluster)
 {
-	if (cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(cluster)) {
 		as_incr_uint32(&cluster->metrics_validation_open_failures);
 	}
 }
@@ -1205,7 +1218,7 @@ as_cluster_add_validation_open_failure(as_cluster* cluster)
 static inline void
 as_cluster_add_validation_tls_handshake_failure(as_cluster* cluster)
 {
-	if (cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(cluster)) {
 		as_incr_uint32(&cluster->metrics_validation_tls_handshake_failures);
 		as_incr_uint32(&cluster->metrics_validation_open_failures);
 	}
@@ -1218,7 +1231,7 @@ as_cluster_add_validation_tls_handshake_failure(as_cluster* cluster)
 static inline void
 as_cluster_add_validation_auth_failure(as_cluster* cluster)
 {
-	if (cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(cluster)) {
 		as_incr_uint32(&cluster->metrics_validation_auth_failures);
 		as_incr_uint32(&cluster->metrics_validation_open_failures);
 	}

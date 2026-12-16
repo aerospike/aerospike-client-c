@@ -419,22 +419,10 @@ TEST(query_operate_with_select, "query operate with select bin")
 	uint64_t query_id = 0;
 	status = aerospike_query_background(as, &err, NULL, &q, &query_id);
 
-	// This will eventually become an error in the next major release;
-	// however, _for now_, the operation is allowed and behaves exactly
-	// as if the as_query_select() functions were ignored.
-	assert_int_eq(status, AEROSPIKE_OK);
+	// Operations and bin names are mutually exclusive.
+	assert_int_eq(status, AEROSPIKE_ERR_PARAM);
+	assert_string_eq(err.message, "Operations and bin names are mutually exclusive.");
 
-	aerospike_query_wait(as, &err, NULL, &q, query_id, 0);
-	as_query_destroy(&q);
-
-	as_query_init(&q, NAMESPACE, SET);
-	as_query_where_inita(&q, 1);
-	as_query_where(&q, "qebin1", as_integer_range(3, 9));
-
-	uint32_t count = 0;
-	status = aerospike_query_foreach(as, &err, NULL, &q, query_operate_callback, &count);
-	assert_int_eq(status, AEROSPIKE_OK);
-	assert_int_eq(count, 7);
 	as_query_destroy(&q);
 }
 

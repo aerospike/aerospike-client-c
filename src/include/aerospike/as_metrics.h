@@ -36,15 +36,25 @@ struct aerospike_s;
  * @deprecated
  * Callbacks for the four-callback metrics listener. Prefer as_metrics_exporter.
  * The listener remains until the next major release.
- *
- * Callbacks for metrics listener operations.
  */
 typedef as_status(*as_metrics_enable_listener)(as_error* err, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_snapshot_listener)(as_error* err, struct as_cluster_s* cluster, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_node_close_listener)(as_error* err, struct as_node_s* node, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_disable_listener)(as_error* err, struct as_cluster_s* cluster, void* udata);
 
 /**

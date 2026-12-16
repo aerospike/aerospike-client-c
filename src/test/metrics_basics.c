@@ -2064,26 +2064,26 @@ TEST(metrics_exporter_suspend, "a suspended exporter is retried on every 10th ex
 	as_sleep(1500);
 	metrics_disable();
 
-	// Disable joins the metrics thread, so these counts are stable. Both
-	// exporters see the same periodic exports. Disable does not call either.
+	// Disable joins the metrics thread, so these counts are stable.
 	uint32_t failing_calls = as_load_uint32(&failing->calls);
 	uint32_t healthy_calls = as_load_uint32(&healthy->calls);
 	as_metrics_policy_destroy(&policy);
 	cf_free(failing);
 	cf_free(healthy);
 
-	// The healthy exporter runs on every periodic export.
-	uint32_t periodic = healthy_calls;
+	// The healthy exporter is never suspended, so it is called on every periodic
+	// export. Disable does not call it.
+	uint32_t periodic_exports = healthy_calls;
 
 	// Exports 1 to 3 fail and suspend the exporter. It is retried on exports
 	// 13, 23, 33, and so on, and each failed retry keeps it suspended.
-	uint32_t expected = periodic;
+	uint32_t expected = periodic_exports;
 
-	if (periodic > 3) {
-		expected = 3 + (periodic - 3) / 10;
+	if (periodic_exports > 3) {
+		expected = 3 + (periodic_exports - 3) / 10;
 	}
 
-	assert_true(periodic >= 13);
+	assert_true(periodic_exports >= 13);
 	assert_int_eq(failing_calls, expected);
 }
 

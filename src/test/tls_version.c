@@ -223,9 +223,14 @@ tv_connect(tv_env* e, as_error* err)
 
 	// The failure counters record only while metrics and operational metrics
 	// are both enabled. See as_cluster_operational_recording().
-	e->client->cluster->metrics_enabled = true;
-	e->client->cluster->metrics_operational_enabled = true;
-	return AEROSPIKE_OK;
+	as_metrics_policy policy;
+	as_metrics_policy_init(&policy);
+	// Empty report_dir installs no file exporter.
+	policy.report_dir[0] = '\0';
+	policy.operational_enabled = true;
+	status = aerospike_enable_metrics(e->client, err, &policy);
+	as_metrics_policy_destroy(&policy);
+	return status;
 }
 
 // The TLS version of a new pooled connection of the client.

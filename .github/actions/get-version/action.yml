@@ -6,6 +6,18 @@ description: >
   on top of pkg/version output.
   Requires a checkout with fetch-depth >= 2 (build-artifacts.yml uses 0) so the
   previous commit's version.c is available for the diff.
+  release-candidate builds the committed version as a release on stage without a
+  version change in this commit.
+
+inputs:
+  release-candidate:
+    description: >
+      "true" to build the committed version as a release even when this commit did
+      not change it, for example to rebuild a release after a later commit landed
+      on stage. Only allowed on the stage branch, and refused when a tag for the
+      version already exists.
+    required: false
+    default: 'false'
 
 outputs:
   release-version:
@@ -25,6 +37,8 @@ runs:
   steps:
     - id: ver
       shell: bash
+      env:
+        RELEASE_CANDIDATE: ${{ inputs.release-candidate }}
       run: |
         set -euo pipefail
 
@@ -45,7 +59,19 @@ runs:
 
         echo "Committed version: $current | previous commit: ${prev:-<none>}"
 
-        if [[ -n "$prev" && "$prev" == "$current" ]]; then
+        if [[ "$RELEASE_CANDIDATE" == "true" ]]; then
+          if [[ "${GITHUB_REF_NAME:-}" != "stage" ]]; then
+            echo "::error::release-candidate is only allowed on stage (ref: ${GITHUB_REF_NAME:-<none>})" >&2
+            exit 1
+          fi
+          if git -C "$GITHUB_WORKSPACE" rev-parse -q --verify "refs/tags/${current}" >/dev/null; then
+            echo "::error::release-candidate refused: tag ${current} already exists, so ${current} is already released" >&2
+            exit 1
+          fi
+          echo "release-candidate: building committed version ${current} as a release"
+          release_version="$current"
+          is_snapshot=false
+        elif [[ -n "$prev" && "$prev" == "$current" ]]; then
           snapshot_base=$(bash "$GITHUB_WORKSPACE/pkg/version")
           if [[ -z "$snapshot_base" ]]; then
             echo "::error::pkg/version produced empty output for snapshot build" >&2

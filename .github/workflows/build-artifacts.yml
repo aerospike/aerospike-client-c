@@ -37,6 +37,13 @@ on:
         required: false
         type: boolean
         default: false
+      release-candidate:
+        description: >
+          Build the committed version as a release even when this commit did not change it.
+          See .github/actions/get-version.
+        required: false
+        type: boolean
+        default: false
     outputs:
       jf-build-id:
         description: Single JFrog parent build id for the whole release (all platforms)
@@ -101,6 +108,8 @@ jobs:
       - name: Extract version
         id: ver
         uses: ./.github/actions/get-version
+        with:
+          release-candidate: ${{ inputs.release-candidate }}
 
   # Smoke-test the exact source before release artifacts are bundled.
   test:

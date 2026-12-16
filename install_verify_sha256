@@ -1,0 +1,28 @@
+#!/bin/bash
+# Shared helpers for install_lib* and .github/script/install_deps.bash.
+# Source this file; do not execute it directly.
+#
+# verify_sha256 <file> <expected-sha256>
+#   Fail closed if the file's digest does not match the pin.
+verify_sha256() {
+    local file="$1" expect="$2" actual
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$file" | awk '{print $1}')
+    else
+        actual=$(shasum -a 256 "$file" | awk '{print $1}')
+    fi
+    if [ "$actual" != "$expect" ]; then
+        echo "SHA-256 mismatch for $file" >&2
+        echo "  expected: $expect" >&2
+        echo "  actual:   $actual" >&2
+        exit 1
+    fi
+}
+
+# download_and_verify <url> <file> <expected-sha256>
+#   Fetch over HTTPS and verify before the caller unpacks.
+download_and_verify() {
+    local url="$1" fn="$2" expect="$3"
+    wget -q "$url" -O "$fn"
+    verify_sha256 "$fn" "$expect"
+}

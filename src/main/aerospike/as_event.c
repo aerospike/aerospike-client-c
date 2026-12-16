@@ -26,9 +26,11 @@
 #include <aerospike/as_query_validate.h>
 #include <aerospike/as_shm_cluster.h>
 #include <aerospike/as_thread.h>
+#include <aerospike/as_tls.h>
 #include <aerospike/as_txn.h>
 #include <citrusleaf/alloc.h>
 #include <pthread.h>
+#include <string.h>
 
 //---------------------------------
 // Macros
@@ -58,6 +60,8 @@ static pthread_mutex_t as_event_lock = PTHREAD_MUTEX_INITIALIZER;
 
 as_status aerospike_library_init(as_error* err);
 int as_batch_retry_async(as_event_command* cmd, bool timeout);
+bool as_batch_async_add_ns_bytes(as_event_command* cmd);
+void as_batch_async_ns_bytes_begin_attempt(as_event_command* cmd);
 void aerospike_destroy_internal(aerospike* as);
 static void as_event_recover_abort(as_event_command* cmd);
 static bool as_event_recover_connection(as_event_command* cmd);
@@ -429,7 +433,7 @@ void
 as_event_command_execute_in_loop(as_event_loop* event_loop, as_event_command* cmd)
 {
 	// Initialize read buffer (buf) to be located after write buffer.
-	cmd->begin = 0;
+	cmd->command_begin = 0;
 	cmd->write_offset = (uint32_t)(cmd->buf - (uint8_t*)cmd);
 	cmd->buf += cmd->write_len;
 	cmd->conn = NULL;
@@ -577,22 +581,97 @@ as_event_create_connection(as_event_command* cmd, as_async_conn_pool* pool)
 		as_event_timer_stop(cmd);
 		as_event_timer_once(cmd, cmd->connect_timeout);
 	}
+	as_event_conn_begin(cmd);
 	as_event_connect(cmd, pool);
 }
 
 static inline void
-as_event_add_latency(as_event_command* cmd, as_latency_type type)
+as_event_add_bytes(as_event_command* cmd)
 {
-	uint64_t elapsed = cf_getns() - cmd->begin;
-	as_node_add_latency(cmd->metrics, type, elapsed);
+	// Only a successful RPC adds bytes. See as_metrics_namespace_snapshot.bytes_in.
+	if (!cmd->metrics) {
+		return;
+	}
+
+	// A batch whose keys are in more than one namespace splits its bytes between them.
+	if (cmd->type == AS_ASYNC_TYPE_BATCH && as_batch_async_add_ns_bytes(cmd)) {
+		return;
+	}
+
+	as_node_add_bytes_out(cmd->metrics, cmd->bytes_out);
+	as_node_add_bytes_in(cmd->metrics, cmd->bytes_in);
+}
+
+static bool
+as_event_message_is_client_timeout(const char* message)
+{
+	// See as_event_retry_timeout(), as_event_total_timeout(), and as_pipe_timeout().
+	if (strncmp(message, "Client timeout", sizeof("Client timeout") - 1) == 0) {
+		return true;
+	}
+	return strncmp(message, "Pipeline timeout", sizeof("Pipeline timeout") - 1) == 0;
+}
+
+void
+as_event_add_attempt_error(as_event_command* cmd, as_error* err)
+{
+	bool server_timeout = err->message[0] != '\0' &&
+		!as_event_message_is_client_timeout(err->message);
+
+	as_event_add_attempt_failure(cmd, err->code, server_timeout);
+}
+
+static inline void
+as_event_add_success_latency(as_event_command* cmd)
+{
+	if (cmd->latency_type == AS_LATENCY_TYPE_NONE || cmd->command_begin == 0) {
+		return;
+	}
+
+	uint64_t now = cf_getns();
+
+	// See as_command_add_latencies().
+	if (cmd->metrics_whole_call) {
+		uint64_t command_elapsed = now - cmd->command_begin;
+		as_cluster_add_command_latency(cmd->cluster, cmd->latency_type, command_elapsed);
+	}
+
+	if (!cmd->metrics_sample_decision) {
+		return;
+	}
+
+	as_ns_metrics* metrics = cmd->metrics;
+
+	if (!metrics) {
+		metrics = as_node_prepare_metrics(cmd->node, cmd->ns);
+	}
+
+	uint64_t rpc_begin = as_node_rpc_latency_begin(cmd->latency_type, cmd->command_begin,
+		cmd->attempt_begin);
+	as_node_add_attempt_latency(metrics, cmd->latency_type, now - rpc_begin);
+}
+
+static void
+as_event_add_conn_latency(as_event_command* cmd)
+{
+	if (cmd->conn_begin == 0) {
+		return;
+	}
+
+	uint64_t elapsed = cf_getns() - cmd->conn_begin;
+	cmd->conn_begin = 0;
+
+	// Same histogram and gate as as_node_create_connection().
+	if (cmd->cluster->metrics_operational_enabled) {
+		as_node_add_conn_latency(cmd->node, elapsed);
+	}
 }
 
 bool
 as_event_connection_complete(as_event_command* cmd)
 {
-	if (cmd->metrics) {
-		as_event_add_latency(cmd, AS_LATENCY_TYPE_CONN);
-	}
+	// Connect, TLS, and authentication are done. See as_event_conn_begin().
+	as_event_add_conn_latency(cmd);
 
 	if (cmd->type == AS_ASYNC_TYPE_CONNECTOR) {
 		as_event_connector_success(cmd);
@@ -623,6 +702,7 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 	cmd->metrics = NULL;
 	cmd->bytes_in = 0;
 	cmd->bytes_out = 0;
+	as_batch_async_ns_bytes_begin_attempt(cmd);
 
 	if (cmd->partition) {
 		// If in retry, need to release node from prior attempt.
@@ -650,12 +730,16 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 		as_node_reserve(cmd->node);
 	}
 
-	if (cmd->cluster->metrics_enabled) {
-		cmd->metrics = as_node_prepare_metrics(cmd->node, cmd->ns);
+	// Command latency starts on the first attempt and includes retries.
+	if (cmd->metrics_sample_decision && cmd->command_begin == 0 &&
+			cmd->latency_type != AS_LATENCY_TYPE_NONE) {
+		cmd->command_begin = cf_getns();
+	}
 
-		if (cmd->latency_type != AS_LATENCY_TYPE_NONE) {
-			cmd->begin = cf_getns();
-		}
+	if (cmd->metrics_sample_decision) {
+		cmd->metrics = as_node_prepare_metrics(cmd->node, cmd->ns);
+		// See as_node_rpc_latency_begin().
+		cmd->attempt_begin = cf_getns();
 	}
 
 	if (! as_node_valid_error_rate(cmd->node)) {
@@ -694,6 +778,11 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 
 		if (len != 0) {
 			as_log_debug("Invalid async socket from pool: %d", len);
+
+			if (as_event_conn_tls_alert(&conn->base)) {
+				// The server rejected the pooled connection. Nothing was sent on it.
+				as_node_add_conn_tls_handshake_failure(cmd->node);
+			}
 			as_event_release_connection(&conn->base, pool);
 			as_node_incr_error_rate(cmd->node);
 			continue;
@@ -821,6 +910,7 @@ static void
 as_event_retry_timeout(as_event_command* cmd)
 {
 	as_node_add_timeout(cmd->node, cmd->ns, cmd->metrics);
+	as_event_add_attempt_failure(cmd, AEROSPIKE_ERR_TIMEOUT, false);
 
 	if (cmd->pipe_listener) {
 		as_pipe_timeout(cmd, true);
@@ -943,6 +1033,7 @@ as_event_total_timeout(as_event_command* cmd)
 {
 	// Node should not be null at this point.
 	as_node_add_timeout(cmd->node, cmd->ns, cmd->metrics);
+	as_event_add_attempt_failure(cmd, AEROSPIKE_ERR_TIMEOUT, false);
 
 	if (cmd->pipe_listener) {
 		as_pipe_timeout(cmd, false);
@@ -962,18 +1053,48 @@ as_event_total_timeout(as_event_command* cmd)
 bool
 as_event_socket_retry(as_event_command* cmd)
 {
-	if (cmd->metrics) {
-		as_node_add_bytes_out(cmd->metrics, cmd->bytes_out);
-		as_node_add_bytes_in(cmd->metrics, cmd->bytes_in);
-	}
+	as_event_add_conn_failure(cmd);
+	as_event_add_attempt_failure(cmd, AEROSPIKE_ERR_ASYNC_CONNECTION, false);
 
 	if (cmd->pipe_listener) {
 		return false;
 	}
 
+	// The server rejected the client certificate with a TLS alert before it processed the command
+	// (TLS 1.3 reports the rejection on the first read). The command is not in doubt.
+	if ((cmd->state == AS_ASYNC_STATE_COMMAND_READ_HEADER ||
+		 cmd->state == AS_ASYNC_STATE_COMMAND_READ_BODY) &&
+		cmd->command_sent_counter > 0 && as_event_conn_tls_alert(cmd->conn)) {
+		cmd->command_sent_counter--;
+	}
+
 	as_event_stop_watcher(cmd, cmd->conn);
 	as_event_release_command_connection(cmd);
 	return as_event_command_retry(cmd, false);
+}
+
+void
+as_event_tls_read_failed(as_event_command* cmd, as_status status, const char* msg, int rv, as_socket_fd fd)
+{
+	// Read the alert before as_event_socket_retry() frees the connection.
+	uint8_t alert = cmd->conn ? as_event_conn_tls_alert(cmd->conn) : 0;
+
+	if (as_event_socket_retry(cmd)) {
+		return;
+	}
+
+	as_error err;
+
+	if (alert) {
+		char alert_msg[96];
+		snprintf(alert_msg, sizeof(alert_msg), "TLS server rejected connection (alert %s)",
+			as_tls_alert_name(alert));
+		as_socket_error(fd, cmd->node, &err, status, alert_msg, rv);
+	}
+	else {
+		as_socket_error(fd, cmd->node, &err, status, msg, rv);
+	}
+	as_event_socket_error(cmd, &err);
 }
 
 bool
@@ -1023,6 +1144,9 @@ as_event_command_retry(as_event_command* cmd, bool timeout)
 void
 as_event_execute_retry(as_event_command* cmd)
 {
+	// The previous attempt ended, so a total timeout below is not counted on its node.
+	cmd->metrics = NULL;
+
 	// Restore timer that was reset for retry.
 	if (cmd->total_deadline > 0) {
 		// Check total timeout.
@@ -1058,8 +1182,10 @@ as_event_execute_retry(as_event_command* cmd)
 		as_event_timer_repeat(cmd, cmd->socket_timeout);
 	}
 
-	// Retry command.
-	as_cluster_add_retry(cmd->cluster);
+	// Retry command. Reuse the sampler decision from the first attempt.
+	if (cmd->metrics_sample_decision) {
+		as_cluster_add_retry(cmd->cluster);
+	}
 	as_event_command_begin(cmd->event_loop, cmd);
 }
 
@@ -1078,12 +1204,8 @@ void
 as_event_response_complete(as_event_command* cmd)
 {
 	if (cmd->metrics) {
-		as_node_add_bytes_out(cmd->metrics, cmd->bytes_out);
-		as_node_add_bytes_in(cmd->metrics, cmd->bytes_in);
-
-		if (cmd->latency_type != AS_LATENCY_TYPE_NONE) {
-			as_event_add_latency(cmd, cmd->latency_type);
-		}
+		as_event_add_bytes(cmd);
+		as_event_add_success_latency(cmd);
 	}
 
 	if (cmd->pipe_listener != NULL) {
@@ -1273,6 +1395,9 @@ bool as_async_query_should_retry(as_event_command* cmd, as_status status);
 void
 as_event_error_callback(as_event_command* cmd, as_error* err)
 {
+	// Records an attempt that no earlier error path for it recorded.
+	as_event_add_attempt_error(cmd, err);
+
 	if ((cmd->type == AS_ASYNC_TYPE_SCAN_PARTITION &&
 		as_async_scan_should_retry(cmd, err->code)) ||
 	    (cmd->type == AS_ASYNC_TYPE_QUERY_PARTITION &&
@@ -1404,8 +1529,56 @@ as_event_notify_error(as_event_command* cmd, as_error* err)
 }
 
 void
+as_event_add_conn_failure(as_event_command* cmd)
+{
+	as_node* node = cmd->node;
+
+	if (!node) {
+		return;
+	}
+
+	switch (cmd->state) {
+	case AS_ASYNC_STATE_CONNECT:
+		as_node_add_conn_open_failure(node);
+		break;
+
+	case AS_ASYNC_STATE_TLS_CONNECT:
+		as_node_add_conn_tls_handshake_failure(node);
+		break;
+
+	case AS_ASYNC_STATE_AUTH_WRITE:
+		as_node_add_conn_auth_failure(node);
+		break;
+
+	case AS_ASYNC_STATE_AUTH_READ_HEADER:
+	case AS_ASYNC_STATE_AUTH_READ_BODY:
+		// The server rejected the client certificate with a TLS alert on a read. The connection
+		// state is only valid in read states.
+		if (cmd->conn && as_event_conn_tls_alert(cmd->conn)) {
+			as_node_add_conn_tls_handshake_failure(node);
+		}
+		else {
+			as_node_add_conn_auth_failure(node);
+		}
+		break;
+
+	case AS_ASYNC_STATE_COMMAND_READ_HEADER:
+	case AS_ASYNC_STATE_COMMAND_READ_BODY:
+		if (cmd->conn && as_event_conn_tls_alert(cmd->conn)) {
+			as_node_add_conn_tls_handshake_failure(node);
+		}
+		break;
+
+	default:
+		break;
+	}
+}
+
+void
 as_event_parse_error(as_event_command* cmd, as_error* err)
 {
+	as_event_add_conn_failure(cmd);
+
 	if (cmd->pipe_listener) {
 		as_pipe_socket_error(cmd, err, false);
 		return;
@@ -1448,16 +1621,16 @@ as_event_response_error(as_event_command* cmd, as_error* err)
 	as_event_timer_stop(cmd);
 	as_event_stop_watcher(cmd, cmd->conn);
 
-	if (cmd->metrics) {
-		as_node_add_bytes_out(cmd->metrics, cmd->bytes_out);
-		as_node_add_bytes_in(cmd->metrics, cmd->bytes_in);
-	}
-
 	as_async_conn_pool* pool = &cmd->node->async_conn_pools[cmd->event_loop->index];
 
 	// Close socket on errors that can leave unread data in socket.
 	switch (err->code) {
 		case AEROSPIKE_ERR_CLUSTER:
+			as_node_add_error(cmd->node, cmd->ns, cmd->metrics);
+			as_node_incr_error_rate(cmd->node);
+			as_event_put_connection(cmd, pool);
+			break;
+
 		case AEROSPIKE_ERR_DEVICE_OVERLOAD:
 			as_node_add_error(cmd->node, cmd->ns, cmd->metrics);
 			as_node_incr_error_rate(cmd->node);
@@ -1483,10 +1656,9 @@ as_event_response_error(as_event_command* cmd, as_error* err)
 			
 		case AEROSPIKE_ERR_RECORD_NOT_FOUND:
 			// Do not increment error count on record not found.
-			// Add latency metrics instead.
-			if (cmd->metrics && cmd->latency_type != AS_LATENCY_TYPE_NONE) {
-				as_event_add_latency(cmd, cmd->latency_type);
-			}
+			// Add bytes and latency metrics instead.
+			as_event_add_bytes(cmd);
+			as_event_add_success_latency(cmd);
 			as_event_put_connection(cmd, pool);
 			break;
 
@@ -1495,11 +1667,18 @@ as_event_response_error(as_event_command* cmd, as_error* err)
 			as_event_put_connection(cmd, pool);
 			break;
 
+		case AEROSPIKE_ERR_RECORD_TOO_BIG:
+			as_node_add_error(cmd->node, cmd->ns, cmd->metrics);
+			as_event_put_connection(cmd, pool);
+			break;
+
 		default:
 			as_node_add_error(cmd->node, cmd->ns, cmd->metrics);
 			as_event_put_connection(cmd, pool);
 			break;
 	}
+	// The server sent this error, so a timeout is a server timeout.
+	as_event_add_attempt_failure(cmd, err->code, true);
 	as_event_error_callback(cmd, err);
 }
 
@@ -1600,12 +1779,7 @@ as_event_command_parse_result(as_event_command* cmd)
 			else {
 				as_record rec;
 
-				if (msg->n_ops < 1000) {
-					as_record_inita(&rec, msg->n_ops);
-				}
-				else {
-					as_record_init(&rec, msg->n_ops);
-				}
+				as_record_init_auto(&rec, msg->n_ops);
 
 				rec.gen = msg->generation;
 				rec.ttl = cf_server_void_time_to_ttl(msg->record_ttl);
@@ -1756,6 +1930,8 @@ as_event_command_free(as_event_command* cmd)
 	if (cmd->node) {
 		as_node_release(cmd->node);
 	}
+
+	as_batch_async_ns_bytes_destroy(cmd);
 
 	if (cmd->flags & AS_ASYNC_FLAGS_FREE_BUF) {
 		cf_free(cmd->buf);
@@ -2401,6 +2577,10 @@ as_event_recover_connection(as_event_command* cmd)
 	}
 
 	recover->type = AS_ASYNC_TYPE_CONN_RECOVER;
+	// Draining the socket is not a successful command. Leave the clock unset
+	// so recovery does not record command or namespace latency.
+	// See as_event_add_success_latency().
+	recover->command_begin = 0;
 	recover->flags = cmd->flags & AS_ASYNC_FLAGS_READ;
 	recover->txn = NULL;
 	recover->ubuf = NULL;

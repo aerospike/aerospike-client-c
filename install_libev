@@ -2,12 +2,17 @@
 ver=4.24
 dir=libev-$ver
 fn=$dir.tar.gz
-url=http://dist.schmorp.de/libev/Attic/$fn
+url=https://dist.schmorp.de/libev/Attic/$fn
+# Pin the upstream tarball so a network MITM cannot swap the contents.
+sha256=973593d3479abdf657674a55afe5f78624b0e440614e2b8cb3a07f16d4d7f821
+
+. "$(cd "$(dirname "$0")" && pwd)/install_verify_sha256"
 
 rm -rf $fn $dir
 
 echo Download $url
 wget $url
+verify_sha256 "$fn" "$sha256"
 
 echo Extract $fn 
 tar xf $fn

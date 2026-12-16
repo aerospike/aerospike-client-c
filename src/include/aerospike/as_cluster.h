@@ -76,6 +76,73 @@ typedef struct as_event_state_s {
 
 /**
  * @private
+ * Immutable, reference counted seed list published by the seed manager.
+ */
+typedef struct as_seed_snapshot_s as_seed_snapshot;
+
+/**
+ * @private
+ * Seed discovery runtime: owns the published seed snapshots and schedules seed provider refreshes.
+ */
+typedef struct as_seed_manager_s as_seed_manager;
+
+/**
+ * @private
+ * Seed manager counters, for diagnostics and tests.
+ */
+typedef struct as_seed_manager_stats_s {
+	/**
+	 * Tends counted after initialization. Passed to the provider as tend_iteration.
+	 */
+	uint64_t tend_iteration;
+
+	/**
+	 * Provider refresh calls, including the initialization call.
+	 */
+	uint32_t refreshes;
+
+	/**
+	 * Refreshes after initialization that kept the previous seeds because the provider failed,
+	 * returned invalid output or the merge failed.
+	 */
+	uint32_t failures;
+
+	/**
+	 * Tend mode: consecutive refreshes over tend_refresh_deadline_ms. Thread mode: refreshes over
+	 * refresh_timeout_ms, counted only; refreshes never stop.
+	 */
+	uint32_t overruns;
+
+	/**
+	 * Urgent requests that woke the sleeping refresh thread.
+	 */
+	uint32_t urgent_wakes;
+
+	/**
+	 * Snapshots published, including the initialization snapshot.
+	 */
+	uint32_t publications;
+
+	/**
+	 * True while the discovery thread exists, including a thread left finishing a refresh after
+	 * stop.
+	 */
+	bool thread_running;
+
+	/**
+	 * True while a provider call runs on the discovery thread.
+	 */
+	bool in_refresh;
+
+	/**
+	 * True when three consecutive tend-mode overruns stopped refreshes and the last
+	 * published seeds were kept.
+	 */
+	bool tripped;
+} as_seed_manager_stats;
+
+/**
+ * @private
  * Reference counted release function definition.
  */
 typedef void (*as_release_fn) (void* value);
@@ -172,9 +239,9 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
-	 * Initial seed hosts specified by user.
+	 * Seed snapshots and seed provider refresh scheduling.
 	 */
-	as_vector* /* <as_host> */ seeds;
+	as_seed_manager* seed_manager;
 
 	/**
 	 * @private
@@ -184,8 +251,43 @@ typedef struct as_cluster_s {
 	 *
 	 * The key is the IP address returned from friend info requests to other servers.  The
 	 * value is the real IP address used to connect to the server.
+	 *
+	 * NULL when a translator is registered: ip_map is then ignored, configured seeds included.
 	 */
 	as_vector* /* <as_addr_map> */ ip_map;
+
+	/**
+	 * @private
+	 * Shallow copy of the translator registered in the config. The name and udata stay
+	 * owned by the config, which outlives the cluster and cannot change while connected.
+	 * Only valid when translator_registered is true; otherwise ip_map is the translator.
+	 */
+	as_address_translator translator;
+
+	/**
+	 * @private
+	 * Behavior when the translator has no mapping.
+	 */
+	as_translation_miss_policy translation_on_miss;
+
+	/**
+	 * @private
+	 * Client-wide counter passed to the translator's on_cluster_view_changed callback.
+	 * Incremented in the tend thread.
+	 */
+	uint32_t translation_view_generation;
+
+	/**
+	 * @private
+	 * True when a registered translator has a translate callback.
+	 */
+	bool translator_registered;
+
+	/**
+	 * @private
+	 * True when the registered translator wants cluster view change notifications.
+	 */
+	bool translation_view_callback;
 
 	/**
 	 * @private
@@ -205,12 +307,6 @@ typedef struct as_cluster_s {
 	 */
 	pthread_t tend_thread;
 	
-	/**
-	 * @private
-	 * Lock for adding/removing seeds.
-	 */
-	pthread_mutex_t seed_lock;
-
 	/**
 	 * @private
 	 * Lock for metrics operations.
@@ -397,6 +493,12 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
+	 * Do all cluster nodes support query order-by.
+	 */
+	bool has_order_by;
+
+	/**
+	 * @private
 	 * Fail on cluster init if seed node and all peers are not reachable.
 	 */
 	bool fail_if_not_connected;
@@ -418,6 +520,31 @@ typedef struct as_cluster_s {
 	 * Is metrics colleciton enabled.
 	 */
 	bool metrics_enabled;
+
+	/**
+	 * @private
+	 * Command-path operational metrics. See as_metrics_policy.operational_enabled.
+	 */
+	bool metrics_operational_enabled;
+
+	/**
+	 * @private
+	 * Client-wide usage counters. Off unless the metrics policy sets usage_enabled.
+	 */
+	bool metrics_usage_enabled;
+
+	/**
+	 * @private
+	 * A learn-metrics file writer is installed. Timing follows operational
+	 * metrics: commands are not timed while operational metrics are off.
+	 */
+	bool metrics_file_writer;
+
+	/**
+	 * @private
+	 * Histogram bucket unit. This is set using as_metrics_policy.
+	 */
+	as_metrics_latency_unit metrics_latency_unit;
 
 	/**
 	 * @private
@@ -444,23 +571,62 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
-	 * Number of cluster tend iterations between metrics notification events. One tend iteration
-	 * is defined as as_config.tender_interval (default 1 second) plus the time to tend all
-	 * nodes. This is set using as_policy_metrics.
+	 * v3 command latency. One sample per command for total elapsed time
+	 * including retries, across nodes. Allocated only while operational
+	 * metrics are enabled.
 	 */
-	uint32_t metrics_interval;
+	as_latency* command_latency[AS_LATENCY_TYPE_MAX];
 
 	/**
 	 * @private
-	 * Listeners that handles metrics notification events. The default listener implementation
-	 * writes the metrics snapshot to a file which will later be read and forwarded to
-	 * OpenTelemetry by a separate offline application.
-	 *
-	 * The listener could be overridden to send the metrics snapshot directly to OpenTelemetry.
-	 * 
+	 * Operational sampler modulus. >= 1. Read with as_load_uint32().
+	 */
+	uint32_t metrics_sampler_range;
+
+	/**
+	 * @private
+	 * Operational sampler threshold, 0 through range. 0 records no command-path
+	 * operational metrics. Read with as_load_uint32().
+	 */
+	uint32_t metrics_sampler_threshold;
+
+	/**
+	 * @private
+	 * Milliseconds between metrics exports. Set from as_metrics_policy.export_interval,
+	 * or from interval * as_config.tender_interval when export_interval is empty.
+	 */
+	uint64_t metrics_interval;
+
+	/**
+	 * @private
+	 * Deprecated four-callback metrics listener. Exporters are preferred.
 	 * This is set using as_policy_metrics.
 	 */
 	as_metrics_listeners metrics_listeners;
+
+	/**
+	 * @private
+	 * Metrics export runtime (thread and exporters). NULL when metrics are off.
+	 * Departed-node samples live on the cluster so they survive disable and do
+	 * not require an exporter.
+	 */
+	struct as_metrics_runtime_s* metrics_runtime;
+
+	/**
+	 * @private
+	 * Final samples for nodes that left, one entry per node name. Kept until
+	 * every exporter has exported the entry. On-demand snapshots copy this list
+	 * and do not clear it.
+	 * Rejoin and repeat-departure behavior: see as_metrics_snapshot.nodes_departed.
+	 */
+	as_vector* metrics_nodes_departed;
+
+	/**
+	 * @private
+	 * Sequence number of the last entry added to metrics_nodes_departed. Each
+	 * exporter tracks the last sequence number it exported.
+	 */
+	uint64_t metrics_departed_seq;
 
 	/**
 	 * @private
@@ -477,9 +643,48 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
+	 * feature.api.blocking. Cumulative public synchronous API calls.
+	 */
+	uint64_t metrics_api_blocking;
+
+	/**
+	 * @private
+	 * feature.api.deferred. Cumulative public asynchronous API calls.
+	 */
+	uint64_t metrics_api_deferred;
+
+	/**
+	 * @private
+	 * feature.api.background. Cumulative public background scan and query calls.
+	 */
+	uint64_t metrics_api_background;
+
+	/**
+	 * @private
 	 * Delay queue timeout count. The value is cumulative and not reset per metrics interval.
 	 */
 	uint64_t delay_queue_timeout_count;
+
+	/**
+	 * @private
+	 * cluster.validation.open.failure. Pre-node connect failures, including TLS and auth.
+	 * Recorded only when operational metrics are enabled.
+	 */
+	uint32_t metrics_validation_open_failures;
+
+	/**
+	 * @private
+	 * cluster.validation.tls.handshake.failure. Also included in metrics_validation_open_failures.
+	 * Recorded only when operational metrics are enabled.
+	 */
+	uint32_t metrics_validation_tls_handshake_failures;
+
+	/**
+	 * @private
+	 * cluster.validation.auth.failure. Also included in metrics_validation_open_failures.
+	 * Recorded only when operational metrics are enabled.
+	 */
+	uint32_t metrics_validation_auth_failures;
 
 	/**
 	 * @private
@@ -498,6 +703,13 @@ typedef struct as_cluster_s {
 	 * Milliseconds between dynamic configuration check for file modifications.
 	 */
 	uint32_t config_interval;
+
+	/**
+	 * @private
+	 * Address last accepted for each peer host name and port with several addresses, and the
+	 * node accepted there, or NULL before the first. Tend thread only.
+	 */
+	as_vector* valid_addresses;
 
 } as_cluster;
 
@@ -561,6 +773,30 @@ as_nodes_release(as_nodes* nodes)
 }
 
 /**
+ * @private
+ * Translate an advertised peer or service endpoint into the host to connect to. Uses the
+ * registered translator, or the static map over ip_map when none is registered, then applies the
+ * translation miss policy. On AEROSPIKE_OK out is a copy owned by the caller, with a copy of
+ * tls_name: translation never changes the TLS identity. A strict miss returns
+ * AEROSPIKE_ERR_TRANSLATION_MISS. Performs no I/O.
+ */
+AS_EXTERN as_status
+as_cluster_translate_address(
+	as_cluster* cluster, as_error* err, const char* node_name, const char* tls_name,
+	const char* host, uint16_t port, as_endpoint_source source, as_host* out
+	);
+
+/**
+ * @private
+ * Source list that servers advertise endpoints from, according to use_services_alternate.
+ */
+static inline as_endpoint_source
+as_cluster_endpoint_source(const as_cluster* cluster)
+{
+	return cluster->use_services_alternate ? AS_ENDPOINT_SOURCE_ALTERNATE : AS_ENDPOINT_SOURCE_STANDARD;
+}
+
+/**
  * Reserve nodes. Return error if cluster is empty.
  */
 AS_EXTERN as_status
@@ -582,16 +818,172 @@ as_status
 as_cluster_validate_size(as_cluster* cluster, as_error* err, uint32_t* size);
 
 /**
- * Add seed to cluster.
+ * Add seed to cluster. The seed list is replaced, not modified, so a reseed already in progress
+ * keeps the list it started with. A later seed provider refresh may replace the added seed
+ * according to as_config.discovery.merge_policy. An empty tls_name is the same as NULL; with TLS
+ * enabled a NULL tls_name gets the configured-seed default.
  */
 AS_EXTERN void
 as_cluster_add_seed(as_cluster* cluster, const char* hostname, const char* tls_name, uint16_t port);
 
 /**
- * Remove seed from cluster.
+ * Remove seed from cluster. The seed list is replaced, not modified, so a reseed already in
+ * progress keeps the list it started with. A later seed provider refresh may add the seed again.
  */
 AS_EXTERN void
 as_cluster_remove_seed(as_cluster* cluster, const char* hostname, uint16_t port);
+
+/**
+ * @private
+ * Tracks the discovery-thread provider call of one config, which can outlive the seed manager
+ * that started it, and the provider destroys handed over while it runs.
+ */
+typedef struct as_seed_inflight_s as_seed_inflight;
+
+/**
+ * @private
+ * Release a reference on the call tracker. Accepts NULL.
+ */
+void
+as_seed_inflight_release(as_seed_inflight* inflight);
+
+/**
+ * @private
+ * When a discovery-thread call with this udata is running, hand destroy(udata) over to that
+ * thread, which runs it after the call returns, and return true. Otherwise return false and the
+ * caller destroys udata. Accepts a NULL tracker.
+ */
+bool
+as_seed_inflight_defer_destroy(as_seed_inflight* inflight, void (*destroy)(void*), void* udata);
+
+/**
+ * @private
+ * Wait at most timeout_ms for a running discovery-thread call to return. Returns
+ * AEROSPIKE_ERR_CLIENT, naming the provider, when it is still running. Accepts a NULL tracker.
+ */
+as_status
+as_seed_inflight_wait(as_seed_inflight* inflight, uint32_t timeout_ms, as_error* err);
+
+/**
+ * @private
+ * Wait at most refresh_timeout_ms for a refresh left running by an earlier seed manager of the
+ * same config, then validate the discovery configuration and create a seed manager over copies
+ * of config->hosts, the cluster name and the provider name. Calls the provider's
+ * needs_periodic_refresh and supports_deadline; does not call refresh. A manager that will run a
+ * discovery thread takes a reference on config->discovery.inflight.
+ *
+ * Returns AEROSPIKE_ERR_CLIENT when the earlier refresh is still running, AEROSPIKE_ERR_PARAM for
+ * an invalid discovery setting.
+ */
+AS_EXTERN as_status
+as_seed_manager_create(as_error* err, as_config* config, as_seed_manager** manager);
+
+/**
+ * @private
+ * Obtain and publish the initialization seeds. A binding provider, or a periodic provider in
+ * thread execution mode, is refreshed on the started discovery thread, and this call waits for
+ * its first result for at most refresh_timeout_ms; otherwise the provider is refreshed once on
+ * the calling thread.
+ *
+ * Returns AEROSPIKE_ERR_SEED_DISCOVERY_FAILED when the provider failed or returned no hosts and no
+ * seed is left. An empty answer from the built-in static provider is not an error here.
+ */
+AS_EXTERN as_status
+as_seed_manager_start(as_seed_manager* manager, as_error* err);
+
+/**
+ * @private
+ * Mark connect complete. Until then, stop waits only for the rest of the connect budget, which
+ * started with the initial refresh.
+ */
+AS_EXTERN void
+as_seed_manager_connected(as_seed_manager* manager);
+
+/**
+ * @private
+ * Reserve the current seed snapshot. Never calls the provider and never waits for a refresh.
+ * Release with as_seed_snapshot_release().
+ */
+AS_EXTERN as_seed_snapshot*
+as_seed_manager_reserve(as_seed_manager* manager);
+
+/**
+ * @private
+ * Hosts (as_host elements) of a reserved snapshot. Read-only, valid until the snapshot is released.
+ */
+AS_EXTERN const as_vector*
+as_seed_snapshot_hosts(const as_seed_snapshot* snapshot);
+
+/**
+ * @private
+ * True when the legacy ip_map applies to the snapshot host at index: configured seeds, node
+ * addresses and as_cluster_add_seed() hosts. Provider-only hosts are used as returned.
+ */
+AS_EXTERN bool
+as_seed_snapshot_uses_ip_map(const as_seed_snapshot* snapshot, uint32_t index);
+
+/**
+ * @private
+ * Release a reserved seed snapshot.
+ */
+AS_EXTERN void
+as_seed_snapshot_release(as_seed_snapshot* snapshot);
+
+/**
+ * @private
+ * Wake a sleeping refresh thread so that it refreshes now, at most once per refresh_interval_ms.
+ * Returns immediately. Does nothing when a refresh is in progress or no refresh thread exists.
+ */
+AS_EXTERN void
+as_seed_manager_request_urgent(as_seed_manager* manager);
+
+/**
+ * @private
+ * Count one tend after initialization and, in tend execution mode, refresh the provider on its
+ * cadence. Called by the tend thread after the reseed attempt of that tend.
+ */
+AS_EXTERN void
+as_seed_manager_tend(as_seed_manager* manager);
+
+/**
+ * @private
+ * Publish a copy of the current seeds with the given hosts (as_host elements) appended. Hosts
+ * already present (same name and port) are skipped.
+ */
+AS_EXTERN void
+as_seed_manager_add_hosts(as_seed_manager* manager, const as_vector* hosts);
+
+/**
+ * @private
+ * Publish a copy of the current seeds without any host of the given name and port.
+ */
+AS_EXTERN void
+as_seed_manager_remove_host(as_seed_manager* manager, const char* name, uint16_t port);
+
+/**
+ * @private
+ * Stop the discovery thread. An idle thread is joined. A refresh in progress is waited for at most
+ * refresh_timeout_ms, or the rest of the connect budget before as_seed_manager_connected(); after
+ * that the thread is detached and finishes the call on its own. No provider call starts after
+ * this returns. Seeds stay readable and modifiable. Idempotent.
+ */
+AS_EXTERN void
+as_seed_manager_stop(as_seed_manager* manager);
+
+/**
+ * @private
+ * Stop the seed manager and release the caller's reference. A thread still finishing a refresh
+ * releases the manager when it exits.
+ */
+AS_EXTERN void
+as_seed_manager_destroy(as_seed_manager* manager);
+
+/**
+ * @private
+ * Copy the seed manager counters.
+ */
+AS_EXTERN void
+as_seed_manager_get_stats(as_seed_manager* manager, as_seed_manager_stats* stats);
 
 /**
  * @private
@@ -599,6 +991,13 @@ as_cluster_remove_seed(as_cluster* cluster, const char* hostname, uint16_t port)
  */
 void
 as_cluster_change_password(as_cluster* cluster, const char* user, const char* password, const char* password_hash);
+
+/**
+ * @private
+ * Return the legacy ip_map translation of hostname, or hostname when unmapped.
+ */
+AS_EXTERN const char*
+as_cluster_get_alternate_host(as_cluster* cluster, const char* hostname);
 
 /**
  * @private
@@ -656,14 +1055,74 @@ as_cluster_disable_metrics(as_error* err, as_cluster* cluster);
 
 /**
  * @private
- * Increment command count when metrics are enabled.
+ * Allocate or reset cluster command latency histograms when operational
+ * metrics are on. Release them when operational metrics are off.
+ */
+void
+as_cluster_enable_command_latency(as_cluster* cluster, const as_metrics_policy* policy);
+
+/**
+ * @private
+ * Release cluster command latency histograms. In-flight samples keep the
+ * histogram alive until they finish.
+ */
+void
+as_cluster_disable_command_latency(as_cluster* cluster);
+
+/**
+ * @private
+ * Record one v3 command latency sample. elapsed_nanos includes retries.
+ * No-op when operational command histograms are not allocated.
+ */
+void
+as_cluster_add_command_latency(as_cluster* cluster, as_latency_type latency_type, uint64_t elapsed_nanos);
+
+/**
+ * @private
+ * True when this draw should record command-path operational metrics.
+ * One call is one decision. Draw before the retry loop and reuse the result.
+ */
+bool
+as_cluster_sample_operational(as_cluster* cluster);
+
+/**
+ * @private
+ * Draw the sampler once for this batch, scan, or query user call and increment
+ * command count when it is sampled. Returns the sampler decision, so node
+ * commands and retries of that same call can reuse it. call_begin is set to the
+ * start of the call's cluster latency sample, or 0 when the call is not sampled.
+ * See as_cluster_sample_operational() and as_cluster_add_call_latency().
+ */
+static inline bool
+as_cluster_sample_command(as_cluster* cluster, uint64_t* call_begin)
+{
+	*call_begin = 0;
+
+	if (!as_cluster_sample_operational(cluster)) {
+		return false;
+	}
+
+	as_incr_uint64(&cluster->command_count);
+	*call_begin = cf_getns();
+	return true;
+}
+
+/**
+ * @private
+ * Record one cluster latency sample for a successful batch, scan, or query user
+ * call that started at call_begin. The sample covers every node command and
+ * retry of that call. Its node commands do not record cluster latency.
+ * No-op when call_begin is 0. See as_command.metrics_whole_call.
  */
 static inline void
-as_cluster_add_command_count(as_cluster* cluster)
+as_cluster_add_call_latency(as_cluster* cluster, as_latency_type latency_type, uint64_t call_begin)
 {
-	if (cluster->metrics_enabled) {
-		as_incr_uint64(&cluster->command_count);
+	if (call_begin == 0) {
+		return;
 	}
+
+	uint64_t elapsed = cf_getns() - call_begin;
+	as_cluster_add_command_latency(cluster, latency_type, elapsed);
 }
 
 /**
@@ -725,6 +1184,44 @@ static inline void
 as_cluster_add_delay_queue_timeout(as_cluster* cluster)
 {
 	as_incr_uint64(&cluster->delay_queue_timeout_count);
+}
+
+/**
+ * @private
+ * Record cluster.validation.open.failure when operational metrics are enabled.
+ */
+static inline void
+as_cluster_add_validation_open_failure(as_cluster* cluster)
+{
+	if (cluster->metrics_operational_enabled) {
+		as_incr_uint32(&cluster->metrics_validation_open_failures);
+	}
+}
+
+/**
+ * @private
+ * Record cluster.validation.tls.handshake.failure. Also counts as open.failure.
+ */
+static inline void
+as_cluster_add_validation_tls_handshake_failure(as_cluster* cluster)
+{
+	if (cluster->metrics_operational_enabled) {
+		as_incr_uint32(&cluster->metrics_validation_tls_handshake_failures);
+		as_incr_uint32(&cluster->metrics_validation_open_failures);
+	}
+}
+
+/**
+ * @private
+ * Record cluster.validation.auth.failure. Also counts as open.failure.
+ */
+static inline void
+as_cluster_add_validation_auth_failure(as_cluster* cluster)
+{
+	if (cluster->metrics_operational_enabled) {
+		as_incr_uint32(&cluster->metrics_validation_auth_failures);
+		as_incr_uint32(&cluster->metrics_validation_open_failures);
+	}
 }
 
 /**

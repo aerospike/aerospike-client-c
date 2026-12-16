@@ -30,6 +30,7 @@
 
 #include "test.h"
 #include "aerospike_test.h"
+#include "discovery_fake_node.h"
 
 //---------------------------------
 // Macros
@@ -335,6 +336,10 @@ static bool before(atf_plan* plan)
 	as_error err;
 	as_error_reset(&err);
 
+#ifdef DISCOVERY_FAKE_SERVERS
+	discovery_nodes_resolver_install();
+#endif
+
 	as = aerospike_new(&config);
 
 	if (aerospike_connect(as, &err) != AEROSPIKE_OK) {
@@ -515,6 +520,18 @@ PLAN(aerospike_test)
 	plan_after(after);
 
 	plan_add(config_basics);
+	plan_add(tls_setup);
+	plan_add(tls_rejection);
+	plan_add(tls_pool);
+	plan_add(tls_version);
+	plan_add(discovery_config_file);
+	plan_add(discovery_contract);
+	plan_add(discovery_translation);
+	plan_add(discovery_seed_manager);
+	plan_add(discovery_dns);
+	plan_add(discovery_aws);
+	plan_add(discovery_nodes);
+	plan_add(metrics_basics);
 
 	plan_add(key_basics);
 	plan_add(key_apply);
@@ -530,6 +547,7 @@ PLAN(aerospike_test)
 	plan_add(bit);
 	plan_add(string);
 	plan_add(hll);
+	plan_add(vector);
 	plan_add(filter_exp);
 
 	plan_add(exp_operate);
@@ -540,6 +558,8 @@ PLAN(aerospike_test)
 	plan_add(udf_record);
 	plan_add(index_basics);
 	plan_add(query_foreach);
+	plan_add(query_topk);
+	plan_add(query_guardrails);
 	plan_add(query_background);
 	plan_add(query_geospatial);
 	plan_add(scan_basics);
@@ -571,5 +591,7 @@ PLAN(aerospike_test)
 	plan_add(query_async);
 	plan_add(transaction_async);
 	plan_add(error_detail_async);
+	plan_add(tls_rejection_async);
+	plan_add(tls_version_async);
 #endif
 }

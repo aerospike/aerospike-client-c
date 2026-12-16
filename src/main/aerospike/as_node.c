@@ -41,9 +41,6 @@
 // Replicas take ~2K per namespace, so this will cover most deployments:
 #define INFO_STACK_BUF_SIZE (16 * 1024)
 
-// Number of nanoseconds per millisecond
-#define NS_TO_MS 1000000
-
 //---------------------------------
 // Globals
 //---------------------------------
@@ -60,9 +57,6 @@ static const char* as_ns_empty = "";
 //---------------------------------
 // Function declarations
 //---------------------------------
-
-const char*
-as_cluster_get_alternate_host(as_cluster* cluster, const char* hostname);
 
 bool
 as_partition_tables_update_all(as_cluster* cluster, as_node* node, char* buf);
@@ -183,6 +177,7 @@ as_node_create(as_cluster* cluster, as_node_info* node_info)
 	node->addresses = cf_malloc(sizeof(as_address) * (AS_ADDRESS6_MAX));
 	as_node_add_address(node, (struct sockaddr*)&node_info->addr);
 	node->hostname = NULL;
+	node->advertised_hosts = NULL;
 
 	memcpy(&node->info_socket, &node_info->socket, sizeof(as_socket));
 	node->tls_name = node_info->host.tls_name ? cf_strdup(node_info->host.tls_name) : NULL;
@@ -212,7 +207,17 @@ as_node_create(as_cluster* cluster, as_node_info* node_info)
 	node->sync_conns_closed = 0;
 	node->sync_conns_recovered = 0;
 	node->sync_conns_aborted = 0;
+	node->conn_open_failures = 0;
+	node->conn_tls_handshake_failures = 0;
+	node->conn_auth_failures = 0;
+	node->conn_latency = NULL;
+	node->metrics_prior = NULL;
 	node->conn_iter = 0;
+	node->failed_tends = 0;
+	node->move_tries = 0;
+	memset(&node->move_address, 0, sizeof(node->move_address));
+	node->has_move_address = false;
+	node->hostname_resolved = false;
 
 	uint32_t min = cluster->min_conns_per_node / cluster->conn_pools_per_node;
 	uint32_t rem_min = cluster->min_conns_per_node - (min * cluster->conn_pools_per_node);
@@ -238,11 +243,19 @@ as_node_create(as_cluster* cluster, as_node_info* node_info)
 		node->pipe_conn_pools = as_node_create_async_pools(0, cluster->pipe_max_conns_per_node);
 	}
 
-	// as_node_get_tend_connection() must be called because the tend connection has not been created
-	// yet in shared memory mode. The combination of enabling retry_user_agent and calling
-	// as_node_get_tend_connection() will force as_node_send_user_agent() to be called.
-	as_error err;
 	node->retry_user_agent = true;
+
+	if (cluster->shm_info && ! cluster->shm_info->is_tend_master) {
+		// Shared memory followers do not tend, so do not create a tend connection here. Only the
+		// shared memory tend master sends the user agent. If this process later becomes the tend
+		// master, as_node_refresh() will create the tend connection and send the user agent.
+		return node;
+	}
+
+	// Send the user agent on the tend connection (normally the node_info socket). The combination
+	// of enabling retry_user_agent and calling as_node_get_tend_connection() will force
+	// as_node_send_user_agent() to be called. The tend connection is created if it does not exist.
+	as_error err;
 	as_status status = as_node_get_tend_connection(&err, node);
 
 	if (status != AEROSPIKE_OK) {
@@ -303,6 +316,8 @@ as_node_destroy(as_node* node)
 		cf_free(node->tls_name);
 	}
 
+	cf_free(node->advertised_hosts);
+
 	as_session* session = as_session_load(&node->session);
 
 	if (session) {
@@ -316,6 +331,13 @@ as_node_destroy(as_node* node)
 	}
 	
 	as_node_destroy_metrics(node);
+
+	as_latency* conn_latency = node->conn_latency;
+
+	if (conn_latency) {
+		as_latency_release(conn_latency);
+	}
+	as_metrics_node_snapshot_destroy(node->metrics_prior);
 	cf_free(node);
 }
 
@@ -415,51 +437,156 @@ as_node_set_hostname(as_node* node, const char* hostname)
 	node->hostname = cf_strndup(hostname, AS_HOSTNAME_SIZE);
 }
 
+void
+as_node_add_conn_open_failure(as_node* node)
+{
+	if (node->cluster->metrics_operational_enabled) {
+		as_incr_uint32(&node->conn_open_failures);
+	}
+}
+
+void
+as_node_add_conn_tls_handshake_failure(as_node* node)
+{
+	if (node->cluster->metrics_operational_enabled) {
+		as_incr_uint32(&node->conn_tls_handshake_failures);
+		as_incr_uint32(&node->conn_open_failures);
+	}
+}
+
+void
+as_node_add_conn_auth_failure(as_node* node)
+{
+	if (node->cluster->metrics_operational_enabled) {
+		as_incr_uint32(&node->conn_auth_failures);
+		as_incr_uint32(&node->conn_open_failures);
+	}
+}
+
+static void
+as_node_record_connect_failure(as_node* node, as_socket* sock)
+{
+	if (sock->tls_handshake_failed) {
+		as_node_add_conn_tls_handshake_failure(node);
+	}
+	else {
+		as_node_add_conn_open_failure(node);
+	}
+}
+
+// Returned when the socket was closed and could not be replaced. It is already closed.
+#define AS_NODE_SOCKET_CLOSED -6
+
+// A socket cannot connect again after a failed connect: Linux fails the next connect once with
+// ECONNABORTED, other systems reject it, and a TLS socket is already connected. Replace it with a
+// new socket before the next address. Return zero, or AS_NODE_SOCKET_CLOSED when the new socket
+// cannot be created, which leaves the old one closed.
 static int
-as_node_try_connections(as_socket* sock, as_address* addresses, int i, int max, uint64_t deadline_ms)
+as_node_renew_socket(as_node* node, int family, as_tls_context* ctx, as_socket* sock)
+{
+	as_socket_close(sock);
+
+	if (as_socket_create(sock, family, ctx, node->tls_name) < 0) {
+		// Nothing may free the closed socket again.
+		sock->tls = NULL;
+		sock->ssl = NULL;
+		as_node_add_conn_open_failure(node);
+		return AS_NODE_SOCKET_CLOSED;
+	}
+	return 0;
+}
+
+// Try addresses i to max - 1. used is set when an attempt was made on the socket, so a later
+// attempt replaces it first. When a clear text connect does not complete by the deadline, timed_out
+// is set to the address and no other address is tried: the deadline is spent and the connect is
+// still in progress on the socket.
+static int
+as_node_try_connections(as_node* node, int family, as_tls_context* ctx, as_socket* sock, as_address* addresses, int i, int max, uint64_t deadline_ms, as_address** timed_out, bool* used)
 {
 	while (i < max) {
-		if (as_socket_start_connect(sock, (struct sockaddr*)&addresses[i].addr, deadline_ms)) {
+		if (*used) {
+			int rv = as_node_renew_socket(node, family, ctx, sock);
+
+			if (rv < 0) {
+				return rv;
+			}
+		}
+
+		as_socket_connect_result result = as_socket_start_connect(sock, (struct sockaddr*)&addresses[i].addr, deadline_ms);
+
+		if (result == AS_SOCKET_CONNECT_OK) {
 			return i;
+		}
+		*used = true;
+		as_node_record_connect_failure(node, sock);
+
+		if (result == AS_SOCKET_CONNECT_TIMEOUT) {
+			*timed_out = &addresses[i];
+			return -1;
 		}
 		i++;
 	}
 	return -1;
 }
 
+// When every address of the family fails, rejected is set to the TLS name the certificate of the
+// last address was rejected for, or NULL. It is not changed when no address was tried.
+// When a connect times out, timed_out is set to the address and the remaining addresses are not tried.
 static int
-as_node_try_family_connections(as_node* node, int family, int begin, int end, int index, as_address* primary, as_socket* sock, uint64_t deadline_ms)
+as_node_try_family_connections(as_node* node, int family, int begin, int end, int index, as_address* primary, as_socket* sock, uint64_t deadline_ms, const char** rejected, as_address** timed_out)
 {
 	// Create a non-blocking socket.
 	as_tls_context* ctx = as_socket_get_tls_context(node->cluster->tls_ctx);
 	int rv = as_socket_create(sock, family, ctx, node->tls_name);
 	
 	if (rv < 0) {
+		as_node_add_conn_open_failure(node);
 		return rv;
 	}
 	
 	// Try addresses.
 	as_address* addresses = node->addresses;
+	bool used = false;
 	
 	if (index >= 0) {
 		// Try primary address.
-		if (as_socket_start_connect(sock, (struct sockaddr*)&primary->addr, deadline_ms)) {
+		as_socket_connect_result result = as_socket_start_connect(sock, (struct sockaddr*)&primary->addr, deadline_ms);
+
+		if (result == AS_SOCKET_CONNECT_OK) {
 			return index;
 		}
-		
-		// Start from current index + 1 to end.
-		rv = as_node_try_connections(sock, addresses, index + 1, end, deadline_ms);
+		used = true;
+		as_node_record_connect_failure(node, sock);
 
-		if (rv < 0) {
-			// Start from begin to index.
-			rv = as_node_try_connections(sock, addresses, begin, index, deadline_ms);
+		if (result == AS_SOCKET_CONNECT_TIMEOUT) {
+			*timed_out = primary;
+			rv = -1;
+		}
+		else {
+			// Start from current index + 1 to end.
+			rv = as_node_try_connections(node, family, ctx, sock, addresses, index + 1, end, deadline_ms, timed_out, &used);
+
+			if (rv == -1 && !*timed_out) {
+				// Start from begin to index.
+				rv = as_node_try_connections(node, family, ctx, sock, addresses, begin, index, deadline_ms, timed_out, &used);
+			}
 		}
 	}
 	else {
-		rv = as_node_try_connections(sock, addresses, begin, end, deadline_ms);
+		rv = as_node_try_connections(node, family, ctx, sock, addresses, begin, end, deadline_ms, timed_out, &used);
+	}
+
+	if (rv == AS_NODE_SOCKET_CLOSED) {
+		// The socket is closed and was not replaced. Nothing is left to read or close.
+		return rv;
 	}
 	
 	if (rv < 0) {
+		if (index >= 0 || begin < end) {
+			// Read before the close, which frees the SSL.
+			*rejected = sock->tls_handshake_failed ? as_tls_rejected_name(sock->ssl) : NULL;
+		}
+
 		// Couldn't start a connection on any socket address - close the socket.
 		as_socket_close(sock);
 		return -5;
@@ -475,28 +602,44 @@ as_node_create_socket(
 	// Try addresses.
 	uint32_t index = node->address_index;
 	as_address* primary = &node->addresses[index];
+	const char* rejected = NULL;
+	as_address* timed_out = NULL;
 	int rv;
 	
 	if (primary->addr.ss_family == AF_INET) {
 		// Try IPv4 addresses first.
-		rv = as_node_try_family_connections(node, AF_INET, 0, node->address4_size, index, primary, sock, deadline_ms);
+		rv = as_node_try_family_connections(node, AF_INET, 0, node->address4_size, index, primary, sock, deadline_ms, &rejected, &timed_out);
 		
-		if (rv < 0) {
+		if (rv < 0 && !timed_out) {
 			// Try IPv6 addresses.
-			rv = as_node_try_family_connections(node, AF_INET6, AS_ADDRESS4_MAX, AS_ADDRESS4_MAX + node->address6_size, -1, NULL, sock, deadline_ms);
+			rv = as_node_try_family_connections(node, AF_INET6, AS_ADDRESS4_MAX, AS_ADDRESS4_MAX + node->address6_size, -1, NULL, sock, deadline_ms, &rejected, &timed_out);
 		}
 	}
 	else {
 		// Try IPv6 addresses first.
-		rv = as_node_try_family_connections(node, AF_INET6, AS_ADDRESS4_MAX, AS_ADDRESS4_MAX + node->address6_size, index, primary, sock, deadline_ms);
+		rv = as_node_try_family_connections(node, AF_INET6, AS_ADDRESS4_MAX, AS_ADDRESS4_MAX + node->address6_size, index, primary, sock, deadline_ms, &rejected, &timed_out);
 		
-		if (rv < 0) {
+		if (rv < 0 && !timed_out) {
 			// Try IPv4 addresses.
-			rv = as_node_try_family_connections(node, AF_INET, 0, node->address4_size, -1, NULL, sock, deadline_ms);
+			rv = as_node_try_family_connections(node, AF_INET, 0, node->address4_size, -1, NULL, sock, deadline_ms, &rejected, &timed_out);
 		}
 	}
 	
 	if (rv < 0) {
+		if (timed_out) {
+			// A node that does not complete a connect is failing, as a node that times out a request.
+			as_node_incr_error_rate(node);
+			return as_error_update(err, AEROSPIKE_ERR_TIMEOUT, "Connect timed out: %s %s", node->name, timed_out->name);
+		}
+
+		// A node with no address that connects is failing too. Count it once per failed
+		// create, not once per address.
+		as_node_incr_error_rate(node);
+
+		if (rejected) {
+			return as_error_update(err, AEROSPIKE_ERR_CONNECTION,
+				"Failed to connect: %s %s: Invalid TLS name: %s", node->name, primary->name, rejected);
+		}
 		return as_error_update(err, AEROSPIKE_ERR_CONNECTION, "Failed to connect: %s %s", node->name, primary->name);
 	}
 	sock->pool = pool;
@@ -512,25 +655,67 @@ as_node_create_socket(
 	return AEROSPIKE_OK;
 }
 
+// Documented as the connect timeout of a command with no timeouts (see as_policy_base.connect_timeout)
+// and of a sync info command to a node with timeout zero (see as_policy_info.timeout).
+#define AS_CONNECT_DEFAULT_TIMEOUT_MS 2000
+
+// Return the deadline of the clear text TCP connect of a new connection: the earlier of deadline_ms
+// and now + socket_timeout. A connection with neither gets AS_CONNECT_DEFAULT_TIMEOUT_MS, so a clear
+// text connect always has a deadline. Commands with no timeouts and sync info commands with timeout
+// zero get here with neither. Min connections, connection balancing, the shared memory rack reset and
+// admin commands do only with a timeout above INT32_MAX, because conn_timeout_ms and the admin
+// timeout map zero to a default. A TLS socket keeps deadline_ms, because it is also the deadline of
+// the TLS handshake.
+static uint64_t
+as_node_connect_deadline(as_cluster* cluster, uint32_t socket_timeout, uint64_t deadline_ms)
+{
+	if (as_socket_get_tls_context(cluster->tls_ctx)) {
+		return deadline_ms;
+	}
+
+	uint64_t deadline = deadline_ms;
+
+	if (socket_timeout > 0) {
+		uint64_t socket_deadline = cf_getms() + socket_timeout;
+
+		if (deadline == 0 || socket_deadline < deadline) {
+			deadline = socket_deadline;
+		}
+	}
+
+	if (deadline == 0) {
+		deadline = cf_getms() + AS_CONNECT_DEFAULT_TIMEOUT_MS;
+	}
+	return deadline;
+}
+
 static as_status
 as_node_create_connection(
-	as_error* err, as_node* node, const char* ns, uint32_t socket_timeout, uint64_t deadline_ms,
+	as_error* err, as_node* node, uint32_t socket_timeout, uint64_t deadline_ms, bool is_command,
 	as_conn_pool* pool, as_socket* sock, as_socket_context* ctx
 	)
 {
-	// Snapshot metrics_enabled once so the begin timestamp and the latency recording below
-	// use a consistent view. Re-reading the flag could leave begin at 0 (bogus latency) if
-	// metrics are enabled by another thread during connection setup.
-	bool metrics_enabled = node->cluster->metrics_enabled;
+	// Snapshot the flag so the begin timestamp and the recording below use one
+	// view. Re-reading the flag could leave begin at 0 if operational metrics
+	// are turned on during connection setup. See as_node_add_conn_latency().
+	// The async path is as_event_add_conn_latency().
+	bool record_conn_open = node->cluster->metrics_operational_enabled;
 	uint64_t begin = 0;
 
-	if (metrics_enabled) {
+	if (record_conn_open) {
 		begin = cf_getns();
 	}
 	
-	as_status status = as_node_create_socket(err, node, pool, sock, deadline_ms);
+	uint64_t connect_deadline = as_node_connect_deadline(node->cluster, socket_timeout, deadline_ms);
+	as_status status = as_node_create_socket(err, node, pool, sock, connect_deadline);
 
 	if (status) {
+		if (is_command && status == AEROSPIKE_ERR_TIMEOUT) {
+			// Keep the message of a command timeout empty, so that it is reported and counted as a
+			// client timeout. A message would make it a server timeout.
+			as_log_debug("%s", err->message);
+			err->message[0] = 0;
+		}
 		return status;
 	}
 
@@ -543,11 +728,26 @@ as_node_create_connection(
 
 		if (session) {
 			as_incr_uint32(&session->ref_count);
-			status = as_authenticate(cluster, err, sock, node, session, socket_timeout, deadline_ms, ctx);
+
+			bool rejected = false;
+			status = as_authenticate(cluster, err, sock, node, session, socket_timeout, deadline_ms, ctx,
+									 &rejected);
 			as_session_release(session);
 
 			if (status) {
-				as_node_signal_login(node);
+				if (sock->tls_alert) {
+					// The server rejected the client certificate. This is not an authentication
+					// failure.
+					as_node_add_conn_tls_handshake_failure(node);
+				}
+				else {
+					as_node_add_conn_auth_failure(node);
+				}
+
+				// A timeout or network error does not mean the token is bad.
+				if (rejected) {
+					as_node_signal_login(node);
+				}
 
 				if (!(ctx && ctx->in_recovery)) {
 					as_node_close_socket(node, sock);
@@ -557,10 +757,9 @@ as_node_create_connection(
 		}
 	}
 
-	if (metrics_enabled) {
+	if (record_conn_open) {
 		uint64_t elapsed = cf_getns() - begin;
-		as_ns_metrics* metrics = as_node_prepare_metrics(node, ns);
-		as_node_add_latency(metrics, AS_LATENCY_TYPE_CONN, elapsed);
+		as_node_add_conn_latency(node, elapsed);
 	}
 	return AEROSPIKE_OK;
 }
@@ -575,7 +774,7 @@ as_node_create_connections(as_node* node, as_conn_pool* pool, uint32_t timeout_m
 	// Create sync connections.
 	while (count > 0) {
 		uint64_t deadline_ms = as_socket_deadline(timeout_ms);
-		status = as_node_create_connection(&err, node, NULL, 0, deadline_ms, pool, &sock, NULL);
+		status = as_node_create_connection(&err, node, 0, deadline_ms, false, pool, &sock, NULL);
 
 		if (status != AEROSPIKE_OK) {
 			as_log_debug("Failed to create min connections: %d %s", err.code, err.message);
@@ -608,7 +807,7 @@ as_node_authenticate_connection(as_cluster* cluster, uint64_t deadline_ms)
 
 	as_socket sock;
 	as_error err;
-	as_status status = as_node_create_connection(&err, node, NULL, 0, deadline_ms, NULL, &sock, NULL);
+	as_status status = as_node_create_connection(&err, node, 0, deadline_ms, false, NULL, &sock, NULL);
 
 	if (status == AEROSPIKE_OK) {
 		as_node_close_socket(node, &sock);
@@ -652,10 +851,15 @@ as_node_get_connection(
 			}
 
 			// Verify that socket receive buffer is empty.
-			int len = as_socket_validate_fd(s.fd);
+			int len = as_socket_validate(&s);
 
 			if (len != 0) {
 				as_log_debug("Invalid socket %d from pool: %d", s.fd, len);
+
+				if (s.tls_alert) {
+					// The server rejected the pooled connection. Nothing was sent on it.
+					as_node_add_conn_tls_handshake_failure(node);
+				}
 				as_node_close_conn_error(node, &s, pool);
 				continue;
 			}
@@ -676,22 +880,29 @@ as_node_get_connection(
 					uint64_t start = cf_getms();
 					uint64_t deadline = start + connect_timeout;
 
-					status = as_node_create_connection(err, node, cmd->ns, connect_timeout, deadline, pool, sock,
-						ctx);
+					status = as_node_create_connection(err, node, connect_timeout, deadline, true, pool, sock, ctx);
 
-					// Add connection creation time to command deadline.
-					cmd->deadline_ms += (cf_getms() - start);
+					// Add connection creation time to command deadline, only when the connection was
+					// created: a failed connect must not give its time back to the command. Not when
+					// the command has no deadline (zero): that would create a deadline in the past.
+					if (status == AEROSPIKE_OK && cmd->deadline_ms > 0) {
+						cmd->deadline_ms += (cf_getms() - start);
+					}
 				}
 				else {
-					status = as_node_create_connection(err, node, cmd->ns, cmd->socket_timeout, deadline_ms, pool,
+					status = as_node_create_connection(err, node, cmd->socket_timeout, deadline_ms, true, pool,
 						sock, ctx);
 				}
 			}
 			else {
-				status = as_node_create_connection(err, node, NULL, 0, deadline_ms, pool, sock, ctx);
+				status = as_node_create_connection(err, node, 0, deadline_ms, false, pool, sock, ctx);
 			}
 
-			if (status != AEROSPIKE_OK) {
+			// If authentication timed out and the socket was handed to the recover queue,
+			// the recover entry now owns this pool slot. It releases the slot itself, either
+			// by returning the socket to the pool or by closing it (as_node_close_connection).
+			// Decrementing here too would release the slot twice.
+			if (status != AEROSPIKE_OK && !(ctx && ctx->in_recovery)) {
 				as_conn_pool_decr(pool);
 			}
 			return status;
@@ -801,6 +1012,7 @@ as_node_login(as_error* err, as_node* node, as_socket* sock)
 	as_status status = as_cluster_login(cluster, err, sock, deadline_ms, &node_info);
 
 	if (status) {
+		as_node_add_conn_auth_failure(node);
 		as_store_uint8(&node->perform_login, 1);
 		as_error_append(err, as_node_get_address_string(node));
 		return status;
@@ -916,11 +1128,25 @@ as_node_get_tend_connection(as_error* err, as_node* node)
 				}
 			}
 			else {
-				status = as_authenticate(cluster, err, &sock, node, node->session, 0, deadline_ms, NULL);
+				bool rejected = false;
+				status = as_authenticate(cluster, err, &sock, node, node->session, 0, deadline_ms, NULL,
+										 &rejected);
 
 				if (status != AEROSPIKE_OK) {
-					// Authentication failed.
-					// Must login again to get new session token.
+					as_node_add_conn_auth_failure(node);
+
+					if (!rejected) {
+						// Timeout or network error. Fail the refresh instead of a login that
+						// would also wait on this socket. A timeout leaves the message empty.
+						if (err->message[0] == 0) {
+							as_error_update(err, status, "Token authentication failed: %s",
+								as_node_get_address_string(node));
+						}
+						as_node_close_socket(node, &sock);
+						return status;
+					}
+
+					// Server rejected the token. Login again for a new session token.
 					status = as_node_login(err, node, &sock);
 
 					if (status != AEROSPIKE_OK) {
@@ -971,10 +1197,10 @@ as_node_get_info(as_error* err, as_node* node, const char* names, size_t names_l
 		return 0;
 	}
 	
-	as_ns_metrics* metrics = (node->cluster->metrics_enabled)? as_node_prepare_metrics(node, NULL) : NULL;
+	as_ns_metrics* metrics = NULL;
 
-	if (metrics) {
-		as_node_add_bytes_out(metrics, write_size);
+	if (as_cluster_sample_operational(node->cluster)) {
+		metrics = as_node_prepare_metrics(node, NULL);
 	}
 
 	// Reuse the buffer, read the response - first 8 bytes contains body size.
@@ -1016,8 +1242,10 @@ as_node_get_info(as_error* err, as_node* node, const char* names, size_t names_l
 		return 0;
 	}
 	
+	// Only a successful info request adds bytes. See as_metrics_namespace_snapshot.bytes_in.
 	if (metrics) {
 		bytes_in += proto_sz;
+		as_node_add_bytes_out(metrics, write_size);
 		as_node_add_bytes_in(metrics, bytes_in);
 	}
 
@@ -1202,37 +1430,58 @@ as_node_refresh(as_cluster* cluster, as_error* err, as_node* node, as_peers* pee
 			node->rebalance_changed = cluster->rack_aware;
 		}
 		node->failures = 0;
+		node->failed_tends = 0;
+		node->move_tries = 0;
+		node->has_move_address = false;
 	}
 	return status;
 }
 
-static const char INFO_STR_PEERS_TLS_ALT[] = "peers-tls-alt\n";
 static const char INFO_STR_PEERS_TLS_STD[] = "peers-tls-std\n";
-static const char INFO_STR_PEERS_CLEAR_ALT[] = "peers-clear-alt\n";
 static const char INFO_STR_PEERS_CLEAR_STD[] = "peers-clear-std\n";
+
+// Alternate peers are requested together with the standard peers in one round trip. The standard
+// list is only the completeness baseline.
+static const char INFO_STR_PEERS_TLS_ALT_STD[] = "peers-tls-std\npeers-tls-alt\n";
+static const char INFO_STR_PEERS_CLEAR_ALT_STD[] = "peers-clear-std\npeers-clear-alt\n";
 
 static as_status
 as_node_process_peers(as_cluster* cluster, as_error* err, as_node* node, as_vector* values, as_peers* peers)
 {
+	char* selected = NULL;
+	char* std = NULL;
+	bool alt = cluster->use_services_alternate;
+
 	for (uint32_t i = 0; i < values->size; i++) {
 		as_name_value* nv = as_vector_get(values, i);
 		
 		if (strcmp(nv->name, "peers-tls-alt") == 0 ||
-			strcmp(nv->name, "peers-tls-std") == 0 ||
-			strcmp(nv->name, "peers-clear-alt") == 0 ||
-			strcmp(nv->name, "peers-clear-std") == 0
-			) {
-			as_status status = as_peers_parse_peers(peers, err, cluster, node, nv->value);
-			
-			if (status != AEROSPIKE_OK) {
-				return status;
+			strcmp(nv->name, "peers-clear-alt") == 0) {
+			selected = nv->value;
+		}
+		else if (strcmp(nv->name, "peers-tls-std") == 0 ||
+			strcmp(nv->name, "peers-clear-std") == 0) {
+			if (alt) {
+				std = nv->value;
+			}
+			else {
+				selected = nv->value;
 			}
 		}
 		else {
 			return as_error_update(err, AEROSPIKE_ERR_CLIENT, "Node %s did not request info '%s'", node->name, nv->name);
 		}
 	}
-	return AEROSPIKE_OK;
+
+	if (! selected) {
+		return AEROSPIKE_OK;
+	}
+
+	if (alt && ! std) {
+		return as_error_update(err, AEROSPIKE_ERR_CLIENT,
+			"Node %s did not return standard peers needed to verify alternate peers", node->name);
+	}
+	return as_peers_parse_peers(peers, err, cluster, node, selected, alt ? std : NULL);
 }
 
 as_status
@@ -1246,8 +1495,8 @@ as_node_refresh_peers(as_cluster* cluster, as_error* err, as_node* node, as_peer
 
 	if (cluster->tls_ctx) {
 		if (cluster->use_services_alternate) {
-			command = INFO_STR_PEERS_TLS_ALT;
-			command_len = sizeof(INFO_STR_PEERS_TLS_ALT) - 1;
+			command = INFO_STR_PEERS_TLS_ALT_STD;
+			command_len = sizeof(INFO_STR_PEERS_TLS_ALT_STD) - 1;
 		}
 		else {
 			command = INFO_STR_PEERS_TLS_STD;
@@ -1256,8 +1505,8 @@ as_node_refresh_peers(as_cluster* cluster, as_error* err, as_node* node, as_peer
 	}
 	else {
 		if (cluster->use_services_alternate) {
-			command = INFO_STR_PEERS_CLEAR_ALT;
-			command_len = sizeof(INFO_STR_PEERS_CLEAR_ALT) - 1;
+			command = INFO_STR_PEERS_CLEAR_ALT_STD;
+			command_len = sizeof(INFO_STR_PEERS_CLEAR_ALT_STD) - 1;
 		}
 		else {
 			command = INFO_STR_PEERS_CLEAR_STD;
@@ -1468,16 +1717,6 @@ as_node_parse_racks(as_cluster* cluster, as_error* err, as_node* node, char* buf
 	return AEROSPIKE_OK;
 }
 
-/**
- * Use non-inline function for garbarge collector function pointer reference.
- * Forward to inlined release.
- */
-static inline void
-release_latency(as_latency* latency)
-{
-	as_latency_release(latency);
-}
-
 void
 as_node_enable_metrics(as_node* node, const as_metrics_policy* policy)
 {
@@ -1488,33 +1727,18 @@ as_node_enable_metrics(as_node* node, const as_metrics_policy* policy)
 	for (uint8_t i = 0; i < max; i++) {
 		as_ns_metrics* metrics = array[i];
 
-		// Initialize latency buckets.
 		for (uint8_t j = 0; j < AS_LATENCY_TYPE_MAX; j++) {
-			as_latency* latency = metrics->latency[j];
-
-			if (policy->latency_columns == latency->size && policy->latency_shift == latency->shift) {
-				// Initialize existing latency histogram.
-				for (uint8_t k = 0; k < latency->size; k++) {
-					as_store_uint64(&latency->buckets[k], 0);
-				}
-			}
-			else {
-				// Create new latency histogram.
-				as_latency* latency_old = latency;
-				latency = cf_calloc(1, sizeof(as_latency) + (sizeof(uint64_t) * policy->latency_columns));
-				latency->ref_count = 1;
-				latency->shift = policy->latency_shift;
-				latency->size = policy->latency_columns;
-
-				as_store_ptr_rls((void**)&metrics->latency[j], latency);
-
-				// Put old latency on garbage collector stack.
-				as_gc_item item;
-				item.data = latency_old;
-				item.release_fn = (as_release_fn)release_latency;
-				as_vector_append(node->cluster->gc, &item);
-			}
+			as_latency_gc_init(node->cluster, &metrics->latency[j], policy);
 		}
+	}
+
+	// See as_node.conn_latency. Cleared when operational metrics are off so a
+	// later enable starts a new histogram.
+	if (policy->operational_enabled) {
+		as_latency_gc_init(node->cluster, &node->conn_latency, policy);
+	}
+	else {
+		as_latency_gc_publish(node->cluster, &node->conn_latency, NULL);
 	}
 }
 
@@ -1555,32 +1779,26 @@ as_node_append_metrics(as_node* node, const char* ns)
 	as_ns_metrics* metrics = as_node_find_namespace(node, ns);
 
 	if (!metrics) {
-		metrics = cf_malloc(sizeof(as_ns_metrics));
+		metrics = cf_calloc(1, sizeof(as_ns_metrics));
 		metrics->ns = ns;
-		metrics->bytes_in = 0;
-		metrics->bytes_out = 0;
-		metrics->error_count = 0;
-		metrics->timeout_count = 0;
-		metrics->key_busy_count = 0;
 
 		uint8_t latency_columns;
 		uint8_t latency_shift;
+		as_metrics_latency_unit latency_unit;
 
 		if (cluster->metrics_enabled) {
 			latency_columns = cluster->metrics_latency_columns;
 			latency_shift = cluster->metrics_latency_shift;
+			latency_unit = cluster->metrics_latency_unit;
 		}
 		else {
 			latency_columns = 1;
 			latency_shift = 1;
+			latency_unit = AS_METRICS_LATENCY_MILLISECONDS;
 		}
 
 		for (uint8_t i = 0; i < AS_LATENCY_TYPE_MAX; i++) {
-			as_latency* latency = cf_calloc(1, sizeof(as_latency) + (sizeof(uint64_t) * latency_columns));
-			latency->ref_count = 1;
-			latency->shift = latency_shift;
-			latency->size = latency_columns;
-			metrics->latency[i] = latency;
+			metrics->latency[i] = as_latency_create(latency_columns, latency_shift, latency_unit);
 		}
 		node->metrics[node->metrics_size++] = metrics;
 	}
@@ -1591,7 +1809,8 @@ as_node_append_metrics(as_node* node, const char* ns)
 as_ns_metrics*
 as_node_prepare_metrics(as_node* node, const char* ns)
 {
-	// Namespace will be NULL for batch and creating min connections.
+	// Namespace will be NULL for a batch sub-batch with keys from more than one
+	// namespace and for creating min connections.
 	if (!ns) {
 		ns = as_ns_empty;
 	}
@@ -1604,42 +1823,53 @@ as_node_prepare_metrics(as_node* node, const char* ns)
 	return metrics;
 }
 
-static inline uint8_t
-as_latency_get_index(as_latency* latency, uint64_t elapsed)
-{
-	uint64_t limit = 1;
-	uint8_t last_bucket = latency->size - 1;
-
-	for (uint8_t i = 0; i < last_bucket; i++) {
-		if (elapsed <= limit) {
-			return i;
-		}
-		limit <<= latency->shift;
-	}
-	return last_bucket;
-}
-
 void
-as_node_add_latency(as_ns_metrics* metrics, as_latency_type latency_type, uint64_t elapsed_nanos)
+as_node_add_attempt_latency(as_ns_metrics* metrics, as_latency_type latency_type, uint64_t elapsed_nanos)
 {
 	if (!metrics) {
 		return;
 	}
 
-	// Convert nanoseconds to milliseconds.
-	uint64_t elapsed = elapsed_nanos / NS_TO_MS;
+	as_latency_add(metrics->latency[latency_type], elapsed_nanos);
+}
 
-	// Round up elapsed to nearest millisecond.
-	if ((elapsed_nanos - (elapsed * NS_TO_MS)) > 0) {
-		elapsed++;
+static as_latency*
+as_node_prepare_conn_latency(as_node* node)
+{
+	as_cluster* cluster = node->cluster;
+
+	// as_node_enable_metrics() also publishes this slot and holds the same lock.
+	pthread_mutex_lock(&cluster->metrics_lock);
+	as_latency* latency = node->conn_latency;
+
+	if (!latency) {
+		uint8_t columns = cluster->metrics_latency_columns;
+		uint8_t shift = cluster->metrics_latency_shift;
+		as_metrics_latency_unit unit = cluster->metrics_latency_unit;
+
+		if (columns == 0) {
+			columns = 1;
+			shift = 1;
+			unit = AS_METRICS_LATENCY_MILLISECONDS;
+		}
+
+		latency = as_latency_create(columns, shift, unit);
+		as_store_ptr_rls((void**)&node->conn_latency, latency);
+	}
+	pthread_mutex_unlock(&cluster->metrics_lock);
+	return latency;
+}
+
+void
+as_node_add_conn_latency(as_node* node, uint64_t elapsed_nanos)
+{
+	as_latency* latency = node->conn_latency;
+
+	if (!latency) {
+		latency = as_node_prepare_conn_latency(node);
 	}
 
-	as_latency* latency = as_latency_reserve(metrics->latency[latency_type]);
-
-	uint8_t index = as_latency_get_index(latency, elapsed);
-	as_incr_uint64(&latency->buckets[index]);
-
-	as_latency_release(latency);
+	as_latency_add(latency, elapsed_nanos);
 }
 
 void
@@ -1654,6 +1884,48 @@ as_node_add_error(as_node* node, const char* ns, as_ns_metrics* metrics)
 		}
 	}
 	as_incr_uint64(&metrics->error_count);
+}
+
+void
+as_node_add_attempt_failure(as_ns_metrics* metrics, as_status status, bool server_timeout)
+{
+	if (!metrics) {
+		return;
+	}
+
+	switch (status) {
+	case AEROSPIKE_OK:
+	case AEROSPIKE_ERR_RECORD_NOT_FOUND:
+	case AEROSPIKE_ERR_NO_MORE_CONNECTIONS:
+	case AEROSPIKE_MAX_ERROR_RATE:
+	case AEROSPIKE_ERR_INVALID_NODE:
+		break;
+
+	case AEROSPIKE_ERR_TIMEOUT:
+		if (server_timeout) {
+			as_incr_uint64(&metrics->server_timeout_count);
+		}
+		else {
+			as_incr_uint64(&metrics->client_timeout_count);
+		}
+		break;
+
+	case AEROSPIKE_ERR_DEVICE_OVERLOAD:
+		as_incr_uint64(&metrics->device_overload_count);
+		break;
+
+	case AEROSPIKE_ERR_RECORD_BUSY:
+		as_incr_uint64(&metrics->snapshot_key_busy_count);
+		break;
+
+	case AEROSPIKE_ERR_RECORD_TOO_BIG:
+		as_incr_uint64(&metrics->record_too_big_count);
+		break;
+
+	default:
+		as_incr_uint64(&metrics->snapshot_error_count);
+		break;
+	}
 }
 
 void

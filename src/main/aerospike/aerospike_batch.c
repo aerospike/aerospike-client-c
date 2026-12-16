@@ -25,6 +25,7 @@
 #include <aerospike/as_key.h>
 #include <aerospike/as_list.h>
 #include <aerospike/as_log_macros.h>
+#include <aerospike/as_metrics_internal.h>
 #include <aerospike/as_msgpack.h>
 #include <aerospike/as_operations.h>
 #include <aerospike/as_policy.h>
@@ -61,8 +62,101 @@
 extern bool as_op_is_write[];
 
 //---------------------------------
+// Declarations
+//---------------------------------
+
+// Sync and async key helpers skip feature.api so this batch is not counted again
+// per key. See aerospike_key_get_internal().
+as_status
+aerospike_key_get_internal(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key, as_record** rec,
+	const bool* batch_sampled
+	);
+
+as_status
+aerospike_key_get_async_internal(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key,
+	as_async_record_listener listener, void* udata, as_event_loop* event_loop,
+	as_pipe_listener pipe_listener, const bool* batch_sampled
+	);
+
+as_status
+aerospike_key_select_bins_internal(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key,
+	const char* bins[], uint32_t n_bins, as_record** rec, const bool* batch_sampled
+	);
+
+as_status
+aerospike_key_select_bins_async_internal(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key, const char* bins[],
+	uint32_t n_bins, as_async_record_listener listener, void* udata, as_event_loop* event_loop,
+	as_pipe_listener pipe_listener, const bool* batch_sampled
+	);
+
+as_status
+aerospike_key_exists_internal(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key, as_record** rec,
+	const bool* batch_sampled
+	);
+
+as_status
+aerospike_key_exists_async_internal(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key,
+	as_async_record_listener listener, void* udata, as_event_loop* event_loop,
+	as_pipe_listener pipe_listener, const bool* batch_sampled
+	);
+
+as_status
+aerospike_key_operate_internal(
+	aerospike* as, as_error* err, const as_policy_operate* policy, const as_key* key,
+	const as_operations* ops, as_record** rec, const bool* batch_sampled
+	);
+
+as_status
+aerospike_key_operate_async_internal(
+	aerospike* as, as_error* err, const as_policy_operate* policy, const as_key* key, const as_operations* ops,
+	as_async_record_listener listener, void* udata, as_event_loop* event_loop, as_pipe_listener pipe_listener,
+	const bool* batch_sampled
+	);
+
+as_status
+aerospike_key_apply_internal(
+	aerospike* as, as_error* err, const as_policy_apply* policy, const as_key* key,
+	const char* module, const char* function, as_list* arglist, as_val** result,
+	const bool* batch_sampled
+	);
+
+as_status
+aerospike_key_apply_async_internal(
+	aerospike* as, as_error* err, const as_policy_apply* policy, const as_key* key,
+	const char* module, const char* function, as_list* arglist,
+	as_async_value_listener listener, void* udata, as_event_loop* event_loop,
+	as_pipe_listener pipe_listener, const bool* batch_sampled
+	);
+
+as_status
+aerospike_key_remove_internal(
+	aerospike* as, as_error* err, const as_policy_remove* policy, const as_key* key,
+	const bool* batch_sampled
+	);
+
+as_status
+aerospike_key_remove_async_internal(
+	aerospike* as, as_error* err, const as_policy_remove* policy, const as_key* key,
+	as_async_write_listener listener, void* udata, as_event_loop* event_loop,
+	as_pipe_listener pipe_listener, const bool* batch_sampled
+	);
+
+//---------------------------------
 // Types
 //---------------------------------
+
+// Request and response bytes of the rows that name one namespace. See as_batch_ns_bytes_create().
+typedef struct {
+	const char* ns;
+	uint64_t out;
+	uint64_t in;
+} as_batch_ns_bytes;
 
 typedef struct {
 	size_t size;
@@ -72,6 +166,9 @@ typedef struct {
 	as_queue* buffers;
 	as_txn* txn;
 	uint64_t* versions;
+	// Not owned. Receives the request bytes of each row. NULL when the command's namespace
+	// metrics are not split by namespace. See as_batch_ns_bytes_create().
+	as_vector* row_bytes_by_ns;
 	uint32_t versions_capacity;
 	uint16_t field_count_header;
 	uint8_t read_attr; // old batch only
@@ -123,6 +220,12 @@ typedef struct as_batch_task_s {
 	uint8_t type;
 	uint8_t txn_attr;
 	bool has_write;
+	// Sampler decision for this user batch. Node commands, later sub-batches,
+	// and single-key fallbacks reuse it. See as_command_execute_key().
+	bool metrics_sampled;
+	// Not owned. Set only while the node command runs. Request and response bytes of each
+	// row by namespace. See as_batch_ns_bytes_create().
+	as_vector* row_bytes_by_ns;
 } as_batch_task;
 
 typedef struct as_batch_task_records_s {
@@ -150,6 +253,7 @@ typedef struct as_batch_complete_task_s {
 
 typedef struct {
 	as_event_executor executor;
+	as_cluster* cluster;
 	as_batch_records* records;
 	as_txn* txn;
 	uint64_t* versions;
@@ -164,12 +268,17 @@ typedef struct {
 
 typedef struct as_async_batch_command {
 	as_event_command command;
+	// Owned. Request and response bytes of each row by namespace, or NULL.
+	// See as_batch_ns_bytes_create().
+	as_vector* row_bytes_by_ns;
 	uint8_t space[];
 } as_async_batch_command;
 
 typedef struct {
 	as_node* node;
 	as_vector offsets;
+	// Owned until the retry command takes it. See as_batch_ns_bytes_create().
+	as_vector* row_bytes_by_ns;
 	uint32_t size;
 	bool can_repeat;
 } as_batch_retry_node;
@@ -208,6 +317,135 @@ destroy_versions(uint64_t* versions)
 	}
 }
 
+// Return the request and response bytes of each row by namespace, or NULL when they are not
+// needed. A node command whose keys are in one namespace (ns is set) records its bytes
+// under that namespace. A sampled node command whose keys are in more than one namespace
+// (ns is NULL) splits its bytes between those namespaces in proportion to the bytes of their
+// rows. See as_batch_ns_bytes_record().
+static inline as_vector*
+as_batch_ns_bytes_create(bool sampled, const char* ns)
+{
+	if (! sampled || ns) {
+		return NULL;
+	}
+	return as_vector_create(sizeof(as_batch_ns_bytes), 4);
+}
+
+static inline void
+as_batch_ns_bytes_destroy(as_vector* row_bytes_by_ns)
+{
+	if (row_bytes_by_ns) {
+		as_vector_destroy(row_bytes_by_ns);
+	}
+}
+
+static void
+as_batch_ns_bytes_add(as_vector* row_bytes_by_ns, const char* ns, uint64_t out, uint64_t in)
+{
+	if (! row_bytes_by_ns) {
+		return;
+	}
+
+	for (uint32_t i = 0; i < row_bytes_by_ns->size; i++) {
+		as_batch_ns_bytes* entry = as_vector_get(row_bytes_by_ns, i);
+
+		if (strcmp(entry->ns, ns) == 0) {
+			entry->out += out;
+			entry->in += in;
+			return;
+		}
+	}
+
+	as_batch_ns_bytes entry = {.ns = ns, .out = out, .in = in};
+	as_vector_append(row_bytes_by_ns, &entry);
+}
+
+// Forget the response bytes of row_bytes_by_ns. A retry of the node command reads its response
+// again.
+static void
+as_batch_ns_bytes_clear_in(as_vector* row_bytes_by_ns)
+{
+	for (uint32_t i = 0; i < row_bytes_by_ns->size; i++) {
+		as_batch_ns_bytes* entry = as_vector_get(row_bytes_by_ns, i);
+		entry->in = 0;
+	}
+}
+
+// Return actual_bytes * row_bytes_through / row_bytes_total, rounded down, without overflow.
+// row_bytes_total must not be zero and row_bytes_through must not exceed it. Row bytes of one
+// command are far below 4 GB, so (actual_bytes % row_bytes_total) * row_bytes_through fits. See
+// as_batch_ns_bytes_record() for what it is used for.
+uint64_t
+as_batch_ns_bytes_prorate(
+	uint64_t actual_bytes, uint64_t row_bytes_through, uint64_t row_bytes_total
+	)
+{
+	return (actual_bytes / row_bytes_total) * row_bytes_through +
+		((actual_bytes % row_bytes_total) * row_bytes_through) / row_bytes_total;
+}
+
+// Add the request and response bytes of one attempt of a node command to the namespaces of its
+// rows. Only the whole command has an exact number of bytes. The rows have none of their own,
+// because compression covers the whole message and the framing bytes belong to no row. Each
+// namespace therefore gets the actual bytes in proportion to the bytes of its rows, so the
+// namespaces add up to the actual total, as a command of one namespace does. A namespace records
+// as_batch_ns_bytes_prorate() through its own rows minus what the earlier namespaces recorded, so
+// rounding never loses or adds a byte.
+// Bytes with no row, such as a response that has only its last message, go to metrics, which are
+// the metrics of the command's own namespace. The response bytes of row_bytes_by_ns are
+// consumed. See as_batch_ns_bytes_clear_in().
+static void
+as_batch_ns_bytes_record(
+	as_cluster* cluster, as_node* node, as_ns_metrics* metrics, as_vector* row_bytes_by_ns,
+	uint64_t bytes_out, uint64_t bytes_in
+	)
+{
+	uint64_t sum_out = 0;
+	uint64_t sum_in = 0;
+
+	for (uint32_t i = 0; i < row_bytes_by_ns->size; i++) {
+		as_batch_ns_bytes* entry = as_vector_get(row_bytes_by_ns, i);
+		sum_out += entry->out;
+		sum_in += entry->in;
+	}
+
+	if (sum_out == 0) {
+		as_node_add_bytes_out(metrics, bytes_out);
+	}
+
+	if (sum_in == 0) {
+		as_node_add_bytes_in(metrics, bytes_in);
+	}
+
+	uint64_t cumulative_out = 0;
+	uint64_t cumulative_in = 0;
+	uint64_t recorded_out = 0;
+	uint64_t recorded_in = 0;
+
+	for (uint32_t i = 0; i < row_bytes_by_ns->size; i++) {
+		as_batch_ns_bytes* entry = as_vector_get(row_bytes_by_ns, i);
+		// Must use global namespace due to reference equality logic in as_node_find_namespace().
+		const char* ns = as_partition_tables_get_ns(cluster, entry->ns);
+		as_ns_metrics* ns_metrics = as_node_prepare_metrics(node, ns);
+
+		cumulative_out += entry->out;
+		cumulative_in += entry->in;
+
+		if (sum_out > 0) {
+			uint64_t recorded = as_batch_ns_bytes_prorate(bytes_out, cumulative_out, sum_out);
+			as_node_add_bytes_out(ns_metrics, recorded - recorded_out);
+			recorded_out = recorded;
+		}
+
+		if (sum_in > 0) {
+			uint64_t recorded = as_batch_ns_bytes_prorate(bytes_in, cumulative_in, sum_in);
+			as_node_add_bytes_in(ns_metrics, recorded - recorded_in);
+			recorded_in = recorded;
+		}
+	}
+	as_batch_ns_bytes_clear_in(row_bytes_by_ns);
+}
+
 static inline void
 as_batch_message_free(char** message)
 {
@@ -217,40 +455,52 @@ as_batch_message_free(char** message)
 	}
 }
 
+// The default message names result_code. When a record's error is parsed from a batch
+// response, err->code is still AEROSPIKE_OK, so callers pass the record's own result.
 static as_status
-as_batch_message_copy(as_error* err, as_node* node, char** trg)
+as_batch_message_copy(as_error* err, as_node* node, as_status result_code, char** trg)
 {
 	as_batch_message_free(trg);
 
-	if (err->message[0] == '\0') {
-		as_error_default_message(err, node);
+	const char* src = err->message;
+	as_error default_err;
+
+	if (src[0] == '\0') {
+		as_error_init(&default_err);
+		default_err.code = result_code;
+		as_error_default_message(&default_err, node);
+		src = default_err.message;
 	}
 
-	size_t len = strlen(err->message);
+	size_t len = strlen(src);
 	char* message = cf_malloc(len + 1);
 
 	if (! message) {
 		return as_error_update(err, AEROSPIKE_ERR_CLIENT, "Failed to allocate batch error detail message");
 	}
 
-	memcpy(message, err->message, len);
+	memcpy(message, src, len);
 	message[len] = '\0';
 	*trg = message;
 	return AEROSPIKE_OK;
 }
 
 static inline as_status
-as_batch_result_set_error_detail(as_error* err, as_node* node, as_batch_result* result)
+as_batch_result_set_error_detail(
+	as_error* err, as_node* node, as_status result_code, as_batch_result* result
+	)
 {
 	result->subcode = err->subcode;
-	return as_batch_message_copy(err, node, &result->message);
+	return as_batch_message_copy(err, node, result_code, &result->message);
 }
 
 static inline as_status
-as_batch_record_set_error_detail(as_error* err, as_node* node, as_batch_base_record* rec)
+as_batch_record_set_error_detail(
+	as_error* err, as_node* node, as_status result_code, as_batch_base_record* rec
+	)
 {
 	rec->subcode = err->subcode;
-	return as_batch_message_copy(err, node, &rec->message);
+	return as_batch_message_copy(err, node, result_code, &rec->message);
 }
 
 static as_status
@@ -348,6 +598,11 @@ as_batch_complete_async(as_event_executor* executor)
 
 		destroy_versions(e->versions);
 
+		// A batch with per-key errors still completed.
+		if (! executor->err) {
+			as_cluster_add_call_latency(e->cluster, AS_LATENCY_TYPE_BATCH, executor->metrics_call_begin);
+		}
+
 		if (e->error_row && ! executor->err) {
 			as_error err;
 			as_error_set_message(&err, AEROSPIKE_BATCH_FAILED, "One or more batch sub-commands failed");
@@ -379,7 +634,7 @@ as_batch_result_parse_udf_error(
 	// Pointer pp does not advance in as_command_parse_udf_failure().
 	// Pointer pp will advance in as_batch_parse_record().
 	as_command_parse_udf_failure(*pp, err, node, msg, msg->result_code);
-	as_status status = as_batch_result_set_error_detail(err, node, result);
+	as_status status = as_batch_result_set_error_detail(err, node, msg->result_code, result);
 
 	if (status != AEROSPIKE_OK) {
 		return status;
@@ -398,7 +653,7 @@ as_batch_record_parse_udf_error(
 	// Pointer pp does not advance in as_command_parse_udf_failure().
 	// Pointer pp will advance in as_batch_parse_record().
 	as_command_parse_udf_failure(*pp, err, node, msg, msg->result_code);
-	as_status status = as_batch_record_set_error_detail(err, node, rec);
+	as_status status = as_batch_record_set_error_detail(err, node, msg->result_code, rec);
 
 	if (status != AEROSPIKE_OK) {
 		return status;
@@ -421,6 +676,7 @@ as_batch_async_parse_records(as_event_command* cmd)
 	while (p < end) {
 		as_error_init(&err);
 
+		uint8_t* row_begin = p;
 		as_msg* msg = (as_msg*)p;
 		as_msg_swap_header_from_be(msg);
 		p += sizeof(as_msg);
@@ -485,7 +741,7 @@ as_batch_async_parse_records(as_event_command* cmd)
 			case AEROSPIKE_FILTERED_OUT:
 				// Do not set error row boolean for backwards compatibility.
 				// However, the error message needs to include the expression trace.
-				status = as_batch_record_set_error_detail(&err, cmd->node, rec);
+				status = as_batch_record_set_error_detail(&err, cmd->node, msg->result_code, rec);
 
 				if (status != AEROSPIKE_OK) {
 					as_event_response_error(cmd, &err);
@@ -497,7 +753,7 @@ as_batch_async_parse_records(as_event_command* cmd)
 				rec->in_doubt = as_batch_in_doubt(&rec->key, cmd->txn, rec->has_write, cmd->command_sent_counter);
 				executor->error_row = true;
 
-				status = as_batch_record_set_error_detail(&err, cmd->node, rec);
+				status = as_batch_record_set_error_detail(&err, cmd->node, msg->result_code, rec);
 
 				if (status != AEROSPIKE_OK) {
 					as_event_response_error(cmd, &err);
@@ -505,6 +761,8 @@ as_batch_async_parse_records(as_event_command* cmd)
 				}
 				break;
 		}
+		as_async_batch_command* bc = (as_async_batch_command*)cmd;
+		as_batch_ns_bytes_add(bc->row_bytes_by_ns, rec->key.ns, 0, (uint64_t)(p - row_begin));
 	}
 	return false;
 }
@@ -522,6 +780,7 @@ as_batch_parse_records(as_error* err, as_command* cmd, as_node* node, uint8_t* b
 	while (p < end) {
 		as_error_init(err);
 
+		uint8_t* row_begin = p;
 		as_msg* msg = (as_msg*)p;
 		as_msg_swap_header_from_be(msg);
 		p += sizeof(as_msg);
@@ -581,7 +840,7 @@ as_batch_parse_records(as_error* err, as_command* cmd, as_node* node, uint8_t* b
 					case AEROSPIKE_FILTERED_OUT:
 						// Do not set error row boolean for backwards compatibility.
 						// However, the error message needs to include the expression trace.
-						status = as_batch_record_set_error_detail(err, node, rec);
+						status = as_batch_record_set_error_detail(err, node, msg->result_code, rec);
 
 						if (status != AEROSPIKE_OK) {
 							return status;
@@ -592,13 +851,14 @@ as_batch_parse_records(as_error* err, as_command* cmd, as_node* node, uint8_t* b
 						rec->in_doubt = as_batch_in_doubt(&rec->key, txn, rec->has_write, cmd->sent);
 						*task->error_row = true;
 
-						status = as_batch_record_set_error_detail(err, node, rec);
+						status = as_batch_record_set_error_detail(err, node, msg->result_code, rec);
 
 						if (status != AEROSPIKE_OK) {
 							return status;
 						}
 						break;
 				}
+				as_batch_ns_bytes_add(task->row_bytes_by_ns, rec->key.ns, 0, (uint64_t)(p - row_begin));
 				break;
 			}
 
@@ -640,7 +900,7 @@ as_batch_parse_records(as_error* err, as_command* cmd, as_node* node, uint8_t* b
 					case AEROSPIKE_FILTERED_OUT:
 						// Do not set error row boolean for backwards compatibility.
 						// However, the error message needs to include the expression trace.
-						status = as_batch_result_set_error_detail(err, node, res);
+						status = as_batch_result_set_error_detail(err, node, msg->result_code, res);
 
 						if (status != AEROSPIKE_OK) {
 							return status;
@@ -651,18 +911,89 @@ as_batch_parse_records(as_error* err, as_command* cmd, as_node* node, uint8_t* b
 						res->in_doubt = as_batch_in_doubt(res->key, txn, task->has_write, cmd->sent);
 						*task->error_row = true;
 
-						status = as_batch_result_set_error_detail(err, node, res);
+						status = as_batch_result_set_error_detail(err, node, msg->result_code, res);
 
 						if (status != AEROSPIKE_OK) {
 							return status;
 						}
 						break;
 				}
+				as_batch_ns_bytes_add(task->row_bytes_by_ns, res->key->ns, 0, (uint64_t)(p - row_begin));
 				break;
 			}
 		}
 	}
 	return AEROSPIKE_OK;
+}
+
+// Add the bytes of one attempt of a sync node command to the namespaces of its rows.
+// Return false when the bytes belong to the command's own namespace metrics.
+// See as_batch_ns_bytes_create().
+bool
+as_batch_add_ns_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, uint64_t bytes_in)
+{
+	as_batch_task* task = cmd->udata;
+
+	if (! task->row_bytes_by_ns) {
+		return false;
+	}
+
+	as_batch_ns_bytes_record(cmd->cluster, node, metrics, task->row_bytes_by_ns, cmd->buf_size, bytes_in);
+	return true;
+}
+
+// Forget the response rows of the previous attempt of a sync node command. Only a successful
+// attempt is recorded by as_batch_add_ns_bytes().
+void
+as_batch_ns_bytes_begin_attempt(as_command* cmd)
+{
+	as_batch_task* task = cmd->udata;
+
+	if (task->row_bytes_by_ns) {
+		as_batch_ns_bytes_clear_in(task->row_bytes_by_ns);
+	}
+}
+
+// Async version of as_batch_add_ns_bytes().
+bool
+as_batch_async_add_ns_bytes(as_event_command* cmd)
+{
+	as_async_batch_command* bc = (as_async_batch_command*)cmd;
+
+	if (! bc->row_bytes_by_ns) {
+		return false;
+	}
+
+	as_batch_ns_bytes_record(cmd->cluster, cmd->node, cmd->metrics, bc->row_bytes_by_ns, cmd->bytes_out,
+		cmd->bytes_in);
+	return true;
+}
+
+// Forget the response rows of the previous attempt of an async node command. An attempt that
+// timed out was not recorded by as_batch_async_add_ns_bytes().
+void
+as_batch_async_ns_bytes_begin_attempt(as_event_command* cmd)
+{
+	if (cmd->type != AS_ASYNC_TYPE_BATCH) {
+		return;
+	}
+
+	as_async_batch_command* bc = (as_async_batch_command*)cmd;
+
+	if (bc->row_bytes_by_ns) {
+		as_batch_ns_bytes_clear_in(bc->row_bytes_by_ns);
+	}
+}
+
+void
+as_batch_async_ns_bytes_destroy(as_event_command* cmd)
+{
+	if (cmd->type != AS_ASYNC_TYPE_BATCH) {
+		return;
+	}
+
+	as_async_batch_command* bc = (as_async_batch_command*)cmd;
+	as_batch_ns_bytes_destroy(bc->row_bytes_by_ns);
 }
 
 static inline uint8_t
@@ -799,6 +1130,7 @@ as_batch_records_size_old(
 										"Batch write operations not supported on older servers");
 		}
 
+		size_t row_begin = bb->size;
 		bb->size += AS_DIGEST_VALUE_SIZE + sizeof(uint32_t);
 
 		if (prev && strcmp(prev->key.ns, rec->key.ns) == 0 &&
@@ -817,6 +1149,7 @@ as_batch_records_size_old(
 			}
 			prev = rec;
 		}
+		as_batch_ns_bytes_add(bb->row_bytes_by_ns, rec->key.ns, bb->size - row_begin, 0);
 	}
 	return AEROSPIKE_OK;
 }
@@ -833,6 +1166,7 @@ as_batch_keys_size_old(
 		uint32_t offset = *(uint32_t*)as_vector_get(offsets, i);
 		as_key* key = &keys[offset];
 
+		size_t row_begin = bb->size;
 		bb->size += AS_DIGEST_VALUE_SIZE + sizeof(uint32_t);
 
 		if (prev && strcmp(prev->ns, key->ns) == 0 && strcmp(prev->set, key->set) == 0) {
@@ -848,6 +1182,7 @@ as_batch_keys_size_old(
 			}
 			prev = key;
 		}
+		as_batch_ns_bytes_add(bb->row_bytes_by_ns, key->ns, bb->size - row_begin, 0);
 	}
 	return AEROSPIKE_OK;
 }
@@ -1301,6 +1636,7 @@ as_batch_records_size_new(
 		uint64_t ver = bb->versions ? bb->versions[offset] : 0;
 		as_policy_key send_key = as_batch_resolve_send_key(bb, rec);
 
+		size_t row_begin = bb->size;
 		bb->size += AS_DIGEST_VALUE_SIZE + sizeof(uint32_t);
 
 		if (!send_key && as_batch_equals_records(bb, prev, rec, ver, ver_prev)) {
@@ -1380,6 +1716,7 @@ as_batch_records_size_new(
 			prev = rec;
 			ver_prev = ver;
 		}
+		as_batch_ns_bytes_add(bb->row_bytes_by_ns, rec->key.ns, bb->size - row_begin, 0);
 	}
 	return AEROSPIKE_OK;
 }
@@ -2122,17 +2459,82 @@ as_batch_get_node(
 	return AEROSPIKE_OK;
 }
 
+static inline const char*
+as_batch_key_ns(as_vector* records, as_key* keys, uint32_t offset)
+{
+	if (keys) {
+		return keys[offset].ns;
+	}
+
+	as_batch_base_record* rec = as_vector_get(records, offset);
+	return rec->key.ns;
+}
+
+// Namespace of the keys in one node sub-batch, used for its namespace metrics.
+// A sub-batch with keys from more than one namespace records its latency, errors, and timeouts
+// under the empty namespace and splits its bytes between the namespaces of its keys. See
+// as_batch_ns_bytes_create(). A split retry keeps the namespace of the sub-batch it came from.
+// See as_node_prepare_metrics().
+static const char*
+as_batch_offsets_ns(as_cluster* cluster, as_vector* offsets, as_vector* records, as_key* keys)
+{
+	const char* ns = NULL;
+
+	for (uint32_t i = 0; i < offsets->size; i++) {
+		uint32_t offset = *(uint32_t*)as_vector_get(offsets, i);
+		const char* key_ns = as_batch_key_ns(records, keys, offset);
+
+		if (! ns) {
+			ns = key_ns;
+		}
+		else if (strcmp(ns, key_ns) != 0) {
+			return NULL;
+		}
+	}
+
+	if (! ns) {
+		return NULL;
+	}
+
+	// Must use global namespace due to reference equality logic in as_node_find_namespace().
+	return as_partition_tables_get_ns(cluster, ns);
+}
+
+static const char*
+as_batch_task_ns(as_batch_task* task)
+{
+	as_cluster* cluster = task->as->cluster;
+
+	if (task->type == BATCH_TYPE_RECORDS) {
+		as_batch_task_records* btr = (as_batch_task_records*)task;
+		return as_batch_offsets_ns(cluster, &task->offsets, btr->records, NULL);
+	}
+
+	as_batch_task_keys* btk = (as_batch_task_keys*)task;
+	return as_batch_offsets_ns(cluster, &task->offsets, NULL, btk->keys);
+}
+
+// Namespace of the node command's metrics. See as_batch_offsets_ns().
+static inline const char*
+as_batch_command_ns(as_batch_task* task, const as_command* parent)
+{
+	if (parent) {
+		// Split retry mode. Keep the namespace of the sub-batch this one came from.
+		return parent->ns;
+	}
+	return as_batch_task_ns(task);
+}
+
 static inline void
 as_batch_command_init(
 	as_command* cmd, as_batch_task* task, const as_policy_batch* policy, uint8_t* buf, size_t size,
-	const as_command* parent
+	const char* ns, const as_command* parent
 	)
 {
 	cmd->cluster = task->as->cluster;
 	cmd->policy = &policy->base;
 	cmd->node = task->node;
 	cmd->key = NULL;       // Not referenced when node set.
-	cmd->ns = NULL;
 	cmd->partition = NULL; // Not referenced when node set.
 	cmd->parse_results_fn = as_batch_parse_records;
 	cmd->udata = task;
@@ -2150,6 +2552,8 @@ as_batch_command_init(
 	if (! task->has_write) {
 		cmd->flags |= AS_COMMAND_FLAGS_READ;
 	}
+
+	cmd->ns = ns;
 
 	if (! parent) {
 		// Normal batch.
@@ -2239,6 +2643,9 @@ as_batch_execute_records(as_batch_task_records* btr, as_error* err, as_command* 
 	as_queue buffers;
 	as_queue_inita(&buffers, sizeof(as_buffer), 8);
 
+	const char* ns = as_batch_command_ns(task, parent);
+	as_vector* row_bytes_by_ns = as_batch_ns_bytes_create(task->metrics_sampled, ns);
+
 	as_batch_builder bb = {
 		.defs = btr->defs,
 		.config_bitmap = btr->base.as->config_bitmap,
@@ -2246,6 +2653,7 @@ as_batch_execute_records(as_batch_task_records* btr, as_error* err, as_command* 
 		.buffers = &buffers,
 		.txn = btr->base.txn,
 		.versions = btr->base.versions,
+		.row_bytes_by_ns = row_bytes_by_ns,
 		.txn_attr = btr->base.txn_attr
 	};
 
@@ -2255,6 +2663,7 @@ as_batch_execute_records(as_batch_task_records* btr, as_error* err, as_command* 
 
 	if (status != AEROSPIKE_OK) {
 		as_batch_builder_destroy(&bb);
+		as_batch_ns_bytes_destroy(row_bytes_by_ns);
 		return status;
 	}
 
@@ -2278,6 +2687,7 @@ as_batch_execute_records(as_batch_task_records* btr, as_error* err, as_command* 
 
 		if (status != AEROSPIKE_OK) {
 			as_command_buffer_free(comp_buf, comp_capacity);
+			as_batch_ns_bytes_destroy(row_bytes_by_ns);
 			return status;
 		}
 		capacity = comp_capacity;
@@ -2286,9 +2696,12 @@ as_batch_execute_records(as_batch_task_records* btr, as_error* err, as_command* 
 	}
 
 	as_command cmd;
-	as_batch_command_init(&cmd, task, policy, buf, size, parent);
+	as_batch_command_init(&cmd, task, policy, buf, size, ns, parent);
 
-	status = as_command_execute(&cmd, err);
+	task->row_bytes_by_ns = row_bytes_by_ns;
+	status = as_command_execute_sample(&cmd, err, true, task->metrics_sampled);
+	task->row_bytes_by_ns = NULL;
+	as_batch_ns_bytes_destroy(row_bytes_by_ns);
 
 	// Set in_doubt for keys associated this batch command when
 	// the command was not retried and split. If a split retry occurred,
@@ -2318,6 +2731,7 @@ as_batch_keys_size_new(
 		as_key* key = &keys[offset];
 		uint64_t ver = bb->versions? bb->versions[i] : 0;
 
+		size_t row_begin = bb->size;
 		bb->size += AS_DIGEST_VALUE_SIZE + sizeof(uint32_t);
 
 		if (as_batch_equals_keys(attr, prev, key, ver, ver_prev)) {
@@ -2370,6 +2784,7 @@ as_batch_keys_size_new(
 			prev = key;
 			ver_prev = ver;
 		}
+		as_batch_ns_bytes_add(bb->row_bytes_by_ns, key->ns, bb->size - row_begin, 0);
 	}
 	return AEROSPIKE_OK;
 }
@@ -2497,6 +2912,9 @@ as_batch_execute_keys(as_batch_task_keys* btk, as_error* err, as_command* parent
 	as_queue buffers;
 	as_queue_inita(&buffers, sizeof(as_buffer), 8);
 
+	const char* ns = as_batch_command_ns(task, parent);
+	as_vector* row_bytes_by_ns = as_batch_ns_bytes_create(task->metrics_sampled, ns);
+
 	as_batch_builder bb = {
 		.defs = &config->policies,
 		.config_bitmap = btk->base.as->config_bitmap,
@@ -2504,6 +2922,7 @@ as_batch_execute_keys(as_batch_task_keys* btk, as_error* err, as_command* parent
 		.buffers = &buffers,
 		.txn = btk->base.txn,
 		.versions = btk->base.versions,
+		.row_bytes_by_ns = row_bytes_by_ns,
 		.txn_attr = btk->base.txn_attr,
 	};
 
@@ -2513,6 +2932,7 @@ as_batch_execute_keys(as_batch_task_keys* btk, as_error* err, as_command* parent
 
 	if (status != AEROSPIKE_OK) {
 		as_batch_builder_destroy(&bb);
+		as_batch_ns_bytes_destroy(row_bytes_by_ns);
 		return status;
 	}
 
@@ -2537,6 +2957,7 @@ as_batch_execute_keys(as_batch_task_keys* btk, as_error* err, as_command* parent
 
 		if (status != AEROSPIKE_OK) {
 			as_command_buffer_free(comp_buf, comp_capacity);
+			as_batch_ns_bytes_destroy(row_bytes_by_ns);
 			return status;
 		}
 		capacity = comp_capacity;
@@ -2545,9 +2966,12 @@ as_batch_execute_keys(as_batch_task_keys* btk, as_error* err, as_command* parent
 	}
 
 	as_command cmd;
-	as_batch_command_init(&cmd, task, policy, buf, size, parent);
+	as_batch_command_init(&cmd, task, policy, buf, size, ns, parent);
 
-	status = as_command_execute(&cmd, err);
+	task->row_bytes_by_ns = row_bytes_by_ns;
+	status = as_command_execute_sample(&cmd, err, true, task->metrics_sampled);
+	task->row_bytes_by_ns = NULL;
+	as_batch_ns_bytes_destroy(row_bytes_by_ns);
 
 	// Set in_doubt for keys associated this batch command when
 	// the command was not retried and split. If a split retry occurred,
@@ -2728,13 +3152,14 @@ as_remove_policy_copy(
 
 as_status
 as_txn_verify_single(
-	aerospike* as, as_error* err, const as_policy_txn_verify* policy, const as_key* key, uint64_t ver
+	aerospike* as, as_error* err, const as_policy_txn_verify* policy, const as_key* key, uint64_t ver,
+	const bool* batch_sampled
 	);
 
 as_status
 as_txn_roll_single(
 	aerospike* as, as_error* err, as_txn* txn, const as_policy_txn_roll* policy, const as_key* key,
-	uint64_t ver, uint8_t roll_attr
+	uint64_t ver, uint8_t roll_attr, const bool* batch_sampled
 	);
 
 static void
@@ -2754,6 +3179,8 @@ as_single_execute(
 {
 	aerospike* as = task->as;
 	const as_policy_batch* pb = task->policy;
+	// The key command reuses the user-batch decision. See as_command_execute_key().
+	const bool* batch_sampled = &task->metrics_sampled;
 
 	switch (bb->type) {
 		case AS_BATCH_READ: {
@@ -2763,22 +3190,23 @@ as_single_execute(
 			if (br->n_bin_names > 0) {
 				as_policy_read pr;
 				as_read_policy_copy(&pr, pb, br->policy);
-				status = aerospike_key_select_bins(as, err, &pr, key, (const char**)br->bin_names, br->n_bin_names, &record);
+				status = aerospike_key_select_bins_internal(as, err, &pr, key, (const char**)br->bin_names, br->n_bin_names, &record,
+					batch_sampled);
 			}
 			else if (br->ops) {
 				as_policy_operate po;
 				as_operate_policy_copy_read(&po, pb, br->policy);
-				status = aerospike_key_operate(as, err, &po, key, br->ops, &record);
+				status = aerospike_key_operate_internal(as, err, &po, key, br->ops, &record, batch_sampled);
 			}
 			else {
 				as_policy_read pr;
 				as_read_policy_copy(&pr, pb, br->policy);
 
 				if (br->read_all_bins) {
-					status = aerospike_key_get(as, err, &pr, key, &record);
+					status = aerospike_key_get_internal(as, err, &pr, key, &record, batch_sampled);
 				}
 				else {
-					status = aerospike_key_exists(as, err, &pr, key, &record);
+					status = aerospike_key_exists_internal(as, err, &pr, key, &record, batch_sampled);
 				}
 			}
 			return status;
@@ -2790,7 +3218,7 @@ as_single_execute(
 			as_policy_operate po;
 			as_operate_policy_copy_write(as, pb, bw, &po);
 
-			return aerospike_key_operate(as, err, &po, key, bw->ops, &record);
+			return aerospike_key_operate_internal(as, err, &po, key, bw->ops, &record, batch_sampled);
 		}
 
 		case AS_BATCH_APPLY: {
@@ -2800,7 +3228,8 @@ as_single_execute(
 			as_apply_policy_copy(as, pb, ba, &pa);
 
 			as_val* val = NULL;
-			as_status status = aerospike_key_apply(as, err, &pa, key, ba->module, ba->function, ba->arglist, &val);
+			as_status status = aerospike_key_apply_internal(as, err, &pa, key, ba->module, ba->function, ba->arglist, &val,
+				batch_sampled);
 
 			if (status == AEROSPIKE_OK) {
 				// Create SUCCESS bin from val.
@@ -2822,15 +3251,16 @@ as_single_execute(
 			as_policy_remove pr;
 			as_remove_policy_copy(as, pb, br, &pr);
 
-			return aerospike_key_remove(as, err, &pr, key);
+			return aerospike_key_remove_internal(as, err, &pr, key, batch_sampled);
 		}
 
 		case AS_BATCH_TXN_VERIFY: {
-			return as_txn_verify_single(as, err, pb, key, task->versions[offset]);
+			return as_txn_verify_single(as, err, pb, key, task->versions[offset], batch_sampled);
 		}
 
 		case AS_BATCH_TXN_ROLL: {
-			return as_txn_roll_single(as, err, task->txn, pb, key, task->versions[offset], task->txn_attr);
+			return as_txn_roll_single(as, err, task->txn, pb, key, task->versions[offset], task->txn_attr,
+				batch_sampled);
 		}
 
 		default:
@@ -2860,7 +3290,7 @@ as_single_execute_record(as_batch_task_records* btr, as_error* err)
 		case AEROSPIKE_FILTERED_OUT: {
 			// Do not set error row boolean for backwards compatibility.
 			// However, the error message needs to include the expression trace.
-			as_status detail_status = as_batch_record_set_error_detail(err, btr->base.node, rec);
+			as_status detail_status = as_batch_record_set_error_detail(err, btr->base.node, status, rec);
 
 			if (detail_status != AEROSPIKE_OK) {
 				return detail_status;
@@ -2874,7 +3304,7 @@ as_single_execute_record(as_batch_task_records* btr, as_error* err)
 			rec->in_doubt = err->in_doubt;
 			*btr->base.error_row = true;
 
-			as_status detail_status = as_batch_record_set_error_detail(err, btr->base.node, rec);
+			as_status detail_status = as_batch_record_set_error_detail(err, btr->base.node, status, rec);
 
 			if (detail_status != AEROSPIKE_OK) {
 				return detail_status;
@@ -2915,7 +3345,7 @@ as_single_execute_key(as_batch_task_keys* btk, as_error* err)
 		case AEROSPIKE_FILTERED_OUT: {
 			// Do not set error row boolean for backwards compatibility.
 			// However, the error message needs to include the expression trace.
-			as_status detail_status = as_batch_result_set_error_detail(err, btk->base.node, res);
+			as_status detail_status = as_batch_result_set_error_detail(err, btk->base.node, status, res);
 
 			if (detail_status != AEROSPIKE_OK) {
 				return detail_status;
@@ -2929,7 +3359,7 @@ as_single_execute_key(as_batch_task_keys* btk, as_error* err)
 			res->in_doubt = err->in_doubt;
 			*btk->base.error_row = true;
 
-			as_status detail_status = as_batch_result_set_error_detail(err, btk->base.node, res);
+			as_status detail_status = as_batch_result_set_error_detail(err, btk->base.node, status, res);
 
 			if (detail_status != AEROSPIKE_OK) {
 				return detail_status;
@@ -2960,14 +3390,14 @@ typedef struct {
 as_status
 as_txn_verify_single_async(
 	aerospike* as, as_error* err, const as_policy_txn_verify* policy, const as_key* key, uint64_t ver,
-	as_async_record_listener listener, void* udata, as_event_loop* event_loop
+	as_async_record_listener listener, void* udata, as_event_loop* event_loop, const bool* batch_sampled
 	);
 
 as_status
 as_txn_roll_single_async(
 	aerospike* as, as_error* err, as_txn* txn, const as_policy_txn_roll* policy, const as_key* key,
 	uint64_t ver, uint8_t roll_attr, as_async_write_listener listener, void* udata,
-	as_event_loop* event_loop
+	as_event_loop* event_loop, const bool* batch_sampled
 	);
 
 static inline void
@@ -2999,7 +3429,7 @@ as_single_handle_error(as_batch_base_record* rec, as_single_data* data, as_error
 			// It's okay to pass in NULL for node because single record responses already
 			// set the default error message and the node is only used for the default
 			// error message.
-			as_status detail_status = as_batch_record_set_error_detail(err, NULL, rec);
+			as_status detail_status = as_batch_record_set_error_detail(err, NULL, err->code, rec);
 
 			if (detail_status != AEROSPIKE_OK) {
 				as_single_executor_error(err, data);
@@ -3019,7 +3449,7 @@ as_single_handle_error(as_batch_base_record* rec, as_single_data* data, as_error
 		case AEROSPIKE_FILTERED_OUT: {
 			// Do not set error row boolean for backwards compatibility.
 			// However, the error message needs to include the expression trace.
-			as_status detail_status = as_batch_record_set_error_detail(err, NULL, rec);
+			as_status detail_status = as_batch_record_set_error_detail(err, NULL, err->code, rec);
 
 			if (detail_status != AEROSPIKE_OK) {
 				as_single_executor_error(err, data);
@@ -3037,7 +3467,7 @@ as_single_handle_error(as_batch_base_record* rec, as_single_data* data, as_error
 			// It's okay to pass in NULL for node because single record responses already
 			// set the default error message and the node is only used for the default
 			// error message.
-			as_status detail_status = as_batch_record_set_error_detail(err, NULL, rec);
+			as_status detail_status = as_batch_record_set_error_detail(err, NULL, err->code, rec);
 
 			if (detail_status != AEROSPIKE_OK) {
 				as_single_executor_error(err, data);
@@ -3137,7 +3567,7 @@ as_txn_verify_listener(as_error* err, as_record* record, void* udata, as_event_l
 		case AEROSPIKE_FILTERED_OUT: {
 			// Do not set error row boolean for backwards compatibility.
 			// However, the error message needs to include the expression trace.
-			as_status detail_status = as_batch_record_set_error_detail(err, NULL, rec);
+			as_status detail_status = as_batch_record_set_error_detail(err, NULL, err->code, rec);
 
 			if (detail_status != AEROSPIKE_OK) {
 				as_single_executor_error(err, data);
@@ -3154,7 +3584,7 @@ as_txn_verify_listener(as_error* err, as_record* record, void* udata, as_event_l
 			// It's okay to pass in NULL for node because single record responses already
 			// set the default error message and the node is only used for the default
 			// error message.
-			as_status detail_status = as_batch_record_set_error_detail(err, NULL, rec);
+			as_status detail_status = as_batch_record_set_error_detail(err, NULL, err->code, rec);
 
 			if (detail_status != AEROSPIKE_OK) {
 				as_single_executor_error(err, data);
@@ -3195,6 +3625,8 @@ as_single_execute_record_async(
 	data->executor = executor;
 	data->rec = rec;
 
+	// The key command reuses the user-batch decision. See as_command_execute_key().
+	const bool* batch_sampled = &exec->metrics_sample_decision;
 	as_status status;
 
 	switch (rec->type) {
@@ -3204,26 +3636,26 @@ as_single_execute_record_async(
 			if (br->n_bin_names > 0) {
 				as_policy_read pr;
 				as_read_policy_copy(&pr, pb, br->policy);
-				status = aerospike_key_select_bins_async(as, err, &pr, &rec->key, (const char**)br->bin_names,
-					br->n_bin_names, as_single_record_listener, data, exec->event_loop, NULL);
+				status = aerospike_key_select_bins_async_internal(as, err, &pr, &rec->key, (const char**)br->bin_names,
+					br->n_bin_names, as_single_record_listener, data, exec->event_loop, NULL, batch_sampled);
 			}
 			else if (br->ops) {
 				as_policy_operate po;
 				as_operate_policy_copy_read(&po, pb, br->policy);
-				status = aerospike_key_operate_async(as, err, &po, &rec->key, br->ops, as_single_record_listener,
-					data, exec->event_loop, NULL);
+				status = aerospike_key_operate_async_internal(as, err, &po, &rec->key, br->ops, as_single_record_listener,
+					data, exec->event_loop, NULL, batch_sampled);
 			}
 			else {
 				as_policy_read pr;
 				as_read_policy_copy(&pr, pb, br->policy);
 
 				if (br->read_all_bins) {
-					status = aerospike_key_get_async(as, err, &pr, &rec->key, as_single_record_listener, data,
-						exec->event_loop, NULL);
+					status = aerospike_key_get_async_internal(as, err, &pr, &rec->key, as_single_record_listener, data,
+						exec->event_loop, NULL, batch_sampled);
 				}
 				else {
-					status = aerospike_key_exists_async(as, err, &pr, &rec->key, as_single_record_listener, data,
-						exec->event_loop, NULL);
+					status = aerospike_key_exists_async_internal(as, err, &pr, &rec->key, as_single_record_listener, data,
+						exec->event_loop, NULL, batch_sampled);
 				}
 			}
 			break;
@@ -3235,8 +3667,8 @@ as_single_execute_record_async(
 			as_policy_operate po;
 			as_operate_policy_copy_write(as, pb, bw, &po);
 
-			status = aerospike_key_operate_async(as, err, &po, &rec->key, bw->ops, as_single_record_listener,
-				data, exec->event_loop, NULL);
+			status = aerospike_key_operate_async_internal(as, err, &po, &rec->key, bw->ops, as_single_record_listener,
+				data, exec->event_loop, NULL, batch_sampled);
 			break;
 		}
 
@@ -3246,8 +3678,8 @@ as_single_execute_record_async(
 			as_policy_apply pa;
 			as_apply_policy_copy(as, pb, ba, &pa);
 
-			status = aerospike_key_apply_async(as, err, &pa, &rec->key, ba->module, ba->function,
-				ba->arglist, as_single_value_listener, data, exec->event_loop, NULL);
+			status = aerospike_key_apply_async_internal(as, err, &pa, &rec->key, ba->module, ba->function,
+				ba->arglist, as_single_value_listener, data, exec->event_loop, NULL, batch_sampled);
 			break;
 		}
 
@@ -3257,20 +3689,21 @@ as_single_execute_record_async(
 			as_policy_remove pr;
 			as_remove_policy_copy(as, pb, br, &pr);
 
-			status = aerospike_key_remove_async(as, err, &pr, &rec->key, as_single_write_listener, data,
-				exec->event_loop, NULL);
+			status = aerospike_key_remove_async_internal(as, err, &pr, &rec->key, as_single_write_listener, data,
+				exec->event_loop, NULL, batch_sampled);
 			break;
 		}
 
 		case AS_BATCH_TXN_VERIFY: {
 			status = as_txn_verify_single_async(as, err, pb, &rec->key, executor->versions[offset],
-				as_txn_verify_listener, data, exec->event_loop);
+				as_txn_verify_listener, data, exec->event_loop, batch_sampled);
 			break;
 		}
 
 		case AS_BATCH_TXN_ROLL: {
 			status = as_txn_roll_single_async(as, err, executor->txn, pb, &rec->key,
-				executor->versions[offset], executor->txn_attr, as_txn_roll_listener, data, exec->event_loop);
+				executor->versions[offset], executor->txn_attr, as_txn_roll_listener, data, exec->event_loop,
+				batch_sampled);
 			break;
 		}
 
@@ -3441,7 +3874,8 @@ as_batch_keys_execute(
 	)
 {
 	as_cluster* cluster = as->cluster;
-	as_cluster_add_command_count(cluster);
+	uint64_t call_begin;
+	bool sampled = as_cluster_sample_command(cluster, &call_begin);
 	uint32_t n_keys = batch->keys.size;
 	
 	if (n_keys == 0) {
@@ -3565,6 +3999,7 @@ as_batch_keys_execute(
 	btk.base.replica_index = rep.replica_index;
 	btk.base.replica_index_sc = rep.replica_index_sc;
 	btk.base.txn_attr = 0;
+	btk.base.metrics_sampled = sampled;
 	btk.ns = ns;
 	btk.keys = batch->keys.entries;
 	btk.batch = batch;
@@ -3640,7 +4075,14 @@ as_batch_keys_execute(
 	}
 	batch_results_free(results, n_keys);
 
-	if (status == AEROSPIKE_OK && error_row) {
+	if (status != AEROSPIKE_OK) {
+		return status;
+	}
+
+	// A batch with per-key errors still completed.
+	as_cluster_add_call_latency(cluster, AS_LATENCY_TYPE_BATCH, call_begin);
+
+	if (error_row) {
 		return as_error_set_message(err, AEROSPIKE_BATCH_FAILED,
 			"One or more batch sub-commands failed");
 	}
@@ -3651,7 +4093,7 @@ static as_status
 as_batch_execute_sync(
 	aerospike* as, as_error* err, const as_policy_batch* policy, as_txn* txn, uint64_t* versions,
 	uint8_t txn_attr, bool has_write, as_batch_replica* rep, as_vector* records, uint32_t n_keys,
-	as_vector* batch_nodes, as_command* parent, bool* error_row
+	as_vector* batch_nodes, as_command* parent, bool* error_row, bool metrics_sampled
 	)
 {
 	as_config* config = aerospike_load_config(as);
@@ -3679,6 +4121,7 @@ as_batch_execute_sync(
 	btr.base.replica_index = rep->replica_index;
 	btr.base.replica_index_sc = rep->replica_index_sc;
 	btr.base.txn_attr = txn_attr;
+	btr.base.metrics_sampled = metrics_sampled;
 	btr.defs = defs;
 	btr.records = records;
 
@@ -3771,7 +4214,8 @@ as_batch_execute_sync(
 static inline as_async_batch_command*
 as_batch_command_create(
 	as_cluster* cluster, const as_policy_batch* policy, as_batch_replica* rep, as_node* node,
-	as_async_batch_executor* executor, size_t size, uint8_t flags, uint8_t* ubuf, uint32_t ubuf_size
+	const char* ns, as_async_batch_executor* executor, size_t size, uint8_t flags, uint8_t* ubuf,
+	uint32_t ubuf_size
 	)
 {
 	// Allocate enough memory to cover, then, round up memory size in 8KB increments to reduce
@@ -3789,7 +4233,7 @@ as_batch_command_create(
 	cmd->event_loop = executor->executor.event_loop;
 	cmd->cluster = cluster;
 	cmd->node = node;
-	cmd->ns = NULL;
+	cmd->ns = ns;
 	cmd->partition = NULL;
 	cmd->udata = executor;  // Overload udata to be the executor.
 	cmd->parse_results = as_batch_async_parse_records;
@@ -3813,6 +4257,11 @@ as_batch_command_create(
 	cmd->ubuf = ubuf;
 	cmd->ubuf_size = ubuf_size;
 	cmd->latency_type = AS_LATENCY_TYPE_BATCH;
+	// Reuse the user-batch sampler decision. The user batch already counted command.count.
+	// See as_event_command_apply_sample().
+	as_event_command_apply_sample(cmd, executor->executor.metrics_sample_decision, false);
+	// The caller sets row_bytes_by_ns once the command is ready to execute.
+	bc->row_bytes_by_ns = NULL;
 	return bc;
 }
 
@@ -3862,10 +4311,15 @@ as_batch_execute_async(
 		else {
 			as_batch_builder_set_node(&bb, batch_node->node);
 
+			const char* ns = as_batch_offsets_ns(as->cluster, &batch_node->offsets, records, NULL);
+			as_vector* row_bytes_by_ns = as_batch_ns_bytes_create(exec->metrics_sample_decision, ns);
+			bb.row_bytes_by_ns = row_bytes_by_ns;
+
 			// Estimate buffer size.
 			status = as_batch_records_size(records, &batch_node->offsets, &bb, err);
 
 			if (status != AEROSPIKE_OK) {
+				as_batch_ns_bytes_destroy(row_bytes_by_ns);
 				as_event_executor_cancel(exec, i);
 				as_batch_release_nodes_cancel_async(batch_nodes, i);
 				break;
@@ -3874,7 +4328,7 @@ as_batch_execute_async(
 			if (! (policy->base.compress && bb.size > AS_COMPRESS_THRESHOLD)) {
 				// Send uncompressed command.
 				as_async_batch_command* bc = as_batch_command_create(as->cluster, policy, rep,
-					batch_node->node, executor, bb.size, flags, NULL, 0);
+					batch_node->node, ns, executor, bb.size, flags, NULL, 0);
 
 				as_event_command* cmd = &bc->command;
 
@@ -3884,6 +4338,7 @@ as_batch_execute_async(
 				if (cmd->write_len > bb.size) {
 					as_log_warn("Batch command buffer size %u exceeded capacity %zu", cmd->write_len, bb.size);
 				}
+				bc->row_bytes_by_ns = row_bytes_by_ns;
 				status = as_event_command_execute(cmd, err);
 			}
 			else {
@@ -3897,7 +4352,7 @@ as_batch_execute_async(
 				size_t comp_size = as_command_compress_max_size(size);
 
 				as_async_batch_command* bc = as_batch_command_create(as->cluster, policy, rep,
-					batch_node->node, executor, comp_size, flags, ubuf, (uint32_t)size);
+					batch_node->node, ns, executor, comp_size, flags, ubuf, (uint32_t)size);
 
 				as_event_command* cmd = &bc->command;
 
@@ -3905,6 +4360,7 @@ as_batch_execute_async(
 				status = as_command_compress(err, ubuf, size, cmd->buf, &comp_size);
 
 				if (status != AEROSPIKE_OK) {
+					as_batch_ns_bytes_destroy(row_bytes_by_ns);
 					as_event_executor_cancel(exec, i);
 					// Current node not released, so start at current node.
 					as_batch_release_nodes_cancel_async(batch_nodes, i);
@@ -3913,6 +4369,7 @@ as_batch_execute_async(
 					break;
 				}
 				cmd->write_len = (uint32_t)comp_size;
+				bc->row_bytes_by_ns = row_bytes_by_ns;
 				status = as_event_command_execute(cmd, err);
 			}
 		}
@@ -3955,7 +4412,14 @@ as_batch_records_execute(
 	)
 {
 	as_cluster* cluster = as->cluster;
-	as_cluster_add_command_count(cluster);
+	uint64_t call_begin = 0;
+	bool sampled = false;
+
+	// The async entry point already counted this user batch.
+	if (!async_executor) {
+		sampled = as_cluster_sample_command(cluster, &call_begin);
+	}
+
 	as_vector* list = &records->list;
 	uint32_t n_keys = records->list.size;
 	
@@ -4048,13 +4512,16 @@ as_batch_records_execute(
 	}
 	else {
 		status = as_batch_execute_sync(as, err, policy, txn, versions, txn_attr, has_write, &rep, list,
-			n_keys, &batch_nodes, NULL, &error_row);
+			n_keys, &batch_nodes, NULL, &error_row, sampled);
 
 		destroy_versions(versions);
 
 		if (status != AEROSPIKE_OK) {
 			return status;
 		}
+
+		// A batch with per-key errors still completed.
+		as_cluster_add_call_latency(cluster, AS_LATENCY_TYPE_BATCH, call_begin);
 
 		if (error_row) {
 			return as_error_set_message(err, AEROSPIKE_BATCH_FAILED,
@@ -4071,7 +4538,8 @@ as_batch_records_execute_async(
 	as_event_loop* event_loop, uint8_t txn_attr, bool has_write
 	)
 {
-	as_cluster_add_command_count(as->cluster);
+	uint64_t call_begin;
+	bool sampled = as_cluster_sample_command(as->cluster, &call_begin);
 	// Check for empty batch.
 	if (records->list.size == 0) {
 		destroy_versions(versions);
@@ -4082,6 +4550,7 @@ as_batch_records_execute_async(
 	// Batch will be split up into a command for each node.
 	// Allocate batch data shared by each command.
 	as_async_batch_executor* be = cf_malloc(sizeof(as_async_batch_executor));
+	be->cluster = as->cluster;
 	be->records = records;
 	be->txn = txn;
 	be->versions = versions;
@@ -4107,6 +4576,8 @@ as_batch_records_execute_async(
 	exec->queued = 0;
 	exec->notify = true;
 	exec->valid = true;
+	exec->metrics_sample_decision = sampled;
+	exec->metrics_call_begin = call_begin;
 
 	return as_batch_records_execute(as, err, policy, records, txn, versions, be, txn_attr, has_write);
 }
@@ -4197,12 +4668,14 @@ as_batch_retry_records(as_batch_task_records* btr, as_command* parent, as_error*
 		}
 	}
 	
-	as_cluster_add_retries(cluster, batch_nodes.size);
+	if (parent->metrics_sample_decision) {
+		as_cluster_add_retries(cluster, batch_nodes.size);
+	}
 	parent->flags |= AS_COMMAND_FLAGS_SPLIT_RETRY;
 
 	return as_batch_execute_sync(task->as, err, task->policy, btr->base.txn, btr->base.versions,
 		btr->base.txn_attr, task->has_write, &rep, list, task->n_keys, &batch_nodes, parent,
-		task->error_row);
+		task->error_row, parent->metrics_sample_decision);
 }
 
 static as_status
@@ -4285,7 +4758,9 @@ as_batch_retry_keys(as_batch_task_keys* btk, as_command* parent, as_error* err)
 		}
 	}
 	
-	as_cluster_add_retries(cluster, batch_nodes.size);
+	if (parent->metrics_sample_decision) {
+		as_cluster_add_retries(cluster, batch_nodes.size);
+	}
 	parent->flags |= AS_COMMAND_FLAGS_SPLIT_RETRY;
 
 	// Run batch retries sequentially in same thread.
@@ -4342,7 +4817,8 @@ as_batch_retry_command_create(
 	cmd->event_loop = parent->event_loop;
 	cmd->cluster = parent->cluster;
 	cmd->node = node;
-	cmd->ns = NULL;
+	// See as_batch_offsets_ns().
+	cmd->ns = parent->ns;
 	cmd->partition = NULL;
 	cmd->udata = parent->udata;  // Overload udata to be the executor.
 	cmd->parse_results = parent->parse_results;
@@ -4363,6 +4839,11 @@ as_batch_retry_command_create(
 	cmd->ubuf = ubuf;
 	cmd->ubuf_size = ubuf_size;
 	cmd->latency_type = AS_LATENCY_TYPE_BATCH;
+	// Remaining keys are a new sub-batch under the same user-batch decision.
+	// See as_event_command_apply_sample().
+	as_event_command_apply_sample(cmd, parent->metrics_sample_decision, false);
+	// The caller sets row_bytes_by_ns once the command is ready to schedule.
+	bc->row_bytes_by_ns = NULL;
 	return bc;
 }
 
@@ -4381,7 +4862,8 @@ as_batch_retry_node_find(as_vector* bnodes, as_node* node)
 	return NULL;
 }
 
-static size_t
+// Not static so batch_async tests can verify the retry command buffer.
+AS_EXTERN size_t
 as_batch_retry_write(
 	uint8_t* buf, uint8_t* header, uint32_t header_size, uint8_t header_flags, uint8_t* batch_field,
 	as_vector* offsets
@@ -4412,7 +4894,7 @@ as_batch_retry_write(
 			p += off->size;
 		}
 	}
-	return as_batch_trailer_write(buf, p, batch_field);
+	return as_batch_trailer_write(buf, p, buf + (batch_field - header));
 }
 
 static void
@@ -4424,6 +4906,7 @@ as_batch_retry_release_nodes(as_vector* bnodes)
 	for (uint32_t i = 0; i < n_bnodes; i++) {
 		as_node_release(bnode->node);
 		as_vector_destroy(&bnode->offsets);
+		as_batch_ns_bytes_destroy(bnode->row_bytes_by_ns);
 		bnode++;
 	}
 	as_vector_destroy(bnodes);
@@ -4451,6 +4934,8 @@ as_batch_retry_release_nodes_after_async(as_vector* bnodes)
 
 	for (uint32_t i = 0; i < n_bnodes; i++) {
 		as_vector_destroy(&bnode->offsets);
+		// NULL when the retry command took it.
+		as_batch_ns_bytes_destroy(bnode->row_bytes_by_ns);
 		bnode++;
 	}
 	as_vector_destroy(bnodes);
@@ -4621,6 +5106,7 @@ as_batch_retry_async(as_event_command* parent, bool timeout)
 			bnode->node = node;  // Transfer node
 			bnode->size = header_size + 5;  // Add n_offsets(4) + flags(1) to header.
 			as_vector_init(&bnode->offsets, sizeof(as_batch_retry_offset), n_offsets);
+			bnode->row_bytes_by_ns = as_batch_ns_bytes_create(parent->metrics_sample_decision, parent->ns);
 		}
 
 		if (type != BATCH_MSG_REPEAT) {
@@ -4641,6 +5127,7 @@ as_batch_retry_async(as_event_command* parent, bool timeout)
 		}
 		bnode->size += off.size;
 		as_vector_append(&bnode->offsets, &off);
+		as_batch_ns_bytes_add(bnode->row_bytes_by_ns, key->ns, off.size, 0);
 	}
 
 	if (bnodes.size == 0) {
@@ -4667,7 +5154,9 @@ as_batch_retry_async(as_event_command* parent, bool timeout)
 		}
 	}
 
-	as_cluster_add_retries(cluster, bnodes.size);
+	if (parent->metrics_sample_decision) {
+		as_cluster_add_retries(cluster, bnodes.size);
+	}
 
 	as_event_executor* e = &be->executor;
 	pthread_mutex_lock(&e->lock);
@@ -4690,6 +5179,9 @@ as_batch_retry_async(as_event_command* parent, bool timeout)
 
 			cmd->write_len = (uint32_t)as_batch_retry_write(cmd->buf, header, header_size,
 				header_flags, batch_field, &bnode->offsets);
+
+			bc->row_bytes_by_ns = bnode->row_bytes_by_ns;
+			bnode->row_bytes_by_ns = NULL;
 
 			// Retry command at the end of the queue so other commands have a chance to run first.
 			as_event_command_schedule(cmd);
@@ -4723,6 +5215,9 @@ as_batch_retry_async(as_event_command* parent, bool timeout)
 				break;
 			}
 			cmd->write_len = (uint32_t)comp_size;
+
+			bc->row_bytes_by_ns = bnode->row_bytes_by_ns;
+			bnode->row_bytes_by_ns = NULL;
 
 			// Retry command at the end of the queue so other commands have a chance to run first.
 			as_event_command_schedule(cmd);
@@ -5183,6 +5678,8 @@ aerospike_batch_read(
 	aerospike* as, as_error* err, const as_policy_batch* policy, as_batch_records* records
 	)
 {
+	as_metrics_add_api_blocking(as);
+
 	as_error_reset(err);
 
 	as_policy_batch merged;
@@ -5208,6 +5705,8 @@ aerospike_batch_read_async(
 	as_async_batch_listener listener, void* udata, as_event_loop* event_loop
 	)
 {
+	as_metrics_add_api_deferred(as);
+
 	as_error_reset(err);
 	
 	as_policy_batch merged;
@@ -5233,6 +5732,8 @@ aerospike_batch_write(
 	aerospike* as, as_error* err, const as_policy_batch* policy, as_batch_records* records
 	)
 {
+	as_metrics_add_api_blocking(as);
+
 	as_error_reset(err);
 
 	as_policy_batch merged;
@@ -5265,6 +5766,8 @@ aerospike_batch_write_async(
 	as_async_batch_listener listener, void* udata, as_event_loop* event_loop
 	)
 {
+	as_metrics_add_api_deferred(as);
+
 	as_error_reset(err);
 	
 	as_policy_batch merged;
@@ -5322,6 +5825,18 @@ aerospike_batch_get(
 	as_batch_listener listener, void* udata
 	)
 {
+	as_metrics_add_api_blocking(as);
+	return aerospike_batch_get_internal(as, err, policy, batch, listener, udata);
+}
+
+// Skips feature.api.blocking. The public function increments it. The Node.js client
+// calls this and then increments deferred. See as_metrics_internal.h.
+as_status
+aerospike_batch_get_internal(
+	aerospike* as, as_error* err, const as_policy_batch* policy, const as_batch* batch,
+	as_batch_listener listener, void* udata
+	)
+{
 	as_error_reset(err);
 	
 	as_policy_batch merged;
@@ -5352,6 +5867,16 @@ aerospike_batch_get(
 
 as_status
 aerospike_batch_get_bins(
+	aerospike* as, as_error* err, const as_policy_batch* policy, const as_batch* batch,
+	const char** bins, uint32_t n_bins, as_batch_listener listener, void* udata
+	)
+{
+	as_metrics_add_api_blocking(as);
+	return aerospike_batch_get_bins_internal(as, err, policy, batch, bins, n_bins, listener, udata);
+}
+
+as_status
+aerospike_batch_get_bins_internal(
 	aerospike* as, as_error* err, const as_policy_batch* policy, const as_batch* batch,
 	const char** bins, uint32_t n_bins, as_batch_listener listener, void* udata
 	)
@@ -5391,6 +5916,8 @@ aerospike_batch_get_ops(
 	as_operations* ops, as_batch_listener listener, void* udata
 	)
 {
+	as_metrics_add_api_blocking(as);
+
 	as_error_reset(err);
 	
 	as_policy_batch merged;
@@ -5421,6 +5948,16 @@ aerospike_batch_get_ops(
 
 as_status
 aerospike_batch_exists(
+	aerospike* as, as_error* err, const as_policy_batch* policy, const as_batch* batch,
+	as_batch_listener listener, void* udata
+	)
+{
+	as_metrics_add_api_blocking(as);
+	return aerospike_batch_exists_internal(as, err, policy, batch, listener, udata);
+}
+
+as_status
+aerospike_batch_exists_internal(
 	aerospike* as, as_error* err, const as_policy_batch* policy, const as_batch* batch,
 	as_batch_listener listener, void* udata
 	)
@@ -5459,6 +5996,8 @@ aerospike_batch_operate(
 	as_operations* ops, as_batch_listener listener, void* udata
 	)
 {
+	as_metrics_add_api_blocking(as);
+
 	as_error_reset(err);
 	
 	uint32_t n_operations = ops->binops.size;
@@ -5548,6 +6087,18 @@ aerospike_batch_apply(
 	as_batch_listener listener, void* udata
 	)
 {
+	as_metrics_add_api_blocking(as);
+	return aerospike_batch_apply_internal(as, err, policy, policy_apply, batch, module, function, arglist, listener, udata);
+}
+
+as_status
+aerospike_batch_apply_internal(
+	aerospike* as, as_error* err, const as_policy_batch* policy,
+	const as_policy_batch_apply* policy_apply, const as_batch* batch,
+	const char* module, const char* function, as_list* arglist,
+	as_batch_listener listener, void* udata
+	)
+{
 	as_error_reset(err);
 	
 	as_policy_batch merged;
@@ -5593,6 +6144,17 @@ aerospike_batch_apply(
 
 as_status
 aerospike_batch_remove(
+	aerospike* as, as_error* err, const as_policy_batch* policy,
+	const as_policy_batch_remove* policy_remove, const as_batch* batch,
+	as_batch_listener listener, void* udata
+	)
+{
+	as_metrics_add_api_blocking(as);
+	return aerospike_batch_remove_internal(as, err, policy, policy_remove, batch, listener, udata);
+}
+
+as_status
+aerospike_batch_remove_internal(
 	aerospike* as, as_error* err, const as_policy_batch* policy,
 	const as_policy_batch_remove* policy_remove, const as_batch* batch,
 	as_batch_listener listener, void* udata

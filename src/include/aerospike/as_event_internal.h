@@ -22,6 +22,7 @@
 #include <aerospike/as_queue.h>
 #include <aerospike/as_proto.h>
 #include <aerospike/as_socket.h>
+#include <citrusleaf/cf_clock.h>
 #include <citrusleaf/cf_ll.h>
 #include <pthread.h>
 
@@ -143,7 +144,14 @@ typedef struct as_event_command {
 	cf_ll_element pipe_link;
 	
 	uint8_t* buf;
-	uint64_t begin; // Used for metrics
+	// See as_command.command_begin.
+	uint64_t command_begin;
+	// Monotonic nanoseconds at the start of this attempt. Set only when this
+	// command records namespace metrics. See as_node_rpc_latency_begin().
+	uint64_t attempt_begin;
+	// Monotonic nanoseconds when this command started opening a new connection.
+	// 0 when no connection-open latency is recorded. See as_event_conn_begin().
+	uint64_t conn_begin;
 	uint32_t iteration;
 	uint32_t command_sent_counter;
 	uint32_t write_offset;
@@ -167,6 +175,10 @@ typedef struct as_event_command {
 	uint32_t bytes_in;
 	uint32_t bytes_out;
 	as_latency_type latency_type;
+	// See as_command.metrics_sample_decision.
+	bool metrics_sample_decision;
+	// See as_command.metrics_whole_call.
+	bool metrics_whole_call;
 } as_event_command;
 
 typedef struct {
@@ -189,11 +201,107 @@ typedef struct as_event_executor {
 	uint32_t queued;
 	bool notify;
 	bool valid;
+	// User-call sampler decision. Partition retries reuse it.
+	bool metrics_sample_decision;
+	// Start of the user call's cluster latency sample. 0 when not sampled.
+	// Partition retries reuse it. See as_cluster_add_call_latency().
+	uint64_t metrics_call_begin;
 } as_event_executor;
+
+/**
+ * @private
+ * Store a sampler decision on this command. count_command is true when this
+ * command is the whole user call. It increments cluster.command.count and
+ * records v3 command latency. Node sub-commands pass false.
+ * See as_command.metrics_sample_decision and as_command.metrics_whole_call.
+ */
+static inline void
+as_event_command_apply_sample(as_event_command* cmd, bool sampled, bool count_command)
+{
+	cmd->metrics_sample_decision = sampled;
+	cmd->metrics_whole_call = count_command;
+
+	if (cmd->metrics_sample_decision && count_command) {
+		as_incr_uint64(&cmd->cluster->command_count);
+	}
+}
+
+/**
+ * @private
+ * Draw the operational sampler once for this command.
+ * See as_event_command_apply_sample().
+ */
+static inline void
+as_event_command_select_sample(as_event_command* cmd, bool count_command)
+{
+	bool sampled = as_cluster_sample_operational(cmd->cluster);
+	as_event_command_apply_sample(cmd, sampled, count_command);
+}
+
+/**
+ * @private
+ * Store the sampler decision on a single-key command. batch_sampled is NULL
+ * when this command is its own user call, which draws the sampler and counts
+ * the command. Otherwise, it points to the user-batch decision of a single-key
+ * batch fallback. See as_command_execute_key().
+ */
+static inline void
+as_event_command_sample_key(as_event_command* cmd, const bool* batch_sampled)
+{
+	if (!batch_sampled) {
+		as_event_command_select_sample(cmd, true);
+		return;
+	}
+
+	// A single-key batch fallback already counted the batch. Record batch latency.
+	if (cmd->latency_type != AS_LATENCY_TYPE_NONE) {
+		cmd->latency_type = AS_LATENCY_TYPE_BATCH;
+	}
+	as_event_command_apply_sample(cmd, *batch_sampled, false);
+}
+
+/**
+ * @private
+ * Start the connection-open clock before an async connect. Same gate as the
+ * sync path in as_node_create_connection(). Not sampler-gated.
+ * See as_node.conn_latency.
+ */
+static inline void
+as_event_conn_begin(as_event_command* cmd)
+{
+	cmd->conn_begin = 0;
+
+	if (cmd->cluster->metrics_operational_enabled) {
+		cmd->conn_begin = cf_getns();
+	}
+}
+
+/**
+ * @private
+ * Record the failure of this attempt once. Clears cmd->metrics so a later error
+ * path for the same attempt does not count it again. as_event_command_begin()
+ * sets it for the next attempt. See as_node_add_attempt_failure().
+ */
+static inline void
+as_event_add_attempt_failure(as_event_command* cmd, as_status status, bool server_timeout)
+{
+	as_ns_metrics* metrics = cmd->metrics;
+	cmd->metrics = NULL;
+	as_node_add_attempt_failure(metrics, status, server_timeout);
+}
 
 //---------------------------------
 // Common Functions
 //---------------------------------
+
+/**
+ * @private
+ * as_event_add_attempt_failure() for an error. A timeout with an empty message,
+ * or a message that starts with "Client timeout" or "Pipeline timeout", is a
+ * client timeout. Any other timeout came from the server.
+ */
+void
+as_event_add_attempt_error(as_event_command* cmd, as_error* err);
 
 as_status
 as_event_command_execute(as_event_command* cmd, as_error* err);
@@ -227,6 +335,25 @@ as_event_total_timeout(as_event_command* cmd);
 
 bool
 as_event_socket_retry(as_event_command* cmd);
+
+/**
+ * @private
+ * Count an async connection.open.failure, connection.tls.handshake.failure, or
+ * connection.auth.failure from the command state. TLS and auth also count as open.
+ * Other states are ignored.
+ */
+void
+as_event_add_conn_failure(as_event_command* cmd);
+
+/**
+ * @private
+ * A TLS read failed on a command connection. Retry like as_event_socket_retry() and, when the
+ * command cannot be retried, make the callback with an error built from status and msg. The
+ * message names the TLS alert when the server rejected the client certificate. The file descriptor
+ * is passed in because the connection is freed by the retry.
+ */
+void
+as_event_tls_read_failed(as_event_command* cmd, as_status status, const char* msg, int rv, as_socket_fd fd);
 
 bool
 as_event_command_retry(as_event_command* cmd, bool timeout);
@@ -284,6 +411,11 @@ as_event_command_parse_info(as_event_command* cmd);
 
 void
 as_event_command_free(as_event_command* cmd);
+
+// Free the row bytes by namespace of cmd if cmd is an async batch node command.
+// Defined in aerospike_batch.c.
+void
+as_batch_async_ns_bytes_destroy(as_event_command* cmd);
 
 void
 as_event_connector_success(as_event_command* cmd);
@@ -344,7 +476,18 @@ as_event_conn_current_tran(as_event_connection* conn, uint64_t max_socket_idle_n
 static inline int
 as_event_conn_validate(as_event_connection* conn)
 {
-	return as_socket_validate_fd(conn->socket.fd);
+	// A pipeline connection can have responses pending for its readers. Bytes waiting are valid
+	// for it, so TLS records must not be processed here.
+	if (conn->pipeline) {
+		return as_socket_validate_fd(conn->socket.fd);
+	}
+	return as_socket_validate(&conn->socket);
+}
+
+static inline uint8_t
+as_event_conn_tls_alert(as_event_connection* conn)
+{
+	return conn->socket.tls_alert;
 }
 
 static inline void
@@ -422,6 +565,10 @@ void as_uv_timer_cb(uv_timer_t* timer);
 void as_uv_repeat_cb(uv_timer_t* timer);
 void as_event_close_connection(as_event_connection* conn);
 
+// struct as_uv_tls is private to as_event_uv.c, so these are not inline.
+int as_uv_tls_validate(as_event_connection* conn);
+uint8_t as_event_conn_tls_alert(as_event_connection* conn);
+
 static inline bool
 as_event_conn_current_trim(as_event_connection* conn, uint64_t max_socket_idle_ns)
 {
@@ -441,6 +588,11 @@ as_event_conn_validate(as_event_connection* conn)
 	uv_os_fd_t fd;
 	
 	if (uv_fileno((uv_handle_t*)&conn->socket, &fd) == 0) {
+		// A pipeline connection can have responses pending for its readers. Bytes waiting are
+		// valid for it, so TLS records must not be processed here.
+		if (conn->tls && !conn->pipeline) {
+			return as_uv_tls_validate(conn);
+		}
 		return as_socket_validate_fd((as_socket_fd)fd);
 	}
 	return -1;
@@ -542,7 +694,18 @@ as_event_conn_current_tran(as_event_connection* conn, uint64_t max_socket_idle_n
 static inline int
 as_event_conn_validate(as_event_connection* conn)
 {
-	return as_socket_validate_fd(conn->socket.fd);
+	// A pipeline connection can have responses pending for its readers. Bytes waiting are valid
+	// for it, so TLS records must not be processed here.
+	if (conn->pipeline) {
+		return as_socket_validate_fd(conn->socket.fd);
+	}
+	return as_socket_validate(&conn->socket);
+}
+
+static inline uint8_t
+as_event_conn_tls_alert(as_event_connection* conn)
+{
+	return conn->socket.tls_alert;
 }
 
 static inline void
@@ -635,6 +798,12 @@ static inline int
 as_event_conn_validate(as_event_connection* conn)
 {
 	return -1;
+}
+
+static inline uint8_t
+as_event_conn_tls_alert(as_event_connection* conn)
+{
+	return 0;
 }
 
 static inline void
@@ -844,6 +1013,8 @@ as_event_command_destroy(as_event_command* cmd)
 	if (cmd->node) {
 		as_node_release(cmd->node);
 	}
+
+	as_batch_async_ns_bytes_destroy(cmd);
 
 	if (cmd->ubuf) {
 		cf_free(cmd->ubuf);

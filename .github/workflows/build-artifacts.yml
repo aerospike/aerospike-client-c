@@ -37,6 +37,13 @@ on:
         required: false
         type: boolean
         default: false
+      release-candidate:
+        description: >
+          Build the committed version as a release even when this commit did not change it.
+          See .github/actions/get-version.
+        required: false
+        type: boolean
+        default: false
     outputs:
       jf-build-id:
         description: Single JFrog parent build id for the whole release (all platforms)
@@ -101,6 +108,8 @@ jobs:
       - name: Extract version
         id: ver
         uses: ./.github/actions/get-version
+        with:
+          release-candidate: ${{ inputs.release-candidate }}
 
   # Smoke-test the exact source before release artifacts are bundled.
   test:
@@ -311,7 +320,7 @@ jobs:
       jf-build-name:         aerospike-client-c
       jf-build-id:           ${{ github.run_id }}-${{ github.run_attempt }}-buildinfo-mac-arm64
       jf-project:            ${{ vars.JFROG_PROJECT }}
-      runs-on:               macos-14
+      runs-on:               macos-15
       job-name:              mac-build-arm64
       gh-source-path:        aerospike-client-c
       working-directory:     aerospike-client-c
@@ -373,7 +382,7 @@ jobs:
       installer-identity:    'Developer ID Installer: Aerospike, Inc.'
       artifact-glob:         '*.pkg'
       notarize:              true
-      runs-on:               macos-14
+      runs-on:               macos-15
     secrets:
       apple-application-cert:      ${{ secrets.APPLE_APPLICATION_CERT }}
       apple-cert-password:         ${{ secrets.APPLE_CERT_PASSWORD }}
@@ -421,7 +430,7 @@ jobs:
     name: mac / verify signing
     if: ${{ !inputs.dry-run }}
     needs: [rebuild-mac-tarballs, count-mac-pkgs]
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout action
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3

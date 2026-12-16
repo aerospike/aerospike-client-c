@@ -59,9 +59,16 @@ extern "C" {
 #define AS_FEATURES_BATCH_ANY (1 << 2)
 #define AS_FEATURES_PARTITION_QUERY (1 << 3)
 #define AS_FEATURES_HAS_QUERY_OPS_PROJECTION_EXT (1 << 4)
+#define AS_FEATURES_ORDER_BY (1 << 5)
 
 #define AS_ADDRESS4_MAX 4
 #define AS_ADDRESS6_MAX 8
+
+/**
+ * @private
+ * Consecutive failed tends after which a node moves to another address of its hostname.
+ */
+#define AS_NODE_MOVE_FAILED_TENDS 3
 
 //---------------------------------
 // Types
@@ -211,36 +218,95 @@ typedef struct {
 	const char* ns;
 
 	/**
-	 * Bytes received from the server.
+	 * Bytes received from the server by sampled commands, added only when the
+	 * RPC succeeds. See as_metrics_namespace_snapshot.bytes_in.
 	 */
 	uint64_t bytes_in;
 
 	/**
-	 * Bytes sent to the server.
+	 * Bytes sent to the server by sampled commands, added only when the RPC
+	 * succeeds. See as_metrics_namespace_snapshot.bytes_out.
 	 */
 	uint64_t bytes_out;
 
 	/**
-	 * Command error count since node was initialized. If the error is retryable, multiple errors per
-	 * command may occur.
+	 * Command error count for this namespace since the node was initialized.
+	 * If the error is retryable, multiple errors per command may occur.
 	 */
 	uint64_t error_count;
 
 	/**
-	 * Command timeout count since node was initialized. If the timeout is retryable (ie socketTimeout),
-	 * multiple timeouts per command may occur.
+	 * Command timeout count for this namespace since the node was initialized.
+	 * If the timeout is retryable (ie socketTimeout), multiple timeouts per
+	 * command may occur.
 	 */
 	uint64_t timeout_count;
 
 	/**
-	 * Command key busy error count since node was initialized.
+	 * Command key busy error count for this namespace since the node was initialized.
+	 * A retryable key-busy error can be counted more than once for one command.
 	 */
 	uint64_t key_busy_count;
 
 	/**
-	 * Latency histograms.
+	 * Latency histograms. Read, write, batch, and query buckets record one
+	 * sample per successful RPC, only when operational metrics are on and the
+	 * command was sampled. A retry is a new RPC, so the sample starts at the
+	 * attempt that succeeded. A batch sub-batch re-sent to its node is one RPC
+	 * that includes the re-sends. latency[AS_LATENCY_TYPE_CONN] is deprecated
+	 * and not recorded. See AS_LATENCY_TYPE_CONN. Connection-open latency is per
+	 * node in as_node.conn_latency.
+	 * Same rules as as_metrics_namespace_snapshot.latencies.
 	 */
 	as_latency* latency[AS_LATENCY_TYPE_MAX];
+
+	/**
+	 * @private
+	 * Client timeouts copied into the metrics snapshot.
+	 * Recorded on each failed attempt of a sampled command.
+	 * Not included in timeout_count. See as_node_add_attempt_failure().
+	 */
+	uint64_t client_timeout_count;
+
+	/**
+	 * @private
+	 * Server timeouts copied into the metrics snapshot.
+	 * Recorded on each failed attempt of a sampled command.
+	 * Not included in timeout_count. See as_node_add_attempt_failure().
+	 */
+	uint64_t server_timeout_count;
+
+	/**
+	 * @private
+	 * Record too big errors copied into the metrics snapshot.
+	 * Recorded on each failed attempt of a sampled command.
+	 * Not included in error_count. See as_node_add_attempt_failure().
+	 */
+	uint64_t record_too_big_count;
+
+	/**
+	 * @private
+	 * Device overload errors copied into the metrics snapshot.
+	 * Recorded on each failed attempt of a sampled command.
+	 * Not included in error_count. See as_node_add_attempt_failure().
+	 */
+	uint64_t device_overload_count;
+
+	/**
+	 * @private
+	 * Remaining command errors copied into the metrics snapshot.
+	 * Recorded on each failed attempt of a sampled command.
+	 * Not included in error_count. See as_node_add_attempt_failure().
+	 */
+	uint64_t snapshot_error_count;
+
+	/**
+	 * @private
+	 * Key-busy errors copied into the metrics snapshot.
+	 * Recorded on each failed attempt of a sampled command.
+	 * Not included in key_busy_count. See as_node_add_attempt_failure().
+	 */
+	uint64_t snapshot_key_busy_count;
 
 } as_ns_metrics;
 
@@ -311,6 +377,13 @@ typedef struct as_node_s {
 	char* hostname;
 
 	/**
+	 * @private
+	 * Last advertised host list from peers, kept only when the translator wants view change
+	 * notifications. Tend thread only.
+	 */
+	char* advertised_hosts;
+
+	/**
 	 * Cluster from which this node resides.
 	 */
 	struct as_cluster_s* cluster;
@@ -370,6 +443,26 @@ typedef struct as_node_s {
 	 * Total sync connections aborted after connection drain failed when a socket read timeout occurs.
 	 */
 	uint32_t sync_conns_aborted;
+
+	/**
+	 * TCP connect failures plus TLS and auth failures on this node.
+	 * Operational metric connection.open.failure. TLS and auth each increment this too.
+	 * Not recorded unless operational metrics are enabled.
+	 */
+	uint32_t conn_open_failures;
+
+	/**
+	 * TLS handshake failures after TCP connect succeeded.
+	 * Operational metric connection.tls.handshake.failure.
+	 * Also included in conn_open_failures.
+	 */
+	uint32_t conn_tls_handshake_failures;
+
+	/**
+	 * Authentication or login failures. Operational metric connection.auth.failure.
+	 * Also included in conn_open_failures.
+	 */
+	uint32_t conn_auth_failures;
 
 	/**
 	 * Error count for this node's error_rate_window.
@@ -445,6 +538,55 @@ typedef struct as_node_s {
 	 * Should user-agent-set info command be retried.
 	 */
 	bool retry_user_agent;
+
+	/**
+	 * @private
+	 * Successful connection-open latency for this node.
+	 * Recorded when operational metrics are enabled. Not sampler-gated.
+	 * See as_metrics_node_snapshot.conn_latency.
+	 */
+	as_latency* conn_latency;
+
+	/**
+	 * @private
+	 * Final metrics from earlier stints of this node, moved out of
+	 * as_metrics_snapshot.nodes_departed when the node rejoined. Added into each
+	 * snapshot of this node. Guarded by as_cluster.metrics_lock.
+	 */
+	struct as_metrics_node_snapshot_s* metrics_prior;
+
+	/**
+	 * @private
+	 * Number of consecutive tends whose refresh of this node failed. Tend thread only.
+	 */
+	uint32_t failed_tends;
+
+	/**
+	 * @private
+	 * Number of addresses of the hostname tried to move this node to since its last successful
+	 * refresh. Tend thread only.
+	 */
+	uint32_t move_tries;
+
+	/**
+	 * @private
+	 * Address of the hostname last tried to move this node to. Valid when has_move_address is
+	 * true. Tend thread only.
+	 */
+	struct sockaddr_storage move_address;
+
+	/**
+	 * @private
+	 * Is move_address valid.
+	 */
+	bool has_move_address;
+
+	/**
+	 * @private
+	 * Is the node's address one of the addresses its hostname resolved to. Only such a node moves
+	 * to another address of its hostname. Tend thread only.
+	 */
+	bool hostname_resolved;
 
 } as_node;
 
@@ -722,6 +864,29 @@ as_node_incr_sync_conns_aborted(as_node* node)
 
 /**
  * @private
+ * Record connection.open.failure when operational metrics are enabled.
+ */
+void
+as_node_add_conn_open_failure(as_node* node);
+
+/**
+ * @private
+ * Record connection.tls.handshake.failure when operational metrics are enabled.
+ * Also records connection.open.failure.
+ */
+void
+as_node_add_conn_tls_handshake_failure(as_node* node);
+
+/**
+ * @private
+ * Record connection.auth.failure when operational metrics are enabled.
+ * Also records connection.open.failure.
+ */
+void
+as_node_add_conn_auth_failure(as_node* node);
+
+/**
+ * @private
  * Put connection back into pool.
  *
  * Answers true if successful; false if not.
@@ -795,10 +960,37 @@ as_node_prepare_metrics(as_node* node, const char* ns);
 
 /**
  * @private
- * Record latency of type latency_type for node
+ * Record one latency sample for a successful RPC in the namespace histogram.
+ * Connection-open latency is as_node_add_conn_latency().
+ * See as_metrics_namespace_snapshot.latencies.
  */
 void
-as_node_add_latency(as_ns_metrics* metrics, as_latency_type latency_type, uint64_t elapsed_nanos);
+as_node_add_attempt_latency(as_ns_metrics* metrics, as_latency_type latency_type, uint64_t elapsed_nanos);
+
+/**
+ * @private
+ * Start time of a namespace latency sample. A retry is a new RPC, so the sample
+ * starts at the attempt that succeeded. A batch sub-batch re-sent to its node is
+ * one RPC, so its sample starts at the first send and includes the re-sends.
+ * See as_metrics_namespace_snapshot.latencies.
+ */
+static inline uint64_t
+as_node_rpc_latency_begin(as_latency_type latency_type, uint64_t command_begin, uint64_t attempt_begin)
+{
+	if (latency_type == AS_LATENCY_TYPE_BATCH) {
+		return command_begin;
+	}
+	return attempt_begin;
+}
+
+/**
+ * @private
+ * Record one successful connection open on the node.
+ * Operational and not sampler-gated.
+ * See as_node.conn_latency.
+ */
+void
+as_node_add_conn_latency(as_node* node, uint64_t elapsed_nanos);
 
 struct as_metrics_policy_s;
 
@@ -855,11 +1047,26 @@ as_node_get_error_count(as_ns_metrics* metrics)
 }
 
 /**
- * Increment command error count. If the error is retryable, multiple errors per
- * command may occur.
+ * Increment this namespace's command error count. If the error is retryable,
+ * multiple errors per command may occur. aerospike_node_stats() adds this
+ * count into as_node_stats.error_count. See as_ns_metrics.error_count.
  */
 void
 as_node_add_error(as_node* node, const char* ns, as_ns_metrics* metrics);
+
+/**
+ * @private
+ * Record one failed attempt of a sampled command in the namespace snapshot
+ * counters. Each failed attempt increments one counter, including an attempt
+ * that a later retry recovers. metrics is NULL when the command was not
+ * sampled, and nothing is recorded. Record not found and failures that never
+ * reached the node (no more connections, max error rate, invalid node) are not
+ * counted. server_timeout applies only to AEROSPIKE_ERR_TIMEOUT. These counters
+ * do not change as_node_stats.error_count, timeout_count, or key_busy_count.
+ * See as_metrics_namespace_snapshot.
+ */
+AS_EXTERN void
+as_node_add_attempt_failure(as_ns_metrics* metrics, as_status status, bool server_timeout);
 
 /**
  * Return command timeout count. The value is cumulative and not reset per metrics interval.
@@ -871,8 +1078,10 @@ as_node_get_timeout_count(as_ns_metrics* metrics)
 }
 
 /**
- * Increment command timeout count. If the timeout is retryable (ie socketTimeout),
- * multiple timeouts per command may occur.
+ * Increment this namespace's command timeout count. If the timeout is retryable
+ * (ie socketTimeout), multiple timeouts per command may occur.
+ * aerospike_node_stats() adds this count into as_node_stats.timeout_count.
+ * See as_ns_metrics.timeout_count.
  */
 void
 as_node_add_timeout(as_node* node, const char* ns, as_ns_metrics* metrics);

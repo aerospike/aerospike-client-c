@@ -15,6 +15,7 @@
  * the License.
  */
 #include <aerospike/aerospike_query.h>
+#include <aerospike/as_query_topk.h>
 #include <aerospike/aerospike_scan.h>
 #include <aerospike/as_aerospike.h>
 #include <aerospike/as_async.h>
@@ -25,6 +26,7 @@
 #include <aerospike/as_error.h>
 #include <aerospike/as_exp.h>
 #include <aerospike/as_log_macros.h>
+#include <aerospike/as_metrics_internal.h>
 #include <aerospike/as_module.h>
 #include <aerospike/as_msgpack.h>
 #include <aerospike/as_operations.h>
@@ -47,6 +49,20 @@
 //---------------------------------
 
 extern bool as_op_is_write[];
+
+// Skip feature.api. aerospike_query_foreach() and aerospike_query_async() already
+// incremented it, then convert the caller's as_query into an as_scan and call these.
+as_status
+aerospike_scan_foreach_internal(
+	aerospike* as, as_error* err, const as_policy_scan* policy, as_scan* scan,
+	aerospike_scan_foreach_callback callback, void* udata
+	);
+
+as_status
+aerospike_scan_async_internal(
+	aerospike* as, as_error* err, const as_policy_scan* policy, as_scan* scan, uint64_t* scan_id,
+	as_async_scan_listener listener, void* udata, as_event_loop* event_loop
+	);
 
 //---------------------------------
 // Types
@@ -80,8 +96,14 @@ typedef struct as_query_task_s {
 
 	uint8_t* cmd;
 	size_t cmd_size;
+	// Start of this user query's cluster latency sample. 0 when not sampled.
+	// See as_cluster_add_call_latency().
+	uint64_t metrics_call_begin;
 	uint8_t query_type;
 	bool first;
+	// Sampler decision for this user query. Node commands reuse it.
+	// See as_command_execute_sample().
+	bool metrics_sampled;
 } as_query_task;
 
 typedef struct as_query_task_aggr_s {
@@ -114,6 +136,7 @@ typedef struct as_async_query_executor {
 	uint16_t n_fields;
 	bool deserialize;
 	bool has_where;
+	bool is_topk;
 } as_async_query_executor;
 
 typedef struct as_async_query_command {
@@ -136,6 +159,7 @@ typedef struct as_query_builder {
 	uint32_t parts_partial_digest_size;
 	uint32_t parts_partial_bval_size;
 	uint32_t bin_name_size;
+	uint32_t order_by_size;
 	uint32_t cmd_size_pre;
 	uint32_t cmd_size_post;
 	uint16_t n_fields;
@@ -257,6 +281,11 @@ static const as_stream_hooks output_stream_hooks = {
 static void
 as_query_complete_async(as_event_executor* executor)
 {
+	if (! executor->err) {
+		as_async_query_executor* qe = (as_async_query_executor*)executor;
+		as_cluster_add_call_latency(qe->cluster, AS_LATENCY_TYPE_QUERY, executor->metrics_call_begin);
+	}
+
 	// If query callback already returned false, do not re-notify user.
 	if (executor->notify) {
 		((as_async_query_executor*)executor)->listener(executor->err, 0, executor->udata,
@@ -280,6 +309,9 @@ as_query_partition_notify(as_async_query_executor* qe, as_error* err)
 {
 	if (err) {
 		as_partition_error(qe->pt->parts_all);
+	}
+	else {
+		as_cluster_add_call_latency(qe->cluster, AS_LATENCY_TYPE_QUERY, qe->executor.metrics_call_begin);
 	}
 
 	as_query_partition_executor_destroy(qe);
@@ -329,6 +361,22 @@ as_query_partition_complete_async(as_event_executor* ee)
 	as_query_partition_retry_async(qe, &err);
 }
 
+// Return a Top-K record's last-update time, which the server sends in a field that
+// as_command_parse_key() skips, or 0 if the record has none.
+static uint64_t
+as_query_parse_last_update_time(const uint8_t* p, uint32_t n_fields)
+{
+	for (uint32_t i = 0; i < n_fields; i++) {
+		uint32_t field_sz = cf_swap_from_be32(*(uint32_t*)p);
+
+		if (p[4] == AS_FIELD_LUT && field_sz == 1 + sizeof(uint64_t)) {
+			return cf_swap_from_be64(*(uint64_t*)(p + AS_FIELD_HEADER_SIZE));
+		}
+		p += 4 + field_sz;
+	}
+	return 0;
+}
+
 static as_status
 as_query_parse_record_async(
 	as_async_query_executor* qe, as_async_query_command* qc, uint8_t** pp, as_msg* msg,
@@ -336,10 +384,17 @@ as_query_parse_record_async(
 	)
 {
 	as_record rec;
-	as_record_inita(&rec, msg->n_ops);
+	as_record_init_auto(&rec, msg->n_ops);
 	
 	rec.gen = msg->generation;
 	rec.ttl = cf_server_void_time_to_ttl(msg->record_ttl);
+
+	bool topk_collect = qe->listener == as_query_topk_complete_async;
+	uint64_t last_update_time = 0;
+
+	if (topk_collect) {
+		last_update_time = as_query_parse_last_update_time(*pp, msg->n_fields);
+	}
 
 	uint64_t bval = 0;
 	*pp = as_command_parse_key(*pp, msg->n_fields, &rec.key, &bval);
@@ -357,15 +412,23 @@ as_query_parse_record_async(
 		return AEROSPIKE_OK;
 	}
 
-	bool rv = qe->listener(NULL, &rec, qe->executor.udata, qe->executor.event_loop);
+	if (topk_collect) {
+		// On an error, the executor reports it through as_query_topk_complete_async().
+		status = as_query_topk_collect_record(qe->executor.udata, err, &rec, last_update_time);
 
-	if (! rv) {
+		if (status != AEROSPIKE_OK) {
+			as_record_destroy(&rec);
+			return status;
+		}
+	}
+	else if (! qe->listener(NULL, &rec, qe->executor.udata, qe->executor.event_loop)) {
 		as_record_destroy(&rec);
 		qe->executor.notify = false;
 		return as_error_set_message(err, AEROSPIKE_ERR_CLIENT_ABORT, "");
 	}
 
-	if (qc->np) {
+	// See the Top-K resume point comment in as_query_parse_record().
+	if (qc->np && ! qe->is_topk) {
 		as_partition_tracker_set_last(qe->pt, qc->np, &rec.key.digest, bval,
 			qc->command.cluster->n_partitions);
 	}
@@ -474,10 +537,17 @@ as_query_parse_record(uint8_t** pp, as_msg* msg, as_query_task* task, as_error* 
 
 		// Parse normal record values.
 		as_record rec;
-		as_record_inita(&rec, msg->n_ops);
+		as_record_init_auto(&rec, msg->n_ops);
 		
 		rec.gen = msg->generation;
 		rec.ttl = cf_server_void_time_to_ttl(msg->record_ttl);
+
+		bool topk_collect = task->callback == as_query_topk_complete;
+		uint64_t last_update_time = 0;
+
+		if (topk_collect) {
+			last_update_time = as_query_parse_last_update_time(*pp, msg->n_fields);
+		}
 
 		uint64_t bval = 0;
 		*pp = as_command_parse_key(*pp, msg->n_fields, &rec.key, &bval);
@@ -494,16 +564,24 @@ as_query_parse_record(uint8_t** pp, as_msg* msg, as_query_task* task, as_error* 
 			return AEROSPIKE_OK;
 		}
 
-		if (task->callback) {
-			bool rv = task->callback((as_val*)&rec, task->udata);
+		if (topk_collect) {
+			// Unlike a user abort, an error makes as_query_partitions() return it.
+			status = as_query_topk_collect_record(task->udata, err, &rec, last_update_time);
 
-			if (! rv) {
+			if (status != AEROSPIKE_OK) {
 				as_record_destroy(&rec);
-				return AEROSPIKE_ERR_CLIENT_ABORT;
+				return status;
 			}
 		}
+		else if (task->callback && ! task->callback((as_val*)&rec, task->udata)) {
+			as_record_destroy(&rec);
+			return AEROSPIKE_ERR_CLIENT_ABORT;
+		}
 
-		if (task->pt) {
+		// Top-K records arrive in rank order, not digest order, so a retry that resumes
+		// after the last digest would skip candidates. Retry the whole partition instead.
+		// as_query_parse_record_async() does the same.
+		if (task->pt && ! as_query_is_topk(task->query)) {
 			as_partition_tracker_set_last(task->pt, task->np, &rec.key.digest, bval,
 				task->cluster->n_partitions);
 		}
@@ -671,20 +749,239 @@ as_query_is_integer_dtype(as_index_datatype dtype)
 	return dtype == AS_INDEX_NUMERIC || dtype == AS_INDEX_INTEGER;
 }
 
+//---------------------------------
+// Top-K (order_by / top_k) validation
+//---------------------------------
+
+// Messages shared by the checks that run in more than one place. Messages follow the request-time
+// validation table of the Top-K developer API design, which also sets the orderBy/topK naming for
+// the checks it doesn't list.
+#define AS_QUERY_TOPK_ERR_FOREGROUND_ONLY "orderBy/topK is only valid on foreground (SELECT-style) " \
+	"queries; background (UPDATE-style) queries do not produce a result stream"
+#define AS_QUERY_TOPK_ERR_RESUME "Top-K can't resume a partition filter from an earlier query"
+#define AS_QUERY_TOPK_ERR_PARTITION_QUERY \
+	"orderBy/topK requires server support for partition queries (server too old)"
+
+static as_status
+as_query_validate_order_key(
+	const as_query* query, const as_query_order_by_field* key, as_error* err
+	)
+{
+	// 0 is not a type, so a zero-initialized type is treated as missing.
+	if ((int)key->type == 0) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"orderBy requires a type declaration (INTEGER, DOUBLE, or BYTES); Aerospike has no schema");
+	}
+
+	switch (key->type) {
+		case AS_QUERY_ORDER_BY_INTEGER:
+		case AS_QUERY_ORDER_BY_DOUBLE:
+		case AS_QUERY_ORDER_BY_BYTES:
+			break;
+
+		// STRING order keys are deferred to a later server release.
+		case AS_QUERY_ORDER_BY_STRING:
+			return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+				"orderBy type STRING is not supported yet; use INTEGER, DOUBLE, or BYTES");
+
+		default:
+			return as_error_update(err, AEROSPIKE_ERR_PARAM,
+				"orderBy type must be INTEGER, DOUBLE, or BYTES; got %d", (int)key->type);
+	}
+
+	// The top-k merge in as_query_topk.c ranks any direction other than DESC as ASC, so an
+	// unchecked value could rank differently there than on the server.
+	if (key->direction != AS_ORDER_ASCENDING && key->direction != AS_ORDER_DESCENDING) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, "orderBy direction must be ASC or DESC");
+	}
+
+	// as_query_order_by() and as_query_then_order_by() store a NULL or too-long name as empty.
+	size_t bin_len = strlen(key->bin);
+
+	if (bin_len == 0 || bin_len > AS_BIN_NAME_MAX_LEN) {
+		return as_error_update(err, AEROSPIKE_ERR_PARAM,
+			"Top-K order-by bin name must be 1-%d UTF-8 bytes without NUL", AS_BIN_NAME_MAX_LEN);
+	}
+
+	if (key->flags != AS_QUERY_ORDER_BY_FLAGS_DEFAULT && key->type != AS_QUERY_ORDER_BY_STRING) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"orderBy flags are only valid with type STRING");
+	}
+
+	if (key->flags & ~(as_query_order_by_flags)AS_QUERY_ORDER_BY_CASE_INSENSITIVE) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, "orderBy has unknown flag bits set");
+	}
+
+	// Order key must be one of the projected names, if a projection is set. Two operations
+	// that produce the order key leave it unclear which value ranks.
+	if (as_operations_defined(query->ops)) {
+		as_operations* ops = query->ops;
+		uint16_t n_found = 0;
+
+		for (uint16_t i = 0; i < ops->binops.size; i++) {
+			if (strcmp(ops->binops.entries[i].bin.name, key->bin) == 0) {
+				n_found++;
+			}
+		}
+
+		if (n_found > 1) {
+			return as_error_update(err, AEROSPIKE_ERR_PARAM,
+				"orderBy bin '%s' is produced by more than one operation", key->bin);
+		}
+
+		if (n_found == 0) {
+			return as_error_update(err, AEROSPIKE_ERR_PARAM,
+				"orderBy bin '%s' is not in projection; add it to the projection or remove the "
+				"projection", key->bin);
+		}
+		return AEROSPIKE_OK;
+	}
+
+	for (uint16_t i = 0; i < query->select.size; i++) {
+		if (strcmp(query->select.entries[i], key->bin) == 0) {
+			return AEROSPIKE_OK;
+		}
+	}
+
+	if (query->select.size > 0) {
+		return as_error_update(err, AEROSPIKE_ERR_PARAM,
+			"orderBy bin '%s' is not in projection; add it to the projection or remove the "
+			"projection", key->bin);
+	}
+	return AEROSPIKE_OK;
+}
+
+/**
+ * Validate order_by/top_k against every other query knob. This is the single
+ * choke point for both the old (pre-partition-query) broadcast path
+ * (as_query_execute(), also used by aerospike_query_background()) and the
+ * new per-node partition-query path (as_query_command_execute_new()), since
+ * both call as_query_command_size() before building a command. That also
+ * means order_by/top_k can never reach convert_query_to_scan() or the old
+ * broadcast path without being rejected first: qb->is_new is already false
+ * on old clusters, background queries always pass query_policy == NULL, and
+ * both are checked below. The public entry points reject aggregation Top-K
+ * queries, and resumed partition filters set with
+ * as_partition_filter_set_after(), before reaching this point.
+ */
+static as_status
+as_query_validate_topk(
+	const as_policy_query* query_policy, const as_query* query, const as_query_builder* qb,
+	as_error* err
+	)
+{
+	if (! as_query_has_topk_settings(query)) {
+		// Not a Top-K query. Nothing to validate.
+		return AEROSPIKE_OK;
+	}
+
+	if (query->then_order_by_first) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"thenOrderBy can't be called before orderBy");
+	}
+
+	if (!query->order_by.defined) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, "topK requires orderBy to be set");
+	}
+
+	if (query->order_by_overflow) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, "orderBy supports at most two keys");
+	}
+
+	if (query->then_order_by.defined && strcmp(query->order_by.bin, query->then_order_by.bin) == 0) {
+		return as_error_update(err, AEROSPIKE_ERR_PARAM,
+			"order-by names bin '%s' more than once", query->order_by.bin);
+	}
+
+	// An order key without k is not checked here: it is sent to the server, which rejects it
+	// with a reason. A k set to 0 is rejected like any other k out of range.
+	if (query->top_k > AS_QUERY_TOPK_MAX || (query->top_k_defined && query->top_k == 0)) {
+		return as_error_update(err, AEROSPIKE_ERR_PARAM, "topK must be in [1, 1000]; got %u",
+			query->top_k);
+	}
+
+	as_status status = as_query_validate_order_key(query, &query->order_by, err);
+
+	if (status != AEROSPIKE_OK) {
+		return status;
+	}
+
+	if (query->then_order_by.defined) {
+		status = as_query_validate_order_key(query, &query->then_order_by, err);
+
+		if (status != AEROSPIKE_OK) {
+			return status;
+		}
+	}
+
+	if (! query_policy) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, AS_QUERY_TOPK_ERR_FOREGROUND_ONLY);
+	}
+
+	if (query->no_bins) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"orderBy/topK cannot be combined with a metadata-only (no-bins) query");
+	}
+
+	if (query->paginate) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"orderBy/topK does not support pagination in this client version");
+	}
+
+	// A resumed query would rank only the rest of the scan.
+	if (query->parts_all) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, AS_QUERY_TOPK_ERR_RESUME);
+	}
+
+	if (query->max_records > 0) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, "Top-K is incompatible with maxRecords");
+	}
+
+	if (! qb->cluster->has_order_by) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"orderBy/topK is not supported by all nodes in the cluster");
+	}
+
+	if (! qb->is_new) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, AS_QUERY_TOPK_ERR_PARTITION_QUERY);
+	}
+	return AEROSPIKE_OK;
+}
+
+// Flat layout - see the AS_FIELD_ORDER_BY size-estimation comment in as_query_command_size().
+static uint8_t*
+as_query_write_order_key(uint8_t* p, const as_query_order_by_field* key)
+{
+	size_t name_len = strlen(key->bin);
+
+	*p++ = (uint8_t)key->type;
+	*p++ = (uint8_t)key->direction;
+	*p++ = (uint8_t)key->flags;
+	*p++ = (uint8_t)name_len;
+	memcpy(p, key->bin, name_len);
+	return p + name_len;
+}
+
 static as_status
 as_query_command_size(
 	const as_policy_base* base_policy, const as_policy_query* query_policy, const as_query* query,
 	as_query_builder* qb, as_error* err
 	)
 {
+	as_status topk_status = as_query_validate_topk(query_policy, query, qb, err);
+
+	if (topk_status != AEROSPIKE_OK) {
+		return topk_status;
+	}
+
 	qb->size = AS_HEADER_SIZE;
 	uint32_t filter_size = 0;
 	uint16_t n_fields = 0;
 
 	// Providing bin names (via .select) and operations to perform (via .ops) at the same time is not allowed.
 	if (query->select.size > 0 && as_operations_defined(query->ops)) {
-		// This will become a AEROSPIKE_ERR_PARAM error in the next major release of the client.
-		as_log_warn("Operations and bin names are mutually exclusive.");
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"Operations and bin names are mutually exclusive.");
 	}
 
 	if (qb->np) {
@@ -851,6 +1148,32 @@ as_query_command_size(
 	// Max records field used in new servers and not used (but harmless to add) in old servers.
 	if (qb->max_records > 0) {
 		qb->size += as_command_field_size(8);
+		n_fields++;
+	}
+
+	// Top-K order-by clause. The server parses this field as a flat, fixed byte
+	// layout - NOT msgpack:
+	//   [0] type       1=INTEGER 2=DOUBLE 3=STRING 4=BYTES
+	//   [1] direction  0=ASC 1=DESC
+	//   [2] flags      bit0 = CASE_INSENSITIVE (STRING only)
+	//   [3] name-len L (0 < L < AS_BIN_NAME_MAX_SZ)
+	//   [4..4+L)  bin name
+	// A second order key is a second spec with the same layout, appended to the first.
+	// Validated by as_query_validate_topk() above.
+	if (query->order_by.defined) {
+		qb->order_by_size = (uint32_t)(4 + strlen(query->order_by.bin));
+
+		if (query->then_order_by.defined) {
+			qb->order_by_size += (uint32_t)(4 + strlen(query->then_order_by.bin));
+		}
+
+		qb->size += as_command_field_size(qb->order_by_size);
+		n_fields++;
+	}
+
+	if (query->top_k > 0) {
+		// Top-K limit: plain 4-byte big-endian uint32_t, not msgpack-wrapped.
+		qb->size += as_command_field_size(sizeof(uint32_t));
 		n_fields++;
 	}
 
@@ -1148,6 +1471,19 @@ as_query_command_init(
 		p = as_command_write_field_uint64(p, AS_FIELD_MAX_RECORDS, qb->max_records);
 	}
 
+	if (query->order_by.defined) {
+		p = as_command_write_field_header(p, AS_FIELD_ORDER_BY, qb->order_by_size);
+		p = as_query_write_order_key(p, &query->order_by);
+
+		if (query->then_order_by.defined) {
+			p = as_query_write_order_key(p, &query->then_order_by);
+		}
+	}
+
+	if (query->top_k > 0) {
+		p = as_command_write_field_uint32(p, AS_FIELD_TOP_K, query->top_k);
+	}
+
 	if (query->ops) {
 		as_operations* ops = query->ops;
 
@@ -1205,7 +1541,7 @@ as_query_command_execute_old(as_query_task* task)
 	cmd.policy = policy;
 	cmd.node = task->node;
 	cmd.key = NULL;       // Not referenced when node set.
-	// Must use global namespace due to reference equality logic in as_node_add_latency().
+	// Must use global namespace due to reference equality logic in as_node_find_namespace().
 	cmd.ns = as_partition_tables_get_ns(task->cluster, task->query->ns);
 	cmd.partition = NULL; // Not referenced when node set.
 	cmd.parse_results_fn = as_query_parse_records;
@@ -1224,7 +1560,7 @@ as_query_command_execute_old(as_query_task* task)
 	// Individual query node commands must not retry.
 	cmd.max_retries = 0;
 
-	status = as_command_execute(&cmd, &err);
+	status = as_command_execute_sample(&cmd, &err, true, task->metrics_sampled);
 
 	if (status) {
 		// Set main error only once.
@@ -1274,7 +1610,7 @@ as_query_command_execute_new(as_query_task* task)
 	as_queue opsbuffers;
 
 	if (task->query->ops) {
-		as_queue_inita(&opsbuffers, sizeof(as_buffer), task->query->ops->binops.size);
+		as_queue_init_auto(&opsbuffers, sizeof(as_buffer), task->query->ops->binops.size);
 	}
 
 	as_query_builder qb;
@@ -1329,7 +1665,7 @@ as_query_command_execute_new(as_query_task* task)
 	// Individual query node commands must not retry.
 	cmd.max_retries = 0;
 
-	status = as_command_execute(&cmd, &err);
+	status = as_command_execute_sample(&cmd, &err, true, task->metrics_sampled);
 
 	// Free command memory.
 	as_command_buffer_free(buf, qb.size);
@@ -1388,10 +1724,12 @@ as_query_worker_new(void* data)
 	cf_queue_push(task->complete_q, &complete_task);
 }
 
+// The caller records the cluster latency of a successful query, because an
+// aggregation can still fail after this returns.
 static as_status
 as_query_execute(as_query_task* task, const as_query* query, as_nodes* nodes)
 {
-	as_cluster_add_command_count(task->cluster);
+	task->metrics_sampled = as_cluster_sample_command(task->cluster, &task->metrics_call_begin);
 	as_status status = AEROSPIKE_OK;
 
 	if (task->query_policy && task->query_policy->fail_on_cluster_change) {
@@ -1406,7 +1744,7 @@ as_query_execute(as_query_task* task, const as_query* query, as_nodes* nodes)
 	as_queue opsbuffers;
 
 	if (query->ops) {
-		as_queue_inita(&opsbuffers, sizeof(as_buffer), query->ops->binops.size);
+		as_queue_init_auto(&opsbuffers, sizeof(as_buffer), query->ops->binops.size);
 	}
 
 	as_query_builder qb;
@@ -1561,7 +1899,8 @@ as_query_partitions(
 	as_cluster* cluster, as_error* err, const as_policy_query* policy, const as_query* query,
 	as_partition_tracker* pt, aerospike_query_foreach_callback callback, void* udata)
 {
-	as_cluster_add_command_count(cluster);
+	uint64_t call_begin;
+	bool sampled = as_cluster_sample_command(cluster, &call_begin);
 	uint64_t parent_id = as_random_get_uint64();
 	as_status status = AEROSPIKE_OK;
 
@@ -1576,7 +1915,7 @@ as_query_partitions(
 
 		uint32_t n_nodes = pt->node_parts.size;
 
-		if (pt->iteration > 1) {
+		if (pt->iteration > 1 && sampled) {
 			as_cluster_add_retries(cluster, n_nodes);
 		}
 
@@ -1601,8 +1940,10 @@ as_query_partitions(
 			.cluster_key = 0,
 			.cmd = NULL,
 			.cmd_size = 0,
+			.metrics_call_begin = call_begin,
 			.query_type = QUERY_FOREGROUND,
-			.first = true
+			.first = true,
+			.metrics_sampled = sampled
 		};
 
 		if (n_nodes > 1) {
@@ -1681,8 +2022,26 @@ as_query_partitions(
 	}
 
 	if (status == AEROSPIKE_OK) {
+		as_cluster_add_call_latency(cluster, AS_LATENCY_TYPE_QUERY, call_begin);
 		callback(NULL, udata);
 	}
+	return status;
+}
+
+static as_status
+as_query_topk_partitions(
+	as_cluster* cluster, as_error* err, const as_policy_query* policy, const as_query* query,
+	as_partition_tracker* pt, aerospike_query_foreach_callback callback, void* udata
+	)
+{
+	// Top-K: buffer every targeted node's (already server-ranked) batch and
+	// replay it to the real callback once, in final merged rank order, instead
+	// of streaming records to it as they arrive. See as_query_topk.h.
+	as_query_topk_collector* collector = as_query_topk_collector_create(query, callback, udata);
+	as_status status = as_query_partitions(cluster, err, policy, query, pt, as_query_topk_complete,
+		collector);
+
+	as_query_topk_collector_destroy(collector);
 	return status;
 }
 
@@ -1694,7 +2053,7 @@ as_query_partition_execute_async(
 	as_event_executor* ee = &qe->executor;
 	uint32_t n_nodes = pt->node_parts.size;
 
-	// Must use global namespace due to reference equality logic in as_node_add_latency().
+	// Must use global namespace due to reference equality logic in as_node_find_namespace().
 	const char*	global_ns = as_partition_tables_get_ns(qe->cluster, qe->executor.ns);
 
 	for (uint32_t i = 0; i < n_nodes; i++) {
@@ -1824,6 +2183,7 @@ as_query_partition_execute_async(
 		cmd->ubuf = NULL;
 		cmd->ubuf_size = 0;
 		cmd->latency_type = AS_LATENCY_TYPE_QUERY;
+		as_event_command_apply_sample(cmd, ee->metrics_sample_decision, false);
 		ee->commands[i] = cmd;
 	}
 
@@ -1862,7 +2222,8 @@ as_query_partition_async(
 	as_event_loop* event_loop
 	)
 {
-	as_cluster_add_command_count(cluster);
+	uint64_t call_begin;
+	bool sampled = as_cluster_sample_command(cluster, &call_begin);
 	pt->sleep_between_retries = 0;
 	as_status status = as_partition_tracker_assign(pt, cluster, query->ns, err);
 
@@ -1875,7 +2236,7 @@ as_query_partition_async(
 	as_queue opsbuffers;
 
 	if (query->ops) {
-		as_queue_inita(&opsbuffers, sizeof(as_buffer), query->ops->binops.size);
+		as_queue_init_auto(&opsbuffers, sizeof(as_buffer), query->ops->binops.size);
 	}
 
 	uint64_t parent_id = as_random_get_uint64();
@@ -1918,6 +2279,7 @@ as_query_partition_async(
 	qe->n_fields = qb.n_fields;
 	qe->deserialize = policy->deserialize;
 	qe->has_where = query->where.size > 0;
+	qe->is_topk = as_query_is_topk(query);
 
 	uint32_t n_nodes = pt->node_parts.size;
 
@@ -1936,8 +2298,31 @@ as_query_partition_async(
 	ee->queued = 0;
 	ee->notify = true;
 	ee->valid = true;
+	ee->metrics_sample_decision = sampled;
+	ee->metrics_call_begin = call_begin;
 
 	return as_query_partition_execute_async(qe, pt, err);
+}
+
+static as_status
+as_query_topk_partition_async(
+	as_cluster* cluster, as_error* err, const as_policy_query* policy, const as_query* query,
+	as_partition_tracker* pt, as_async_query_record_listener listener, void* udata,
+	as_event_loop* event_loop
+	)
+{
+	// Buffer every targeted node's (already server-ranked) batch and replay it to the
+	// listener once, in final merged rank order. See as_query_topk.h.
+	as_query_topk_collector* collector = as_query_topk_collector_create_async(query, listener, udata);
+
+	as_status status = as_query_partition_async(cluster, err, policy, query, pt,
+		as_query_topk_complete_async, collector, event_loop);
+
+	if (status != AEROSPIKE_OK) {
+		// The query failed to start, so as_query_topk_complete_async() will never run.
+		as_query_topk_collector_destroy(collector);
+	}
+	return status;
 }
 
 static as_status
@@ -1957,6 +2342,7 @@ as_query_partition_retry_async(as_async_query_executor* qe_old, as_error* err)
 	qe->n_fields = qe_old->n_fields;
 	qe->deserialize = qe_old->deserialize;
 	qe->has_where = qe_old->has_where;
+	qe->is_topk = qe_old->is_topk;
 
 	// Must change task_id each round. Otherwise, server rejects command.
 	uint64_t task_id = as_random_get_uint64();
@@ -1982,7 +2368,12 @@ as_query_partition_retry_async(as_async_query_executor* qe_old, as_error* err)
 	ee->queued = 0;
 	ee->notify = true;
 	ee->valid = true;
-	as_cluster_add_retry(qe->cluster);
+	ee->metrics_sample_decision = ee_old->metrics_sample_decision;
+	ee->metrics_call_begin = ee_old->metrics_call_begin;
+
+	if (ee->metrics_sample_decision) {
+		as_cluster_add_retry(qe->cluster);
+	}
 
 	return as_query_partition_execute_async(qe, qe->pt, err);
 }
@@ -2080,6 +2471,17 @@ aerospike_query_foreach(
 	aerospike* as, as_error* err, const as_policy_query* policy, as_query* query,
 	aerospike_query_foreach_callback callback, void* udata)
 {
+	as_metrics_add_api_blocking(as);
+	return aerospike_query_foreach_internal(as, err, policy, query, callback, udata);
+}
+
+// Skips feature.api.blocking. The public function increments it. The Node.js client
+// calls this and then increments deferred. See as_metrics_internal.h.
+as_status
+aerospike_query_foreach_internal(
+	aerospike* as, as_error* err, const as_policy_query* policy, as_query* query,
+	aerospike_query_foreach_callback callback, void* udata)
+{
 	if (query->ops) {
 		if (query->apply.function[0]) {
 			return as_error_update(err, AEROSPIKE_ERR_PARAM,
@@ -2091,6 +2493,13 @@ aerospike_query_foreach(
 		}
 	}
 
+	// Rejected before the aggregation thread starts, since a command build failure in
+	// as_query_execute() never closes the aggregation input stream.
+	if (query->apply.function[0] && as_query_has_topk_settings(query)) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"orderBy is incompatible with aggregate UDFs; use the UDF's own reduce stage");
+	}
+
 	as_error_reset(err);
 
 	as_policy_query merged;
@@ -2098,6 +2507,14 @@ aerospike_query_foreach(
 
 	as_cluster* cluster = as->cluster;
 	as_status status;
+
+	// order_by/top_k requires the partition-query wire path (needs AS_FIELD_PID_ARRAY and
+	// AS_MSG_INFO3_PARTITION_DONE). Reject explicitly here so it can never silently fall
+	// through to convert_query_to_scan() below, which would drop both fields on the floor.
+	// aerospike_query_async() does the same.
+	if (as_query_has_topk_settings(query) && ! cluster->has_partition_query) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, AS_QUERY_TOPK_ERR_PARTITION_QUERY);
+	}
 
 	if (cluster->has_partition_query && ! query->apply.function[0]) {
 		// Partition query.
@@ -2108,15 +2525,21 @@ aerospike_query_foreach(
 			return status;
 		}
 
+		bool is_topk = as_query_is_topk(query);
 		as_partition_tracker pt;
 		status = as_partition_tracker_init_nodes(&pt, cluster, &policy->base, query->max_records,
-			policy->replica, &query->parts_all, query->paginate, n_nodes, err);
+			policy->replica, &query->parts_all, query->paginate, n_nodes, ! is_topk, err);
 
 		if (status != AEROSPIKE_OK) {
 			return status;
 		}
 
-		status = as_query_partitions(cluster, err, policy, query, &pt, callback, udata);
+		if (is_topk) {
+			status = as_query_topk_partitions(cluster, err, policy, query, &pt, callback, udata);
+		}
+		else {
+			status = as_query_partitions(cluster, err, policy, query, &pt, callback, udata);
+		}
 
 		if (status != AEROSPIKE_OK) {
 			as_partition_error(query->parts_all);
@@ -2132,7 +2555,7 @@ aerospike_query_foreach(
 		as_scan scan;
 		convert_query_to_scan(policy, query, &scan_policy, &scan);
 
-		return aerospike_scan_foreach(as, err, &scan_policy, &scan, callback, udata);
+		return aerospike_scan_foreach_internal(as, err, &scan_policy, &scan, callback, udata);
 	}
 
 	as_nodes* nodes;
@@ -2164,8 +2587,10 @@ aerospike_query_foreach(
 		.cluster_key = 0,
 		.cmd = NULL,
 		.cmd_size = 0,
+		.metrics_call_begin = 0,
 		.query_type = QUERY_FOREGROUND,
-		.first = true
+		.first = true,
+		.metrics_sampled = false
 	};
 		
 	if (query->apply.function[0]) {
@@ -2226,6 +2651,10 @@ aerospike_query_foreach(
 		status = as_query_execute(&task, query, nodes);
 	}
 
+	if (status == AEROSPIKE_OK) {
+		as_cluster_add_call_latency(cluster, AS_LATENCY_TYPE_QUERY, task.metrics_call_begin);
+	}
+
 	as_cluster_release_all_nodes(nodes);
 	return status;
 }
@@ -2236,6 +2665,8 @@ aerospike_query_partitions(
 	as_partition_filter* pf, aerospike_query_foreach_callback callback, void* udata
 	)
 {
+	as_metrics_add_api_blocking(as);
+
 	if (query->apply.function[0] || as_operations_has_write(query->ops)) {
 		return as_error_update(err, AEROSPIKE_ERR_PARAM,
 			"Aggregation or background queries cannot query by partition");
@@ -2260,19 +2691,32 @@ aerospike_query_partitions(
 		return status;
 	}
 
+	// A query that resumes after a digest would rank only the rest of the scan.
+	// as_query_validate_topk() rejects the other resume points (pf->parts_all).
+	// aerospike_query_partitions_async() does the same.
+	if (as_query_has_topk_settings(query) && pf->digest.init) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, AS_QUERY_TOPK_ERR_RESUME);
+	}
+
 	if (pf->parts_all && ! query->parts_all) {
 		as_query_set_partitions(query, pf->parts_all);
 	}
 
+	bool is_topk = as_query_is_topk(query);
 	as_partition_tracker pt;
 	status = as_partition_tracker_init_filter(&pt, cluster, &policy->base, query->max_records,
-		policy->replica, &query->parts_all, query->paginate, n_nodes, pf, err);
+		policy->replica, &query->parts_all, query->paginate, n_nodes, pf, ! is_topk, err);
 
 	if (status != AEROSPIKE_OK) {
 		return status;
 	}
 
-	status = as_query_partitions(cluster, err, policy, query, &pt, callback, udata);
+	if (is_topk) {
+		status = as_query_topk_partitions(cluster, err, policy, query, &pt, callback, udata);
+	}
+	else {
+		status = as_query_partitions(cluster, err, policy, query, &pt, callback, udata);
+	}
 
 	if (status != AEROSPIKE_OK) {
 		as_partition_error(query->parts_all);
@@ -2286,6 +2730,8 @@ aerospike_query_async(
 	aerospike* as, as_error* err, const as_policy_query* policy, as_query* query,
 	as_async_query_record_listener listener, void* udata, as_event_loop* event_loop)
 {
+	as_metrics_add_api_deferred(as);
+
 	if (query->apply.function[0] || as_operations_has_write(query->ops)) {
 		return as_error_set_message(err, AEROSPIKE_ERR_CLIENT,
 			"Async aggregation or background queries are not supported");
@@ -2304,6 +2750,11 @@ aerospike_query_async(
 	as_cluster* cluster = as->cluster;
 	as_status status;
 
+	// See the partition-query check in aerospike_query_foreach_internal().
+	if (as_query_has_topk_settings(query) && ! cluster->has_partition_query) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, AS_QUERY_TOPK_ERR_PARTITION_QUERY);
+	}
+
 	if (cluster->has_partition_query) {
 		// Partition query.
 		uint32_t n_nodes;
@@ -2313,14 +2764,20 @@ aerospike_query_async(
 			return status;
 		}
 
+		bool is_topk = as_query_is_topk(query);
 		as_partition_tracker* pt = cf_malloc(sizeof(as_partition_tracker));
 		status = as_partition_tracker_init_nodes(pt, cluster, &policy->base, query->max_records,
-			policy->replica, &query->parts_all, query->paginate, n_nodes, err);
+			policy->replica, &query->parts_all, query->paginate, n_nodes, ! is_topk, err);
 
 		if (status != AEROSPIKE_OK) {
+			cf_free(pt);
 			return status;
 		}
 
+		if (is_topk) {
+			return as_query_topk_partition_async(cluster, err, policy, query, pt, listener, udata,
+				event_loop);
+		}
 		return as_query_partition_async(cluster, err, policy, query, pt, listener, udata, event_loop);
 	}
 
@@ -2330,16 +2787,18 @@ aerospike_query_async(
 		as_scan scan;
 		convert_query_to_scan(policy, query, &scan_policy, &scan);
 
-		return aerospike_scan_async(as, err, &scan_policy, &scan, NULL, listener, udata, event_loop);
+		return aerospike_scan_async_internal(as, err, &scan_policy, &scan, NULL, listener, udata, event_loop);
 	}
 
+	uint64_t call_begin;
+	bool sampled = as_cluster_sample_command(cluster, &call_begin);
 	uint64_t task_id = as_random_get_uint64();
 	as_query_log_iter(0, task_id, 1);
 
 	as_queue opsbuffers;
 
 	if (query->ops) {
-		as_queue_inita(&opsbuffers, sizeof(as_buffer), query->ops->binops.size);
+		as_queue_init_auto(&opsbuffers, sizeof(as_buffer), query->ops->binops.size);
 	}
 
 	as_query_builder qb;
@@ -2389,7 +2848,10 @@ aerospike_query_async(
 	exec->queued = 0;
 	exec->notify = true;
 	exec->valid = true;
+	exec->metrics_sample_decision = sampled;
+	exec->metrics_call_begin = call_begin;
 	executor->listener = listener;
+	executor->cluster = cluster;
 	executor->info_timeout = policy->info_timeout;
 	executor->parent_id = 0;
 
@@ -2397,7 +2859,7 @@ aerospike_query_async(
 	// read to reuse buffer.
 	size_t s = (sizeof(as_async_query_command) + size + AS_AUTHENTICATION_MAX_SIZE + 8191) & ~8191;
 
-	// Must use global namespace due to reference equality logic in as_node_add_latency().
+	// Must use global namespace due to reference equality logic in as_node_find_namespace().
 	const char* global_ns = as_partition_tables_get_ns(cluster, query->ns);
 
 	// Create all query commands.
@@ -2434,6 +2896,7 @@ aerospike_query_async(
 		cmd->ubuf = NULL;
 		cmd->ubuf_size = 0;
 		cmd->latency_type = AS_LATENCY_TYPE_QUERY;
+		as_event_command_apply_sample(cmd, sampled, false);
 		memcpy(cmd->buf, cmd_buf, size);
 		exec->commands[i] = cmd;
 	}
@@ -2474,6 +2937,8 @@ aerospike_query_partitions_async(
 	as_event_loop* event_loop
 	)
 {
+	as_metrics_add_api_deferred(as);
+
 	if (query->apply.function[0] || as_operations_has_write(query->ops)) {
 		return as_error_update(err, AEROSPIKE_ERR_PARAM,
 			"Aggregation or background queries cannot query by partition");
@@ -2503,17 +2968,28 @@ aerospike_query_partitions_async(
 		return status;
 	}
 
+	// See the resume check in aerospike_query_partitions().
+	if (as_query_has_topk_settings(query) && pf->digest.init) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, AS_QUERY_TOPK_ERR_RESUME);
+	}
+
 	if (pf->parts_all && ! query->parts_all) {
 		as_query_set_partitions(query, pf->parts_all);
 	}
 
+	bool is_topk = as_query_is_topk(query);
 	as_partition_tracker* pt = cf_malloc(sizeof(as_partition_tracker));
 	status = as_partition_tracker_init_filter(pt, cluster, &policy->base, query->max_records,
-		policy->replica, &query->parts_all, query->paginate, n_nodes, pf, err);
+		policy->replica, &query->parts_all, query->paginate, n_nodes, pf, ! is_topk, err);
 
 	if (status != AEROSPIKE_OK) {
 		cf_free(pt);
 		return status;
+	}
+
+	if (is_topk) {
+		return as_query_topk_partition_async(cluster, err, policy, query, pt, listener, udata,
+			event_loop);
 	}
 	return as_query_partition_async(cluster, err, policy, query, pt, listener, udata, event_loop);
 }
@@ -2528,11 +3004,17 @@ aerospike_query_background(
 	aerospike* as, as_error* err, const as_policy_write* policy,
 	const as_query* query, uint64_t* query_id)
 {
+	as_metrics_add_api_background(as);
+
 	as_error_reset(err);
 	
 	as_policy_write merged;
 	as_policy_key pkey;
 	policy = as_policy_write_merge(as, policy, &merged, &pkey);
+
+	if (as_query_has_topk_settings(query)) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM, AS_QUERY_TOPK_ERR_FOREGROUND_ONLY);
+	}
 
 	if (! (query->apply.function[0] || query->ops)) {
 		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
@@ -2581,14 +3063,30 @@ aerospike_query_background(
 		.cluster_key = 0,
 		.cmd = NULL,
 		.cmd_size = 0,
+		.metrics_call_begin = 0,
 		.query_type = QUERY_BACKGROUND,
-		.first = true
+		.first = true,
+		.metrics_sampled = false
 	};
 
 	status = as_query_execute(&task, query, nodes);
 
+	if (status == AEROSPIKE_OK) {
+		as_cluster_add_call_latency(cluster, AS_LATENCY_TYPE_QUERY, task.metrics_call_begin);
+	}
+
 	as_cluster_release_all_nodes(nodes);
 	return status;
+}
+
+as_status
+aerospike_query_info(
+	aerospike* as, as_error* err, const as_policy_info* policy,
+	const as_query* query, uint64_t query_id, as_job_info* info
+	)
+{
+	const char* module = (query->where.size > 0)? "query" : "scan";
+	return aerospike_job_info(as, err, policy, module, query_id, false, info);
 }
 
 uint32_t

@@ -111,6 +111,7 @@ typedef enum {
 
 	_AS_EXP_CODE_MIN = 50,
 	_AS_EXP_CODE_MAX = 51,
+	_AS_EXP_CODE_VECTOR_DIST = 52,
 
 	_AS_EXP_CODE_DIGEST_MODULO = 64,
 	_AS_EXP_CODE_DEVICE_SIZE = 65,
@@ -186,6 +187,7 @@ typedef enum {
 	AS_EXP_TYPE_FLOAT = 7,
 	AS_EXP_TYPE_GEOJSON = 8,
 	AS_EXP_TYPE_HLL = 9,
+	AS_EXP_TYPE_VECTOR = 10,
 
 	AS_EXP_TYPE_AUTO,
 	AS_EXP_TYPE_ERROR
@@ -640,6 +642,65 @@ as_exp_destroy_base64(char* base64)
 		_AS_EXP_VAL_RAWSTR(__bin_name)
 
 /**
+ * Create expression that returns a vector bin for use with as_exp_vector_dist().
+ * The vector is evaluated as an opaque blob containing its complete serialized
+ * vector wire value.
+ *
+ * @code
+ * // Cosine similarity between vector bin "v" and a query vector > 0.8
+ * as_exp_build(expression,
+ *     as_exp_cmp_gt(
+ *         as_exp_vector_dist(AS_VECTOR_DISTANCE_COSINE_SIMILARITY, query, query_size,
+ *             as_exp_bin_vector("v")),
+ *         as_exp_float(0.8)));
+ * @endcode
+ *
+ * @param __bin_name			Bin name.
+ * @return (vector bin)
+ * @ingroup expression
+ */
+#define as_exp_bin_vector(__bin_name) \
+		{.op=_AS_EXP_CODE_BIN, .count=3}, \
+		as_exp_int(AS_EXP_TYPE_VECTOR), \
+		_AS_EXP_VAL_RAWSTR(__bin_name)
+
+/**
+ * Create expression that returns the distance between a stored vector bin and a
+ * query vector as a 64 bit float, using the given distance metric. The query
+ * vector must contain the complete serialized vector wire value (6-byte header
+ * followed by little-endian elements). Its element type and dimension count
+ * must match the stored vector. Incompatible vectors evaluate to NIL.
+ *
+ * @code
+ * as_error err;
+ * as_vector_value* q = as_vector_value_new_float32(&err, data, 128);
+ * as_bytes qbytes;
+ * as_vector_value_to_bytes(q, &qbytes);
+ * as_exp_build(expression,
+ *     as_exp_cmp_ge(
+ *         as_exp_vector_dist(AS_VECTOR_DISTANCE_COSINE_SIMILARITY,
+ *             as_bytes_get(&qbytes), as_bytes_size(&qbytes),
+ *             as_exp_bin_vector("embedding")),
+ *         as_exp_float(0.8)));
+ * as_bytes_destroy(&qbytes);
+ * @endcode
+ *
+ * @param __metric		Distance metric (as_vector_distance_metric), sent to the
+ *						server as an integer. The server rejects any other value with
+ *						AEROSPIKE_ERR_REQUEST_INVALID.
+ * @param __query		Complete serialized query vector, including its header.
+ * @param __query_size	Number of serialized query-vector bytes.
+ * @param __bin			Vector bin expression, typically as_exp_bin_vector().
+ * @return (float value)
+ * @ingroup expression
+ */
+#define as_exp_vector_dist(__metric, __query, __query_size, __bin) \
+		{.op=_AS_EXP_CODE_VECTOR_DIST, .count=4}, \
+		as_exp_int(__metric), \
+		as_exp_bytes((uint8_t*)(__query), __query_size), \
+		__bin
+
+/**
  * Create expression that returns if bin of specified name exists.
  *
  * @code
@@ -1009,8 +1070,11 @@ as_exp_destroy_base64(char* base64)
 #define as_exp_map_keys_in(__map) \
 		{.op=_AS_EXP_CODE_MAP_KEYS_IN, .count=2}, __map
 
-// Retain compatibility with 7.4.0 release
-#define as_exp_map_keys(__map)  as_exp_map_keys_in(__map)
+// Retain compatibility with 7.4.0 release.
+// Defined with the same body as as_exp_map_keys_in (not a forward) so that
+// operands which expand to comma-separated as_exp_entry initializers work.
+#define as_exp_map_keys(__map) \
+		{.op=_AS_EXP_CODE_MAP_KEYS_IN, .count=2}, __map
 
 /**
  * Return a list of values from a map-valued subexpression.
@@ -1027,8 +1091,11 @@ as_exp_destroy_base64(char* base64)
 #define as_exp_map_values_in(__map) \
 		{.op=_AS_EXP_CODE_MAP_VALUES_IN, .count=2}, __map
 
-// Retain compatibility with 7.4.0 release
-#define as_exp_map_values(__map)  as_exp_map_values_in(__map)
+// Retain compatibility with 7.4.0 release.
+// Defined with the same body as as_exp_map_values_in (not a forward) so that
+// operands which expand to comma-separated as_exp_entry initializers work.
+#define as_exp_map_values(__map) \
+		{.op=_AS_EXP_CODE_MAP_VALUES_IN, .count=2}, __map
 
 /**
  * Create expression that performs a regex match on a string bin or value

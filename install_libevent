@@ -3,11 +3,16 @@ ver="2.1.12-stable"
 dir=libevent-$ver
 fn=$dir.tar.gz
 url=https://github.com/libevent/libevent/releases/download/release-$ver/$fn
+# Pin the upstream tarball so a network MITM cannot swap the contents.
+sha256=92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb
+
+. "$(cd "$(dirname "$0")" && pwd)/install_verify_sha256"
 
 rm -rf $fn $dir
 
 echo Download $url
 wget $url
+verify_sha256 "$fn" "$sha256"
 
 echo Extract $fn 
 tar xf $fn

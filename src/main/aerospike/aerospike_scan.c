@@ -23,6 +23,7 @@
 #include <aerospike/as_job.h>
 #include <aerospike/as_key.h>
 #include <aerospike/as_log_macros.h>
+#include <aerospike/as_metrics_internal.h>
 #include <aerospike/as_msgpack.h>
 #include <aerospike/as_operations.h>
 #include <aerospike/as_partition_tracker.h>
@@ -61,6 +62,9 @@ typedef struct as_scan_task_s {
 	uint64_t task_id;
 	uint64_t cluster_key;
 	bool first;
+	// Sampler decision for this user scan. Node commands reuse it.
+	// See as_command_execute_sample().
+	bool metrics_sampled;
 } as_scan_task;
 
 typedef struct as_scan_complete_task_s {
@@ -139,6 +143,9 @@ as_scan_partition_notify(as_async_scan_executor* se, as_error* err)
 	if (err) {
 		as_partition_error(se->pt->parts_all);
 	}
+	else {
+		as_cluster_add_call_latency(se->cluster, AS_LATENCY_TYPE_QUERY, se->executor.metrics_call_begin);
+	}
 
 	as_scan_partition_executor_destroy(se);
 
@@ -193,7 +200,7 @@ as_scan_parse_record_async(
 	)
 {
 	as_record rec;
-	as_record_inita(&rec, msg->n_ops);
+	as_record_init_auto(&rec, msg->n_ops);
 	
 	rec.gen = msg->generation;
 	rec.ttl = cf_server_void_time_to_ttl(msg->record_ttl);
@@ -298,7 +305,7 @@ static as_status
 as_scan_parse_record(uint8_t** pp, as_msg* msg, as_scan_task* task, as_error* err)
 {
 	as_record rec;
-	as_record_inita(&rec, msg->n_ops);
+	as_record_init_auto(&rec, msg->n_ops);
 	
 	rec.gen = msg->generation;
 	rec.ttl = cf_server_void_time_to_ttl(msg->record_ttl);
@@ -400,8 +407,8 @@ as_scan_command_size(
 
 	// Providing bin names (via .select) and operations to perform (via .ops) at the same time is not allowed.
 	if (scan->select.size > 0 && as_operations_defined(scan->ops)) {
-		// This will become an AEROSPIKE_ERR_PARAM error in the next major release of the client.
-		as_log_warn("Operations and bin names are mutually exclusive.");
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"Operations and bin names are mutually exclusive.");
 	}
 
 	if (sb->np) {
@@ -698,7 +705,7 @@ as_scan_command_execute(as_scan_task* task)
 	as_queue opsbuffers;
 
 	if (as_operations_defined(task->scan->ops)) {
-		as_queue_inita(&opsbuffers, sizeof(as_buffer), task->scan->ops->binops.size);
+		as_queue_init_auto(&opsbuffers, sizeof(as_buffer), task->scan->ops->binops.size);
 	}
 
 	as_scan_builder sb;
@@ -737,7 +744,7 @@ as_scan_command_execute(as_scan_task* task)
 	cmd.policy = &task->policy->base;
 	cmd.node = task->node;
 	cmd.key = NULL;       // Not referenced when node set.
-	// Must use global namespace due to reference equality logic in as_node_add_latency().
+	// Must use global namespace due to reference equality logic in as_node_find_namespace().
 	cmd.ns = as_partition_tables_get_ns(task->cluster, task->scan->ns);
 	cmd.partition = NULL; // Not referenced when node set.
 	cmd.parse_results_fn = as_scan_parse_records;
@@ -757,7 +764,7 @@ as_scan_command_execute(as_scan_task* task)
 	// the caller, as_scan_partitions().
 	cmd.max_retries = 0;
 
-	status = as_command_execute(&cmd, &err);
+	status = as_command_execute_sample(&cmd, &err, true, task->metrics_sampled);
 
 	// Free command memory.
 	as_command_buffer_free(buf, sb.size);
@@ -828,7 +835,8 @@ as_scan_generic(
 	aerospike_scan_foreach_callback callback, void* udata, uint64_t* task_id_ptr
 	)
 {
-	as_cluster_add_command_count(cluster);
+	uint64_t call_begin;
+	bool sampled = as_cluster_sample_command(cluster, &call_begin);
 	as_status status = as_scan_validate(err, policy, scan);
 
 	if (status != AEROSPIKE_OK) {
@@ -861,7 +869,8 @@ as_scan_generic(
 		.error_mutex = &error_mutex,
 		.task_id = task_id,
 		.cluster_key = cluster_key,
-		.first = true
+		.first = true,
+		.metrics_sampled = sampled
 	};
 
 	if (scan->concurrent) {
@@ -922,6 +931,10 @@ as_scan_generic(
 		status = AEROSPIKE_OK;
 	}
 
+	if (status == AEROSPIKE_OK) {
+		as_cluster_add_call_latency(cluster, AS_LATENCY_TYPE_QUERY, call_begin);
+	}
+
 	// If completely successful, make the callback that signals completion.
 	if (callback && status == AEROSPIKE_OK) {
 		callback(NULL, udata);
@@ -948,7 +961,8 @@ as_scan_partitions(
 	as_cluster* cluster, as_error* err, const as_policy_scan* policy, const as_scan* scan,
 	as_partition_tracker* pt, aerospike_scan_foreach_callback callback, void* udata)
 {
-	as_cluster_add_command_count(cluster);
+	uint64_t call_begin;
+	bool sampled = as_cluster_sample_command(cluster, &call_begin);
 	uint64_t parent_id = as_random_get_uint64();
 	as_status status = AEROSPIKE_OK;
 
@@ -963,7 +977,7 @@ as_scan_partitions(
 
 		uint32_t n_nodes = pt->node_parts.size;
 		
-		if (pt->iteration > 1) {
+		if (pt->iteration > 1 && sampled) {
 			as_cluster_add_retries(cluster, n_nodes);
 		}
 
@@ -982,7 +996,8 @@ as_scan_partitions(
 			.error_mutex = &error_mutex,
 			.task_id = task_id,
 			.cluster_key = 0,
-			.first = false
+			.first = false,
+			.metrics_sampled = sampled
 		};
 
 		if (scan->concurrent && n_nodes > 1) {
@@ -1061,6 +1076,7 @@ as_scan_partitions(
 	}
 
 	if (status == AEROSPIKE_OK) {
+		as_cluster_add_call_latency(cluster, AS_LATENCY_TYPE_QUERY, call_begin);
 		callback(NULL, udata);
 	}
 	return status;
@@ -1072,7 +1088,7 @@ as_scan_partition_execute_async(as_async_scan_executor* se, as_partition_tracker
 	as_event_executor* ee = &se->executor;
 	uint32_t n_nodes = pt->node_parts.size;
 
-	// Must use global namespace due to reference equality logic in as_node_add_latency().
+	// Must use global namespace due to reference equality logic in as_node_find_namespace().
 	const char*	global_ns = as_partition_tables_get_ns(se->cluster, se->executor.ns);
 
 	for (uint32_t i = 0; i < n_nodes; i++) {
@@ -1180,6 +1196,7 @@ as_scan_partition_execute_async(as_async_scan_executor* se, as_partition_tracker
 		cmd->ubuf = NULL;
 		cmd->ubuf_size = 0;
 		cmd->latency_type = AS_LATENCY_TYPE_QUERY;
+		as_event_command_apply_sample(cmd, ee->metrics_sample_decision, false);
 		ee->commands[i] = cmd;
 	}
 
@@ -1252,7 +1269,12 @@ as_scan_partition_retry_async(as_async_scan_executor* se_old, as_error* err)
 	ee->queued = 0;
 	ee->notify = true;
 	ee->valid = true;
-	as_cluster_add_retry(se->cluster);
+	ee->metrics_sample_decision = ee_old->metrics_sample_decision;
+	ee->metrics_call_begin = ee_old->metrics_call_begin;
+
+	if (ee->metrics_sample_decision) {
+		as_cluster_add_retry(se->cluster);
+	}
 
 	return as_scan_partition_execute_async(se, se->pt, err);
 }
@@ -1264,7 +1286,8 @@ as_scan_partition_async(
 	as_event_loop* event_loop
 	)
 {
-	as_cluster_add_command_count(cluster);
+	uint64_t call_begin;
+	bool sampled = as_cluster_sample_command(cluster, &call_begin);
 	pt->sleep_between_retries = 0;
 	as_status status = as_partition_tracker_assign(pt, cluster, scan->ns, err);
 
@@ -1277,7 +1300,7 @@ as_scan_partition_async(
 	as_queue opsbuffers;
 
 	if (as_operations_defined(scan->ops)) {
-		as_queue_inita(&opsbuffers, sizeof(as_buffer), scan->ops->binops.size);
+		as_queue_init_auto(&opsbuffers, sizeof(as_buffer), scan->ops->binops.size);
 	}
 
 	// Create scan command buffer without partition fields.
@@ -1339,6 +1362,8 @@ as_scan_partition_async(
 	ee->queued = 0;
 	ee->notify = true;
 	ee->valid = true;
+	ee->metrics_sample_decision = sampled;
+	ee->metrics_call_begin = call_begin;
 
 	return as_scan_partition_execute_async(se, pt, err);
 }
@@ -1408,6 +1433,8 @@ aerospike_scan_background(
 	uint64_t* scan_id
 	)
 {
+	as_metrics_add_api_background(as);
+
 	as_policy_scan merged;
 	policy = as_policy_scan_merge(as, policy, &merged);
 
@@ -1451,8 +1478,12 @@ aerospike_scan_info(
 	return status;
 }
 
+// *_internal and *_async_internal do not increment feature.api. The public
+// functions do: blocking for sync, deferred for async. aerospike_query_foreach()
+// and aerospike_query_async() call these after converting the caller's as_query
+// into an as_scan. That public query call already incremented feature.api.
 as_status
-aerospike_scan_foreach(
+aerospike_scan_foreach_internal(
 	aerospike* as, as_error* err, const as_policy_scan* policy, as_scan* scan,
 	aerospike_scan_foreach_callback callback, void* udata
 	)
@@ -1470,7 +1501,7 @@ aerospike_scan_foreach(
 
 	as_partition_tracker pt;
 	status = as_partition_tracker_init_nodes(&pt, cluster, &policy->base, policy->max_records,
-		policy->replica, &scan->parts_all, scan->paginate, n_nodes, err);
+		policy->replica, &scan->parts_all, scan->paginate, n_nodes, true, err);
 
 	if (status != AEROSPIKE_OK) {
 		return status;
@@ -1486,11 +1517,23 @@ aerospike_scan_foreach(
 }
 
 as_status
+aerospike_scan_foreach(
+	aerospike* as, as_error* err, const as_policy_scan* policy, as_scan* scan,
+	aerospike_scan_foreach_callback callback, void* udata
+	)
+{
+	as_metrics_add_api_blocking(as);
+	return aerospike_scan_foreach_internal(as, err, policy, scan, callback, udata);
+}
+
+as_status
 aerospike_scan_node(
 	aerospike* as, as_error* err, const as_policy_scan* policy, as_scan* scan,
 	const char* node_name, aerospike_scan_foreach_callback callback, void* udata
 	)
 {
+	as_metrics_add_api_blocking(as);
+
 	as_policy_scan merged;
 	policy = as_policy_scan_merge(as, policy, &merged);
 
@@ -1535,6 +1578,8 @@ aerospike_scan_partitions(
 	as_partition_filter* pf, aerospike_scan_foreach_callback callback, void* udata
 	)
 {
+	as_metrics_add_api_blocking(as);
+
 	as_cluster* cluster = as->cluster;
 
 	as_policy_scan merged;
@@ -1553,7 +1598,7 @@ aerospike_scan_partitions(
 
 	as_partition_tracker pt;
 	status = as_partition_tracker_init_filter(&pt, cluster, &policy->base, policy->max_records,
-		policy->replica, &scan->parts_all, scan->paginate, n_nodes, pf, err);
+		policy->replica, &scan->parts_all, scan->paginate, n_nodes, pf, true, err);
 
 	if (status != AEROSPIKE_OK) {
 		return status;
@@ -1568,8 +1613,9 @@ aerospike_scan_partitions(
 	return status;
 }
 
+// Skips feature.api. See aerospike_scan_foreach_internal().
 as_status
-aerospike_scan_async(
+aerospike_scan_async_internal(
 	aerospike* as, as_error* err, const as_policy_scan* policy, as_scan* scan,
 	uint64_t* scan_id, as_async_scan_listener listener, void* udata, as_event_loop* event_loop
 	)
@@ -1593,13 +1639,24 @@ aerospike_scan_async(
 
 	as_partition_tracker* pt = cf_malloc(sizeof(as_partition_tracker));
 	status = as_partition_tracker_init_nodes(pt, cluster, &policy->base, policy->max_records,
-		policy->replica, &scan->parts_all, scan->paginate, n_nodes, err);
+		policy->replica, &scan->parts_all, scan->paginate, n_nodes, true, err);
 
 	if (status != AEROSPIKE_OK) {
+		cf_free(pt);
 		return status;
 	}
 
 	return as_scan_partition_async(cluster, err, policy, scan, pt, listener, udata, event_loop);
+}
+
+as_status
+aerospike_scan_async(
+	aerospike* as, as_error* err, const as_policy_scan* policy, as_scan* scan,
+	uint64_t* scan_id, as_async_scan_listener listener, void* udata, as_event_loop* event_loop
+	)
+{
+	as_metrics_add_api_deferred(as);
+	return aerospike_scan_async_internal(as, err, policy, scan, scan_id, listener, udata, event_loop);
 }
 
 as_status
@@ -1609,6 +1666,8 @@ aerospike_scan_node_async(
 	as_event_loop* event_loop
 	)
 {
+	as_metrics_add_api_deferred(as);
+
 	as_policy_scan merged;
 	policy = as_policy_scan_merge(as, policy, &merged);
 
@@ -1650,6 +1709,8 @@ aerospike_scan_partitions_async(
 	as_partition_filter* pf, as_async_scan_listener listener, void* udata, as_event_loop* event_loop
 	)
 {
+	as_metrics_add_api_deferred(as);
+
 	as_cluster* cluster = as->cluster;
 
 	as_policy_scan merged;
@@ -1668,7 +1729,7 @@ aerospike_scan_partitions_async(
 
 	as_partition_tracker* pt = cf_malloc(sizeof(as_partition_tracker));
 	status = as_partition_tracker_init_filter(pt, cluster, &policy->base, policy->max_records,
-		policy->replica, &scan->parts_all, scan->paginate, n_nodes, pf, err);
+		policy->replica, &scan->parts_all, scan->paginate, n_nodes, pf, true, err);
 
 	if (status != AEROSPIKE_OK) {
 		cf_free(pt);

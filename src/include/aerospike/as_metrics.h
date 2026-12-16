@@ -1,5 +1,5 @@
 /*
- * Copyright 2008-2025 Aerospike, Inc.
+ * Copyright 2008-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -17,6 +17,7 @@
 #pragma once
 
 #include <aerospike/as_error.h>
+#include <aerospike/as_latency.h>
 #include <aerospike/as_vector.h>
 
 #ifdef __cplusplus
@@ -32,18 +33,34 @@ struct as_cluster_s;
 struct aerospike_s;
 
 /**
- * Callbacks for metrics listener operations.
+ * @deprecated
+ * Callbacks for the four-callback metrics listener. Prefer as_metrics_exporter.
+ * The listener remains until a future major release.
  */
 typedef as_status(*as_metrics_enable_listener)(as_error* err, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_snapshot_listener)(as_error* err, struct as_cluster_s* cluster, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_node_close_listener)(as_error* err, struct as_node_s* node, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_disable_listener)(as_error* err, struct as_cluster_s* cluster, void* udata);
 
 /**
- * Metrics listener callbacks.
+ * @deprecated
+ * Metrics listener callbacks. Prefer registering an as_metrics_exporter.
+ * Retained until a future major release. Exporters do not receive these callbacks.
  */
 typedef struct as_metrics_listeners_s {
 	/**
@@ -80,16 +97,500 @@ typedef struct {
 	char* value;
 } as_metrics_label;
 
+struct as_metrics_exporter_s;
+
+/**
+ * Connection counts copied into a metrics snapshot.
+ * `recovered` and `aborted` are legacy extensions of this client.
+ */
+typedef struct as_metrics_conn_snapshot_s {
+	uint32_t in_use;
+	uint32_t in_pool;
+	uint32_t opened;
+	uint32_t closed;
+	uint32_t recovered;
+	uint32_t aborted;
+} as_metrics_conn_snapshot;
+
+/**
+ * One latency histogram copied into a metrics snapshot.
+ * Bucket totals are cumulative since metrics were enabled.
+ */
+typedef struct as_metrics_latency_snapshot_s {
+	/**
+	 * AS_LATENCY_TYPE_* value.
+	 */
+	uint8_t type;
+
+	uint8_t bucket_count;
+
+	/**
+	 * Heap copy of bucket totals. Owned by the snapshot.
+	 */
+	uint64_t* buckets;
+
+	/**
+	 * Sum of all recorded samples, in the histogram unit. See
+	 * as_metrics_snapshot.latency_unit.
+	 */
+	uint64_t sum;
+} as_metrics_latency_snapshot;
+
+/**
+ * Per-namespace counters and histograms copied into a metrics snapshot.
+ * Present only when operational metrics are enabled.
+ * Each failed attempt of a sampled command increments one of errors,
+ * client_timeouts, server_timeouts, key_busy, record_too_big, or
+ * device_overload, including an attempt that a later retry recovers. These are
+ * not `as_node_stats.error_count`, `timeout_count`, or `key_busy_count`, which
+ * count failed attempts of every command without the split. See as_node_stats.
+ */
+typedef struct as_metrics_namespace_snapshot_s {
+	/**
+	 * Namespace name. Same string as `as_ns_metrics.ns`.
+	 */
+	char* name;
+
+	/**
+	 * Command errors for this namespace since the node was initialized.
+	 * Counted on each failed attempt of a sampled command.
+	 * Remainder after the split counters below. Timeouts, key busy, record too big,
+	 * and device overload are not included.
+	 * Not `as_ns_metrics.error_count`. See as_node_stats.error_count.
+	 */
+	uint64_t errors;
+
+	/**
+	 * Client timeouts (connect, socket, or total) since the node was initialized.
+	 * Counted on each client timeout attempt of a sampled command.
+	 * Not included in errors or server_timeouts.
+	 */
+	uint64_t client_timeouts;
+
+	/**
+	 * Server timeouts since the node was initialized.
+	 * Counted on each server timeout attempt of a sampled command.
+	 * Not included in errors or client_timeouts.
+	 */
+	uint64_t server_timeouts;
+
+	/**
+	 * Key busy errors for this namespace since the node was initialized.
+	 * Counted on each key busy attempt of a sampled command.
+	 * Not included in errors.
+	 * Not `as_ns_metrics.key_busy_count`. See as_node_stats.key_busy_count.
+	 */
+	uint64_t key_busy;
+
+	/**
+	 * Record too big errors since the node was initialized.
+	 * Counted on each record too big attempt of a sampled command.
+	 * Not included in errors.
+	 */
+	uint64_t record_too_big;
+
+	/**
+	 * Device overload errors since the node was initialized.
+	 * Counted on each device overload attempt of a sampled command.
+	 * Not included in errors.
+	 */
+	uint64_t device_overload;
+
+	/**
+	 * Bytes received from the server for this namespace by sampled commands.
+	 * Added only when the RPC or batch sub-batch succeeds. A failed attempt adds
+	 * no bytes. A query or scan adds its bytes once when that node RPC completes.
+	 * Same counter as `as_ns_metrics.bytes_in`.
+	 */
+	uint64_t bytes_in;
+
+	/**
+	 * Bytes sent to the server for this namespace by sampled commands.
+	 * Same rules as bytes_in. Same counter as `as_ns_metrics.bytes_out`.
+	 */
+	uint64_t bytes_out;
+
+	/**
+	 * Namespace latency histograms, one entry per `AS_LATENCY_TYPE_*`.
+	 * Read, write, batch, and query buckets record one sample per successful
+	 * RPC, only when operational metrics are on and the command was sampled.
+	 * A retry is a new RPC, so the sample starts at the attempt that succeeded.
+	 * A batch sub-batch re-sent to its node is one RPC that includes the
+	 * re-sends. latencies[AS_LATENCY_TYPE_CONN] is deprecated and not recorded.
+	 * See AS_LATENCY_TYPE_CONN. Connection-open latency is per node in
+	 * as_metrics_node_snapshot.conn_latency.
+	 * Same rules as as_ns_metrics.latency.
+	 * v3 command latency is `as_metrics_snapshot.command_latencies`.
+	 */
+	as_metrics_latency_snapshot latencies[AS_LATENCY_TYPE_MAX];
+} as_metrics_namespace_snapshot;
+
+/**
+ * Per-node metrics copied into a metrics snapshot.
+ * Sync and async pools are both reported. This client keeps separate async pools.
+ *
+ * `as_node_stats` fields land here as follows:
+ *   node           -> name, address, port
+ *   sync           -> sync
+ *   async          -> async
+ *   error_count, timeout_count, and key_busy_count are not copied here.
+ *   Those as_node_stats totals count failed attempts of every command.
+ *   namespaces[] has the sampled per-attempt split. See as_metrics_namespace_snapshot.
+ *   See as_node_stats.
+ * `as_node_stats.pipeline` has no snapshot field.
+ */
+typedef struct as_metrics_node_snapshot_s {
+	/**
+	 * Node name. Replaces the live `as_node*` in `as_node_stats.node`.
+	 */
+	char* name;
+
+	/**
+	 * Short node address. Replaces the live `as_node*` in `as_node_stats.node`.
+	 */
+	char* address;
+
+	/**
+	 * Node service port. Replaces the live `as_node*` in `as_node_stats.node`.
+	 */
+	uint16_t port;
+
+	/**
+	 * Synchronous connection pool. Same series as `as_node_stats.sync`
+	 * and `as_conn_stats`: `in_use`, `in_pool`, `opened`, `closed`,
+	 * `recovered`, and `aborted`.
+	 */
+	as_metrics_conn_snapshot sync;
+
+	/**
+	 * Asynchronous connection pool. Same series as `as_node_stats.async`.
+	 * Legacy extension. This client keeps async pools separate from sync.
+	 */
+	as_metrics_conn_snapshot async;
+
+	/**
+	 * Failed attempts to open a connection, including TLS and auth failures.
+	 * Cumulative and not sampler-gated.
+	 * Operational connection failure counter (CM-8).
+	 * Zero unless operational metrics are enabled.
+	 */
+	uint32_t conn_open_failures;
+
+	/**
+	 * Failed TLS handshakes. Also included in conn_open_failures.
+	 * Cumulative and not sampler-gated.
+	 * Operational connection failure counter (CM-8).
+	 * Zero unless operational metrics are enabled.
+	 */
+	uint32_t conn_tls_handshake_failures;
+
+	/**
+	 * Failed authentications. Also included in conn_open_failures.
+	 * Cumulative and not sampler-gated.
+	 * Operational connection failure counter (CM-8).
+	 * Zero unless operational metrics are enabled.
+	 */
+	uint32_t conn_auth_failures;
+
+	/**
+	 * Per-namespace counters and latency histograms.
+	 * Empty unless operational metrics are enabled.
+	 * See `as_metrics_namespace_snapshot`.
+	 */
+	as_metrics_namespace_snapshot* namespaces;
+
+	/**
+	 * Number of `namespaces` entries.
+	 */
+	uint32_t namespace_count;
+
+	/**
+	 * Successful connection-open latency for this node.
+	 * Recorded when operational metrics are enabled. Not sampler-gated.
+	 * The type is AS_LATENCY_TYPE_CONN. See as_node.conn_latency.
+	 * The learn-metrics file writes this series as the conn entry of each
+	 * namespace on the node. See as_metrics_file_exporter.
+	 */
+	as_metrics_latency_snapshot conn_latency;
+} as_metrics_node_snapshot;
+
+/**
+ * Event-loop gauges. Legacy extension. Empty when async event loops are not in use.
+ */
+typedef struct as_metrics_event_loop_snapshot_s {
+	int process_size;
+	uint32_t queue_size;
+} as_metrics_event_loop_snapshot;
+
+/**
+ * Point-in-time metrics snapshot passed to each exporter.
+ * Valid only for the duration of the export call. Copy fields that must be retained.
+ * Counters and histogram buckets are cumulative. Gauges are the values at build time.
+ *
+ * Enabling metrics does not turn on usage metrics. Set `as_metrics_policy.usage_enabled`
+ * for that block. See `as_metrics_policy.operational_enabled` for when operational
+ * metrics are on.
+ * The metrics file header uses camelCase field names. See as_metrics_file_exporter
+ * for the fields that the file does not write.
+ *
+ * `as_cluster_stats` fields land here as follows:
+ *   recover_queue_size -> recover_queue_size
+ *   retry_count        -> retry_count
+ *   nodes              -> nodes
+ *   nodes_size         -> nodes_count
+ *   event_loops        -> event_loops
+ *   event_loops_size   -> event_loop_count
+ * `as_cluster_stats.thread_pool_queued_tasks` has no snapshot field.
+ * On each node, `as_node_stats.sync` and `async` are `nodes[i].sync` and
+ * `nodes[i].async`. `as_node_stats.pipeline` has no snapshot field.
+ * `as_node_stats.error_count`, `timeout_count`, and `key_busy_count` are not
+ * these namespace snapshot counters. The node stats count failed attempts of
+ * every command, without the sampler or the split. See as_node_stats.
+ */
+typedef struct as_metrics_snapshot_s {
+	/**
+	 * Local timestamp, "YYYY-MM-DD HH:MM:SS". Same clock as the learn-metrics log.
+	 */
+	char timestamp[128];
+
+	/**
+	 * True when periodic metrics were enabled while this snapshot was built.
+	 */
+	bool metrics_enabled;
+
+	/**
+	 * True when latency, namespace error and byte counters, CPU, and memory
+	 * in this snapshot were collected.
+	 */
+	bool operational_metrics_enabled;
+
+	/**
+	 * True when feature.api usage counters in this snapshot were collected.
+	 * The learn-metrics file does not write them. See as_metrics_file_exporter.
+	 * OpenTelemetry names for those
+	 * fields are aerospike_client_feature_api_blocking,
+	 * aerospike_client_feature_api_deferred, and
+	 * aerospike_client_feature_api_background. Emit those instruments only
+	 * while this is true.
+	 */
+	bool usage_metrics_enabled;
+
+	/**
+	 * Cluster name. Empty string when the cluster has no name.
+	 */
+	char* cluster_name;
+
+	/**
+	 * Client language name, such as "c" or "python".
+	 */
+	char* client_type;
+
+	/**
+	 * Client version string.
+	 */
+	char* client_version;
+
+	/**
+	 * Application identifier. Empty string when unset.
+	 */
+	char* app_id;
+
+	/**
+	 * Static name/value labels from the metrics policy.
+	 */
+	as_metrics_label* labels;
+
+	/**
+	 * Number of `labels` entries.
+	 */
+	uint32_t label_count;
+
+	/**
+	 * Sync sockets currently in timeout recovery.
+	 * Same counter as `as_cluster_stats.recover_queue_size`.
+	 */
+	uint32_t recover_queue_size;
+
+	/**
+	 * Add-node failures in the most recent cluster tend iteration.
+	 */
+	uint32_t invalid_node_count;
+
+	/**
+	 * Pre-node connect failures, including TLS and auth. Cumulative.
+	 * Zero unless operational metrics are enabled.
+	 */
+	uint32_t validation_open_failures;
+
+	/**
+	 * Pre-node TLS handshake failures. Also included in validation_open_failures.
+	 * Cumulative. Zero unless operational metrics are enabled.
+	 */
+	uint32_t validation_tls_handshake_failures;
+
+	/**
+	 * Pre-node authentication failures. Also included in validation_open_failures.
+	 * Cumulative. Zero unless operational metrics are enabled.
+	 */
+	uint32_t validation_auth_failures;
+
+	/**
+	 * Commands that timed out in the delay queue. Cumulative since the cluster started.
+	 */
+	uint64_t delay_queue_timeout_count;
+
+	/**
+	 * Commands issued. Cumulative since the cluster started.
+	 */
+	uint64_t command_count;
+
+	/**
+	 * Command retries since the cluster started. There can be multiple retries
+	 * for one command. Same counter as `as_cluster_stats.retry_count`.
+	 */
+	uint64_t retry_count;
+
+	/**
+	 * feature.api.blocking. Public synchronous API calls. Cumulative.
+	 * Increments only while metrics and usage are enabled.
+	 */
+	uint64_t api_blocking;
+
+	/**
+	 * feature.api.deferred. Public asynchronous API calls. Cumulative.
+	 * Increments only while metrics and usage are enabled.
+	 */
+	uint64_t api_deferred;
+
+	/**
+	 * feature.api.background. Public scan and query background API calls.
+	 * Cumulative. Increments only while metrics and usage are enabled.
+	 */
+	uint64_t api_background;
+
+	/**
+	 * Process CPU percent, written to the learn-metrics log.
+	 * Zero unless operational metrics are enabled.
+	 */
+	uint32_t cpu;
+
+	/**
+	 * Process resident set size in bytes, written to the learn-metrics log.
+	 * This is the memory the process is using. Stored as uint64_t because this
+	 * client is 64-bit only and RSS can exceed 4 GB.
+	 * Zero unless operational metrics are enabled.
+	 */
+	uint64_t mem;
+
+	/**
+	 * Async event-loop gauges. Same series as `as_cluster_stats.event_loops`:
+	 * `process_size` and `queue_size` from `as_event_loop_stats`.
+	 * Empty when async event loops are not in use.
+	 */
+	as_metrics_event_loop_snapshot* event_loops;
+
+	/**
+	 * Number of `event_loops` entries.
+	 * Same value as `as_cluster_stats.event_loops_size`.
+	 */
+	uint32_t event_loop_count;
+
+	/**
+	 * Nodes still in the cluster. Same membership as `as_cluster_stats.nodes`.
+	 * Each entry is an `as_metrics_node_snapshot` built from selected
+	 * `as_node_stats` fields. See that struct for which fields are included.
+	 */
+	as_metrics_node_snapshot** nodes;
+
+	/**
+	 * Number of `nodes` entries.
+	 * Same value as `as_cluster_stats.nodes_size`.
+	 */
+	uint32_t nodes_count;
+
+	/**
+	 * Final samples for nodes that left, one entry per node name. Each exporter
+	 * receives an entry until one of its exports succeeds, so an exporter that
+	 * fails or is suspended still gets the final sample later. An entry is
+	 * removed after every exporter has exported it. On-demand snapshots include
+	 * every entry that is kept and do not remove any. Entries are kept when no
+	 * exporter is installed.
+	 * A node that rejoins before that export leaves this list. Its live entry in
+	 * `nodes` continues the counters and histogram buckets from before it left.
+	 */
+	as_metrics_node_snapshot** nodes_departed;
+
+	/**
+	 * Number of `nodes_departed` entries.
+	 */
+	uint32_t nodes_departed_count;
+
+	/**
+	 * True when `nodes_departed` has reached its cap of 256 entries. Nodes that
+	 * departed after that, before every exporter exported the earlier entries,
+	 * may be missing from the list.
+	 */
+	bool nodes_departed_possibly_truncated;
+
+	/**
+	 * Bucket unit for the latency histograms in this snapshot.
+	 */
+	as_metrics_latency_unit latency_unit;
+
+	/**
+	 * Number of elapsed time range buckets in each latency histogram.
+	 */
+	uint8_t latency_columns;
+
+	/**
+	 * Power of 2 multiple between latency histogram buckets, starting at bucket 3.
+	 */
+	uint8_t latency_shift;
+
+	/**
+	 * v3 command latency, one entry per `AS_LATENCY_TYPE_*`.
+	 * One sample per successful sampled user call for total elapsed time
+	 * including retries. A batch, scan, or query records one sample that covers
+	 * all of its nodes. A failed call records no sample. A retry can move the
+	 * command to another node, so this series is cluster-wide. Recorded while
+	 * operational metrics are enabled.
+	 * An on-demand snapshot after disable still returns the last values.
+	 * The learn-metrics file does not write this series.
+	 */
+	as_metrics_latency_snapshot command_latencies[AS_LATENCY_TYPE_MAX];
+} as_metrics_snapshot;
+
+/**
+ * Export one snapshot. The snapshot is valid only for this call.
+ * Return AEROSPIKE_OK on success. The client isolates a failure to this exporter.
+ */
+typedef as_status (*as_metrics_export_fn)(
+	struct as_metrics_exporter_s* exporter, as_error* err, const as_metrics_snapshot* snapshot);
+
+/**
+ * Exporter base. Embed this as the first field of a concrete exporter so the
+ * pointer can be cast to as_metrics_exporter*. The exporter owns its init and cleanup.
+ * The application destroys exporters it registers. The client does not.
+ */
+typedef struct as_metrics_exporter_s {
+	as_metrics_export_fn export_fn;
+} as_metrics_exporter;
+
+/**
+ * @private
+ * Windows CPU sampling state. Opaque outside the metrics implementation.
+ */
+typedef struct as_metrics_cpu_state_s as_metrics_cpu_state;
+
 /**
  * Client periodic metrics configuration.
  */
 typedef struct as_metrics_policy_s {
 	/**
-	 * Listeners that handles metrics notification events. The default listener implementation
-	 * writes the metrics snapshot to a file which will later be read and forwarded to
-	 * OpenTelemetry by a separate offline application.
-	 *
-	 * The listener could be overridden to send the metrics snapshot directly to OpenTelemetry.
+	 * @deprecated
+	 * Four-callback listener. Prefer exporters. When listeners are set, a non-empty
+	 * report_dir does not also install the file exporter (existing listener behavior).
+	 * Retained until a future major release.
 	 */
 	as_metrics_listeners metrics_listeners;
 
@@ -102,7 +603,21 @@ typedef struct as_metrics_policy_s {
 	as_vector* labels;
 
 	/**
-	 * Directory path to write metrics log files for listeners that write logs.
+	 * Directory path for the built-in learn-metrics file exporter.
+	 *
+	 * Dynamic configuration keys metrics.exporter and metrics.report_dir override
+	 * this policy field. The file exporter is not installed when deprecated
+	 * listeners are set. Otherwise:
+	 * - metrics.report_dir set: replaces report_dir. An empty value installs no
+	 *   file exporter.
+	 * - metrics.exporter file with no metrics.report_dir: installs the file
+	 *   exporter. An empty report_dir uses ".".
+	 * - metrics.exporter none or custom: does not install the file exporter.
+	 * - No metrics.exporter key: installs the file exporter when report_dir is not
+	 *   empty and no exporters were added. Added exporters are called instead.
+	 *
+	 * Collection can still run with no exporter.
+	 * See as_metrics_file_exporter_create().
 	 *
 	 * Default: . (current directory)
 	 */
@@ -121,13 +636,27 @@ typedef struct as_metrics_policy_s {
 	uint64_t report_size_limit;
 
 	/**
-	 * Number of cluster tend iterations between metrics notification events. One tend iteration
-	 * is defined as as_config.tender_interval (default 1 second) plus the time to tend all
-	 * nodes.
+	 * @deprecated
+	 * How often the metrics thread exports, measured in cluster tend intervals.
+	 * The thread sleeps interval * as_config.tender_interval milliseconds.
+	 * Prefer export_interval. Used only when export_interval is empty.
 	 *
 	 * Default: 30
 	 */
 	uint32_t interval;
+
+	/**
+	 * How often the metrics thread exports, as a magnitude and unit in one string.
+	 * Examples: "30s", "1500ms", "30m", "1h". A bare number is seconds.
+	 * The metrics thread sleeps that duration. It does not run on the tend thread.
+	 *
+	 * An empty string uses the deprecated interval field. When set, this overrides
+	 * interval. Dynamic configuration metrics.export_interval is copied here,
+	 * including an empty string.
+	 *
+	 * Default: ""
+	 */
+	char export_interval[32];
 
 	/**
 	 * Number of elapsed time range buckets in latency histograms.
@@ -153,17 +682,97 @@ typedef struct as_metrics_policy_s {
 	uint8_t latency_shift;
 
 	/**
+	 * Bucket unit for latency histograms.
+	 *
+	 * Default: AS_METRICS_LATENCY_MILLISECONDS
+	 */
+	as_metrics_latency_unit latency_unit;
+
+	/**
+	 * Record command-path operational metrics (latency, namespace errors and bytes,
+	 * cpu, memory) on the metrics snapshot. When false, commands are not timed.
+	 * Tier 0 pool gauges are collected whenever metrics are enabled.
+	 *
+	 * Dynamic configuration extended.operational.enabled always overrides this
+	 * flag. Otherwise:
+	 * - The legacy metrics.enable key turns it on.
+	 * - metrics.enabled leaves this flag as set.
+	 * - When dynamic configuration does not enable metrics, aerospike_enable_metrics()
+	 *   turns it on if the built-in learn-metrics file exporter or deprecated
+	 *   listeners are used, and leaves it as set for added exporters or an empty
+	 *   report_dir.
+	 *
+	 * Default: false
+	 */
+	bool operational_enabled;
+
+	/**
+	 * Record client-wide feature usage counters. Off until explicitly enabled.
+	 * When true, public API calls increment feature.api.blocking, deferred,
+	 * and background. Other feature.* names are not recorded.
+	 *
+	 * Default: false
+	 */
+	bool usage_enabled;
+
+	/**
+	 * Operational command-path sampler modulus. A command is recorded when
+	 * operational metrics are enabled, threshold > 0, and (draw % range) < threshold.
+	 * Must be >= 1.
+	 *
+	 * Default: 1
+	 */
+	uint32_t sampler_range;
+
+	/**
+	 * Operational command-path sampler threshold, from 0 through sampler_range.
+	 * 0 records nothing. range 1 and threshold 1 record every command.
+	 * range 10 and threshold 1 record about 10 percent.
+	 *
+	 * Default: 1
+	 */
+	uint32_t sampler_threshold;
+
+	/**
 	 * @private
 	 * Should metrics be started as part of dynamic configuration. If aerospike_enable_metrics()
 	 * is called, metrics will automaticallly be enabled and this field is ignored.
 	 * For internal use only.
 	 */
 	bool enable;
+
+	/**
+	 * @private
+	 * Dynamic configuration metrics.exporter. Application code does not set this.
+	 * It is used only when the dynamic configuration bitmap marks that key as set.
+	 */
+	uint8_t metrics_exporter;
+
+	/**
+	 * Exporters appended with as_metrics_policy_add_exporter(). The application
+	 * owns these exporters.
+	 *
+	 * They are called when dynamic configuration metrics.exporter is custom, and
+	 * when that key is not set. file uses the built-in writer instead. none does
+	 * not call them.
+	 *
+	 * Default: NULL
+	 */
+	as_vector* exporters;
 } as_metrics_policy;
 
 //---------------------------------
 // Functions
 //---------------------------------
+
+/**
+ * Set the operational sampler to approximately probability.
+ * range becomes 1000000 and threshold becomes round(probability * 1000000).
+ * probability must be from 0 through 1. An invalid value, including NaN,
+ * returns AEROSPIKE_ERR_PARAM and leaves the policy unchanged.
+ */
+AS_EXTERN as_status
+as_metrics_policy_set_sampler_probability(as_error* err, as_metrics_policy* policy, double probability);
 
 /**
  * Initalize metrics policy.
@@ -225,7 +834,23 @@ as_metrics_policy_set_report_dir(as_metrics_policy* policy, const char* report_d
 }
 
 /**
- * Set metrics listeners.
+ * Append an exporter. The application owns `exporter` and destroys it after
+ * metrics are disabled. The snapshot passed to export_fn is valid only for that call.
+ */
+static inline void
+as_metrics_policy_add_exporter(as_metrics_policy* policy, as_metrics_exporter* exporter)
+{
+	if (!policy->exporters) {
+		policy->exporters = as_vector_create(sizeof(as_metrics_exporter*), 2);
+	}
+
+	as_vector_append(policy->exporters, &exporter);
+}
+
+/**
+ * @deprecated
+ * Set the four-callback metrics listener. Prefer as_metrics_policy_add_exporter().
+ * Retained until a future major release.
  */
 static inline void
 as_metrics_policy_set_listeners(
@@ -251,10 +876,135 @@ AS_EXTERN void
 as_metrics_labels_destroy(as_vector* labels);
 
 /**
- * Enable extended periodic cluster and node latency metrics.
+ * @private
+ * Create Windows CPU sampling state. Returns NULL on other platforms, which
+ * read CPU and memory without keeping samples between snapshots.
+ */
+AS_EXTERN as_metrics_cpu_state*
+as_metrics_cpu_state_create(void);
+
+/**
+ * @private
+ * Destroy CPU sampling state.
+ */
+AS_EXTERN void
+as_metrics_cpu_state_destroy(as_metrics_cpu_state* state);
+
+/**
+ * @private
+ * Copy current cluster metrics into a snapshot. Does not include nodes_departed;
+ * the caller attaches those. `labels` may be NULL. `cpu` may be NULL except on
+ * Windows, where it holds the previous sample. CPU, memory, and namespace
+ * histograms are copied only when operational metrics are enabled.
+ */
+AS_EXTERN as_status
+as_metrics_snapshot_create(
+	as_error* err, struct as_cluster_s* cluster, as_vector* labels, as_metrics_cpu_state* cpu,
+	as_metrics_snapshot** snapshot
+	);
+
+/**
+ * @private
+ * Learn-metrics file snapshot. Same fields as as_metrics_snapshot_create().
+ * Histograms are copied only when operational metrics are enabled.
+ * operational_metrics_enabled still follows the policy.
+ */
+as_status
+as_metrics_snapshot_create_file(
+	as_error* err, struct as_cluster_s* cluster, as_vector* labels, as_metrics_cpu_state* cpu,
+	as_metrics_snapshot** snapshot
+	);
+
+/**
+ * @private
+ * Release a snapshot and every heap field it owns, including nodes_departed.
+ */
+AS_EXTERN void
+as_metrics_snapshot_destroy(as_metrics_snapshot* snapshot);
+
+/**
+ * @private
+ * Copy one node's metrics. Used for the cluster snapshot, nodes_departed, and
+ * the learn-metrics file writer's deprecated node-close listener.
+ * Namespace counters and latency buckets are copied only when operational metrics
+ * are enabled. See as_metrics_namespace_snapshot.latencies.
+ * conn_latency is copied when operational metrics are enabled.
+ * See as_metrics_node_snapshot.conn_latency.
+ */
+AS_EXTERN void
+as_metrics_node_snapshot_create(struct as_node_s* node, as_metrics_node_snapshot** snapshot);
+
+/**
+ * @private
+ * Write the local time as "YYYY-MM-DD HH:MM:SS". On failure, writes "0000-00-00 00:00:00".
+ */
+AS_EXTERN void
+as_metrics_timestamp(char* str, size_t str_size);
+
+/**
+ * @private
+ * Release a node snapshot.
+ */
+AS_EXTERN void
+as_metrics_node_snapshot_destroy(as_metrics_node_snapshot* snapshot);
+
+/**
+ * @private
+ * Install exporters, keep deprecated listeners, and start the metrics thread.
+ * Called with cluster->metrics_lock held.
+ */
+AS_EXTERN as_status
+as_metrics_runtime_enable(as_error* err, struct as_cluster_s* cluster, const as_metrics_policy* policy);
+
+/**
+ * @private
+ * Stop the metrics thread, push a final snapshot, and release client-owned exporters.
+ * Called with cluster->metrics_lock held. May drop and reacquire that lock to join the thread.
+ */
+AS_EXTERN as_status
+as_metrics_runtime_disable(as_error* err, struct as_cluster_s* cluster);
+
+/**
+ * @private
+ * Record a departing node for the next snapshot and invoke the deprecated node-close listener.
+ * Called with cluster->metrics_lock held.
+ */
+AS_EXTERN as_status
+as_metrics_runtime_node_close(as_error* err, struct as_cluster_s* cluster, struct as_node_s* node);
+
+/**
+ * @private
+ * Release departed-node samples. Called from cluster destroy after metrics disable.
+ */
+void
+as_metrics_departed_destroy(struct as_cluster_s* cluster);
+
+/**
+ * @private
+ * Move a rejoined node's nodes_departed entry to as_node.metrics_prior. Does nothing if the
+ * node has no entry.
+ * Caller holds as_cluster.metrics_lock.
+ */
+AS_EXTERN void
+as_metrics_departed_move_to_prior(struct as_cluster_s* cluster, struct as_node_s* node);
+
+/**
+ * Enable periodic metrics collection and the export timer.
+ * Operational metrics are on with the learn-metrics file exporter or deprecated
+ * listeners, and otherwise follow the policy. See as_metrics_policy.operational_enabled.
+ * Usage metrics stay off unless the policy enables them.
  */
 AS_EXTERN as_status
 aerospike_enable_metrics(struct aerospike_s* as, as_error* err, const as_metrics_policy* policy);
+
+/**
+ * On-demand metrics snapshot. Independent of the export timer and available when
+ * periodic export is off. Gauges are current; counters stay at their last values.
+ * nodes_departed is included and is not cleared by this call.
+ * The caller frees the snapshot with as_metrics_snapshot_destroy().
+ */
+AS_EXTERN as_status
+aerospike_get_metrics_snapshot(struct aerospike_s* as, as_error* err, as_metrics_snapshot** snapshot);
 
 /**
  * Disable extended periodic cluster and node latency metrics.

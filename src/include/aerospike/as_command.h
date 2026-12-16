@@ -56,6 +56,7 @@ extern "C" {
 #define AS_FIELD_PID_ARRAY 11
 #define AS_FIELD_DIGEST_ARRAY 12
 #define AS_FIELD_MAX_RECORDS 13
+#define AS_FIELD_LUT 14
 #define AS_FIELD_BVAL_ARRAY 15
 #define AS_FIELD_INDEX_NAME 21
 #define AS_FIELD_INDEX_RANGE 22
@@ -70,6 +71,8 @@ extern "C" {
 #define AS_FIELD_BATCH_INDEX 41
 #define AS_FIELD_FILTER 43
 #define AS_FIELD_ERROR_DETAILS 45
+#define AS_FIELD_ORDER_BY 46
+#define AS_FIELD_TOP_K 47
 
 // Message info1 bits
 #define AS_MSG_INFO1_READ				(1 << 0) // contains a read operation
@@ -171,6 +174,49 @@ local_free(void* memory)
  */
 #define as_command_buffer_free(_buf, _sz) if (_sz > AS_STACK_BUF_SIZE) {local_free(_buf);}
 
+/**
+ * @private
+ * Bin and operation counts at or above this are kept on the heap. A command can have up to 65,535
+ * operations, and stacks can be small: 2 MB for python.exe's main thread on Windows and 512 KB for
+ * secondary threads on macOS.
+ *
+ * Below 1,000, a command's bins (56 bytes each) and operation buffers (16 bytes each) take at most
+ * about 70 KB of stack, which leaves most of a 512 KB stack for the caller. Commands this small
+ * are the common case, and they avoid a heap allocation per record.
+ */
+#define AS_STACK_BINS_MAX 1000
+
+/**
+ * @private
+ * Initialize a record for _nbins bins, on the stack or heap depending on the count.
+ * Release it with as_record_destroy().
+ */
+#define as_record_init_auto(_rec, _nbins) \
+	do {\
+		if ((_nbins) < AS_STACK_BINS_MAX) {\
+			as_record_inita(_rec, _nbins);\
+		}\
+		else {\
+			as_record_init(_rec, _nbins);\
+		}\
+	} while (0)
+
+/**
+ * @private
+ * Initialize a queue for _capacity items of _item_size bytes, on the stack or heap depending on
+ * the capacity. Release it with as_queue_destroy(), or as_buffers_destroy() for a queue of
+ * as_buffer.
+ */
+#define as_queue_init_auto(_queue, _item_size, _capacity) \
+	do {\
+		if ((_capacity) < AS_STACK_BINS_MAX) {\
+			as_queue_inita(_queue, _item_size, _capacity);\
+		}\
+		else {\
+			as_queue_init(_queue, _item_size, _capacity);\
+		}\
+	} while (0)
+
 //---------------------------------
 // Types
 //---------------------------------
@@ -209,6 +255,14 @@ typedef struct as_command_s {
 	size_t buf_size;
 	uint32_t partition_id;
 	as_policy_replica replica;
+	// Monotonic nanoseconds from cf_getns() at the start of this command.
+	// 0 when the v3 command latency sample is not taken.
+	// Elapsed time is cf_getns() minus this value and includes retries.
+	// A successful command records that elapsed time as v3 command latency
+	// when metrics_whole_call is true.
+	// Namespace latency starts here only for a batch sub-batch.
+	// See as_node_rpc_latency_begin().
+	uint64_t command_begin;
 	uint64_t deadline_ms;
 	uint32_t socket_timeout;
 	uint32_t total_timeout;
@@ -220,6 +274,19 @@ typedef struct as_command_s {
 	uint8_t replica_index;
 	uint8_t replica_index_sc; // Used in batch only.
 	as_latency_type latency_type;
+	// Stored operational sampler decision. Reused for retries of this command
+	// and for every node command of one user batch.
+	// False when operational metrics are off, or when the sampler skips this call.
+	// Gates the cluster command_count, the retry counter, v3 command latency, and
+	// per-namespace histograms, bytes, and error counts. Namespace error counters
+	// are recorded on each failed attempt. See as_node_add_attempt_failure().
+	// See as_cluster_sample_operational() and as_command_execute_key().
+	bool metrics_sample_decision;
+	// True when this command is the whole user call, so its success records v3
+	// command latency. False for batch, scan, and query node commands and
+	// single-key batch fallbacks. Their user call records it once instead.
+	// See as_cluster_add_call_latency().
+	bool metrics_whole_call;
 } as_command;
 
 /**
@@ -654,11 +721,25 @@ as_command_start_timer(as_command* cmd)
 /**
  * @private
  * Write buffer and send command to the server.
+ * See as_command_execute_key() for batch_sampled.
  */
 as_status
 as_command_send(
-	as_command* cmd, as_error* err, uint32_t comp_threshold, as_write_fn write_fn, void* udata
+	as_command* cmd, as_error* err, uint32_t comp_threshold, as_write_fn write_fn, void* udata,
+	const bool* batch_sampled
 	);
+
+/**
+ * @private
+ * Send command to the server.
+ * When inherit_sample is false, this command draws the sampler and increments
+ * command_count when sampled, the same as as_command_execute(). When
+ * inherit_sample is true, metrics_sampled is the user-call decision, and this
+ * command does not draw again, increment command_count, or record v3 command
+ * latency. See as_command.metrics_whole_call.
+ */
+as_status
+as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, bool metrics_sampled);
 
 /**
  * @private
@@ -666,6 +747,20 @@ as_command_send(
  */
 as_status
 as_command_execute(as_command* cmd, as_error* err);
+
+/**
+ * @private
+ * Send a single-key command to the server.
+ * batch_sampled is NULL when this command is its own user call, which draws the
+ * sampler like as_command_execute(). Otherwise, this command is a single-key
+ * batch fallback and batch_sampled points to the user-batch sampler decision.
+ * The fallback reuses that decision, records batch latency, and does not
+ * increment command_count again. The decision travels with this command, so
+ * other commands created on the same thread are not affected.
+ * Async key commands follow the same rule. See as_event_command_sample_key().
+ */
+as_status
+as_command_execute_key(as_command* cmd, as_error* err, const bool* batch_sampled);
 
 /**
  * @private
@@ -784,6 +879,17 @@ as_command_ignore_bins(uint8_t* p, uint32_t n_bins);
  */
 uint8_t*
 as_command_parse_key(uint8_t* p, uint32_t n_fields, as_key* key, uint64_t* bval);
+
+/**
+ * @private
+ * Return actual_bytes * row_bytes_through / row_bytes_total, rounded down, without overflow.
+ * See as_batch_ns_bytes_record() in aerospike_batch.c for what it is used for. Exported for the
+ * Windows test link.
+ */
+AS_EXTERN uint64_t
+as_batch_ns_bytes_prorate(
+	uint64_t actual_bytes, uint64_t row_bytes_through, uint64_t row_bytes_total
+	);
 
 /**
  * @private

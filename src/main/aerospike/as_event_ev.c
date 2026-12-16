@@ -307,11 +307,8 @@ as_ev_read(as_event_command* cmd)
 				return AS_EVENT_TLS_NEED_WRITE;
 			}
 			else if (rv < -2) {
-				if (! as_event_socket_retry(cmd)) {
-					as_error err;
-					as_socket_error(cmd->conn->socket.fd, cmd->node, &err, AEROSPIKE_ERR_TLS_ERROR, "TLS read failed", rv);
-					as_event_socket_error(cmd, &err);
-				}
+				as_event_tls_read_failed(cmd, AEROSPIKE_ERR_TLS_ERROR, "TLS read failed", rv,
+					cmd->conn->socket.fd);
 				return AS_EVENT_READ_ERROR;
 			}
 			// as_tls_read_once doesn't return 0
@@ -604,10 +601,19 @@ as_ev_tls_connect(as_event_command* cmd, as_event_connection* conn)
 	int rv = as_tls_connect_once(&conn->socket);
 
 	if (rv < -2) {
+		// Read before the retry, which closes the socket. The name is the node's.
+		const char* rejected = as_tls_rejected_name(conn->socket.ssl);
+
 		if (! as_event_socket_retry(cmd)) {
 			// Failed, error has been logged.
 			as_error err;
-			as_error_set_message(&err, AEROSPIKE_ERR_TLS_ERROR, "TLS connection failed");
+
+			if (rejected) {
+				as_error_update(&err, AEROSPIKE_ERR_TLS_ERROR, "Invalid TLS name: %s", rejected);
+			}
+			else {
+				as_error_set_message(&err, AEROSPIKE_ERR_TLS_ERROR, "TLS connection failed");
+			}
 			as_event_socket_error(cmd, &err);
 		}
 		return false;
@@ -784,12 +790,13 @@ as_ev_watcher_init(as_event_command* cmd, as_socket* sock)
 }
 
 static int
-as_ev_try_connections(int fd, as_address* addresses, socklen_t size, int i, int max)
+as_ev_try_connections(as_node* node, int fd, as_address* addresses, socklen_t size, int i, int max)
 {
 	while (i < max) {
 		if (as_socket_connect_fd(fd, (struct sockaddr*)&addresses[i].addr, size)) {
 			return i;
 		}
+		as_node_add_conn_open_failure(node);
 		i++;
 	}
 	return -1;
@@ -803,16 +810,19 @@ as_ev_try_family_connections(as_event_command* cmd, int family, int begin, int e
 	int rv = as_socket_create_fd(family, &fd);
 
 	if (rv < 0) {
+		as_node_add_conn_open_failure(cmd->node);
 		return rv;
 	}
 
 	if (cmd->pipe_listener && ! as_pipe_modify_fd(fd)) {
+		as_node_add_conn_open_failure(cmd->node);
 		return -1000;
 	}
 
 	as_tls_context* ctx = as_socket_get_tls_context(cmd->cluster->tls_ctx);
 
 	if (! as_socket_wrap(sock, family, fd, ctx, cmd->node->tls_name)) {
+		as_node_add_conn_open_failure(cmd->node);
 		return -1001;
 	}
 
@@ -825,17 +835,18 @@ as_ev_try_family_connections(as_event_command* cmd, int family, int begin, int e
 		if (as_socket_connect_fd(fd, (struct sockaddr*)&primary->addr, size)) {
 			return index;
 		}
+		as_node_add_conn_open_failure(cmd->node);
 		
 		// Start from current index + 1 to end.
-		rv = as_ev_try_connections(fd, addresses, size, index + 1, end);
+		rv = as_ev_try_connections(cmd->node, fd, addresses, size, index + 1, end);
 		
 		if (rv < 0) {
 			// Start from begin to index.
-			rv = as_ev_try_connections(fd, addresses, size, begin, index);
+			rv = as_ev_try_connections(cmd->node, fd, addresses, size, begin, index);
 		}
 	}
 	else {
-		rv = as_ev_try_connections(fd, addresses, size, begin, end);
+		rv = as_ev_try_connections(cmd->node, fd, addresses, size, begin, end);
 	}
 	
 	if (rv < 0) {
@@ -853,6 +864,7 @@ as_ev_connect_error(as_event_command* cmd, as_address* primary, int rv)
 	cf_free(cmd->conn);
 	as_event_decr_conn(cmd);
 	cmd->event_loop->errors++;
+	as_event_add_attempt_failure(cmd, AEROSPIKE_ERR_ASYNC_CONNECTION, false);
 
 	if (as_event_command_retry(cmd, false)) {
 		return;

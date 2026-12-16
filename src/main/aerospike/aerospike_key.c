@@ -27,6 +27,7 @@
 #include <aerospike/as_key.h>
 #include <aerospike/as_list.h>
 #include <aerospike/as_log.h>
+#include <aerospike/as_metrics_internal.h>
 #include <aerospike/as_msgpack.h>
 #include <aerospike/as_operations.h>
 #include <aerospike/as_partition.h>
@@ -142,7 +143,6 @@ as_command_init_read(
 	cmd->buf_size = size;
 	cmd->partition_id = pi->partition_id;
 	cmd->latency_type = AS_LATENCY_TYPE_READ;
-	as_cluster_add_command_count(cluster);
 
 	if (pi->sc_mode) {
 		switch (read_mode_sc) {
@@ -175,7 +175,7 @@ static inline as_status
 as_command_execute_read(
 	as_cluster* cluster, as_error* err, const as_policy_base* policy, as_policy_replica replica,
 	as_policy_read_mode_sc read_mode_sc, const as_key* key, uint8_t* buf, size_t size,
-	as_partition_info* pi, const as_parse_results_fn fn, void* udata
+	as_partition_info* pi, const as_parse_results_fn fn, void* udata, const bool* batch_sampled
 	)
 {
 	as_command cmd;
@@ -184,7 +184,7 @@ as_command_execute_read(
 
 	cmd.buf = buf;
 	as_command_start_timer(&cmd);
-	return as_command_execute(&cmd, err);
+	return as_command_execute_key(&cmd, err, batch_sampled);
 }
 
 static inline void
@@ -208,7 +208,6 @@ as_command_init_write(
 	cmd->replica_size = pi->replica_size;
 	cmd->replica_index = as_replica_index_init_write(cluster, cmd->replica);
 	cmd->latency_type = AS_LATENCY_TYPE_WRITE;
-	as_cluster_add_command_count(cluster);
 }
 
 static inline void
@@ -450,9 +449,18 @@ as_policy_read_merge(aerospike* as, const as_policy_read* src, as_policy_read* m
 	}
 }
 
+// *_internal and *_async_internal do not increment feature.api. The public
+// functions do: blocking for sync, deferred for async. Batch single-record
+// fallbacks and the transaction monitor call these helpers so a batch or
+// transaction is counted once, not once per key. The Node.js client does not
+// call the key helpers. It uses the public async key functions, which already
+// increment deferred.
+// batch_sampled is NULL except for a single-key batch fallback.
+// See as_command_execute_key().
 as_status
-aerospike_key_get(
-	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key, as_record** rec
+aerospike_key_get_internal(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key, as_record** rec,
+	const bool* batch_sampled
 	)
 {
 	as_policy_read merged;
@@ -486,17 +494,27 @@ aerospike_key_get(
 	data.deserialize = policy->deserialize;
 
 	status = as_command_execute_read(cluster, err, &policy->base, policy->replica,
-				policy->read_mode_sc, key, buf, size, &pi, as_command_parse_result, &data);
+				policy->read_mode_sc, key, buf, size, &pi, as_command_parse_result, &data, batch_sampled);
 
 	as_command_buffer_free(buf, size);
 	return status;
 }
 
 as_status
-aerospike_key_get_async(
+aerospike_key_get(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key, as_record** rec
+	)
+{
+	as_metrics_add_api_blocking(as);
+	return aerospike_key_get_internal(as, err, policy, key, rec, NULL);
+}
+
+// Skips feature.api. See aerospike_key_get_internal().
+as_status
+aerospike_key_get_async_internal(
 	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key,
 	as_async_record_listener listener, void* udata, as_event_loop* event_loop,
-	as_pipe_listener pipe_listener
+	as_pipe_listener pipe_listener, const bool* batch_sampled
 	)
 {
 	as_policy_read merged;
@@ -521,7 +539,7 @@ aerospike_key_get_async(
 	as_event_command* cmd = as_async_record_command_create(
 		cluster, &policy->base, &pi, ri.replica, ri.replica_index, policy->deserialize,
 		policy->async_heap_rec, ri.flags, listener, udata, event_loop, pipe_listener, size,
-		as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0);
+		as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0, batch_sampled);
 
 	uint32_t timeout = as_command_server_timeout(&policy->base);
 	uint8_t* p = as_command_write_header_read(cmd->buf, &policy->base, policy->read_mode_ap,
@@ -534,6 +552,17 @@ aerospike_key_get_async(
 	return as_event_command_execute(cmd, err);
 }
 
+as_status
+aerospike_key_get_async(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key,
+	as_async_record_listener listener, void* udata, as_event_loop* event_loop,
+	as_pipe_listener pipe_listener
+	)
+{
+	as_metrics_add_api_deferred(as);
+	return aerospike_key_get_async_internal(as, err, policy, key, listener, udata, event_loop, pipe_listener, NULL);
+}
+
 //---------------------------------
 // Read Selected Bins
 //---------------------------------
@@ -544,6 +573,8 @@ aerospike_key_select(
 	const char* bins[], as_record** rec
 	)
 {
+	as_metrics_add_api_blocking(as);
+
 	as_policy_read merged;
 	policy = as_policy_read_merge(as, policy, &merged);
 	
@@ -589,7 +620,7 @@ aerospike_key_select(
 	data.deserialize = policy->deserialize;
 
 	status = as_command_execute_read(cluster, err, &policy->base, policy->replica,
-				policy->read_mode_sc, key, buf, size, &pi, as_command_parse_result, &data);
+				policy->read_mode_sc, key, buf, size, &pi, as_command_parse_result, &data, NULL);
 
 	as_command_buffer_free(buf, size);
 	return status;
@@ -601,6 +632,8 @@ aerospike_key_select_async(
 	as_async_record_listener listener, void* udata, as_event_loop* event_loop, as_pipe_listener pipe_listener
 	)
 {
+	as_metrics_add_api_deferred(as);
+
 	as_policy_read merged;
 	policy = as_policy_read_merge(as, policy, &merged);
 	
@@ -633,7 +666,7 @@ aerospike_key_select_async(
 	as_event_command* cmd = as_async_record_command_create(
 		cluster, &policy->base, &pi, ri.replica, ri.replica_index, policy->deserialize,
 		policy->async_heap_rec, ri.flags, listener, udata, event_loop, pipe_listener, size,
-		as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0);
+		as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0, NULL);
 
 	uint32_t timeout = as_command_server_timeout(&policy->base);
 	uint8_t* p = as_command_write_header_read(cmd->buf, &policy->base, policy->read_mode_ap,
@@ -650,10 +683,11 @@ aerospike_key_select_async(
 	return as_event_command_execute(cmd, err);
 }
 
+// Skips feature.api. See aerospike_key_get_internal().
 as_status
-aerospike_key_select_bins(
+aerospike_key_select_bins_internal(
 	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key,
-	const char* bins[], uint32_t n_bins, as_record** rec
+	const char* bins[], uint32_t n_bins, as_record** rec, const bool* batch_sampled
 	)
 {
 	as_policy_read merged;
@@ -699,17 +733,28 @@ aerospike_key_select_bins(
 	data.deserialize = policy->deserialize;
 
 	status = as_command_execute_read(cluster, err, &policy->base, policy->replica,
-				policy->read_mode_sc, key, buf, size, &pi, as_command_parse_result, &data);
+				policy->read_mode_sc, key, buf, size, &pi, as_command_parse_result, &data, batch_sampled);
 
 	as_command_buffer_free(buf, size);
 	return status;
 }
 
 as_status
-aerospike_key_select_bins_async(
+aerospike_key_select_bins(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key,
+	const char* bins[], uint32_t n_bins, as_record** rec
+	)
+{
+	as_metrics_add_api_blocking(as);
+	return aerospike_key_select_bins_internal(as, err, policy, key, bins, n_bins, rec, NULL);
+}
+
+// Skips feature.api. See aerospike_key_get_internal().
+as_status
+aerospike_key_select_bins_async_internal(
 	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key, const char* bins[],
 	uint32_t n_bins, as_async_record_listener listener, void* udata, as_event_loop* event_loop,
-	as_pipe_listener pipe_listener
+	as_pipe_listener pipe_listener, const bool* batch_sampled
 	)
 {
 	as_policy_read merged;
@@ -742,7 +787,7 @@ aerospike_key_select_bins_async(
 	as_event_command* cmd = as_async_record_command_create(
 		cluster, &policy->base, &pi, ri.replica, ri.replica_index, policy->deserialize,
 		policy->async_heap_rec, ri.flags, listener, udata, event_loop, pipe_listener, size,
-		as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0);
+		as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0, batch_sampled);
 
 	uint32_t timeout = as_command_server_timeout(&policy->base);
 	uint8_t* p = as_command_write_header_read(cmd->buf, &policy->base, policy->read_mode_ap,
@@ -759,13 +804,27 @@ aerospike_key_select_bins_async(
 	return as_event_command_execute(cmd, err);
 }
 
+as_status
+aerospike_key_select_bins_async(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key, const char* bins[],
+	uint32_t n_bins, as_async_record_listener listener, void* udata, as_event_loop* event_loop,
+	as_pipe_listener pipe_listener
+	)
+{
+	as_metrics_add_api_deferred(as);
+	return aerospike_key_select_bins_async_internal(as, err, policy, key, bins, n_bins, listener, udata, event_loop,
+		pipe_listener, NULL);
+}
+
 //---------------------------------
 // Exists
 //---------------------------------
 
+// Skips feature.api. See aerospike_key_get_internal().
 as_status
-aerospike_key_exists(
-	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key, as_record** rec
+aerospike_key_exists_internal(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key, as_record** rec,
+	const bool* batch_sampled
 	)
 {
 	as_policy_read merged;
@@ -794,7 +853,7 @@ aerospike_key_exists(
 	size = as_command_write_end(buf, p);
 
 	status = as_command_execute_read(cluster, err, &policy->base, policy->replica,
-				policy->read_mode_sc, key, buf, size, &pi, as_command_parse_header, rec);
+				policy->read_mode_sc, key, buf, size, &pi, as_command_parse_header, rec, batch_sampled);
 
 	as_command_buffer_free(buf, size);
 
@@ -805,10 +864,20 @@ aerospike_key_exists(
 }
 
 as_status
-aerospike_key_exists_async(
+aerospike_key_exists(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key, as_record** rec
+	)
+{
+	as_metrics_add_api_blocking(as);
+	return aerospike_key_exists_internal(as, err, policy, key, rec, NULL);
+}
+
+// Skips feature.api. See aerospike_key_get_internal().
+as_status
+aerospike_key_exists_async_internal(
 	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key,
 	as_async_record_listener listener, void* udata, as_event_loop* event_loop,
-	as_pipe_listener pipe_listener
+	as_pipe_listener pipe_listener, const bool* batch_sampled
 	)
 {
 	as_policy_read merged;
@@ -833,7 +902,7 @@ aerospike_key_exists_async(
 	as_event_command* cmd = as_async_record_command_create(
 		cluster, &policy->base, &pi, ri.replica, ri.replica_index, false, policy->async_heap_rec,
 		ri.flags, listener, udata, event_loop, pipe_listener, size, as_event_command_parse_result,
-		AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0);
+		AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0, batch_sampled);
 
 	uint8_t* p = as_command_write_header_read_header(cmd->buf, &policy->base, policy->read_mode_ap,
 		policy->read_mode_sc, policy->read_touch_ttl_percent, tdata.n_fields, 0,
@@ -843,6 +912,17 @@ aerospike_key_exists_async(
 	p = as_command_write_filter(&policy->base, filter_size, p);
 	cmd->write_len = (uint32_t)as_command_write_end(cmd->buf, p);
 	return as_event_command_execute(cmd, err);
+}
+
+as_status
+aerospike_key_exists_async(
+	aerospike* as, as_error* err, const as_policy_read* policy, const as_key* key,
+	as_async_record_listener listener, void* udata, as_event_loop* event_loop,
+	as_pipe_listener pipe_listener
+	)
+{
+	as_metrics_add_api_deferred(as);
+	return aerospike_key_exists_async_internal(as, err, policy, key, listener, udata, event_loop, pipe_listener, NULL);
 }
 
 //---------------------------------
@@ -972,6 +1052,8 @@ aerospike_key_put(
 	aerospike* as, as_error* err, const as_policy_write* policy, const as_key* key, as_record* rec
 	)
 {
+	as_metrics_add_api_blocking(as);
+
 	as_policy_write merged;
 	as_policy_key pkey;
 	policy = as_policy_write_merge(as, policy, &merged, &pkey);
@@ -984,7 +1066,7 @@ aerospike_key_put(
 	}
 
 	as_queue buffers;
-	as_queue_inita(&buffers, sizeof(as_buffer), rec->bins.size);
+	as_queue_init_auto(&buffers, sizeof(as_buffer), rec->bins.size);
 
 	as_put put;
 	status = as_put_init(&put, policy, pkey, key, rec, &buffers, err);
@@ -1005,7 +1087,7 @@ aerospike_key_put(
 	as_command_init_write(&cmd, as->cluster, &policy->base, policy->replica, key, put.size, &pi,
 						  as_command_parse_header, NULL);
 
-	status = as_command_send(&cmd, err, compression_threshold, as_put_write, &put);
+	status = as_command_send(&cmd, err, compression_threshold, as_put_write, &put, NULL);
 	return status;
 }
 
@@ -1016,6 +1098,8 @@ aerospike_key_put_async_ex(
 	size_t* length, size_t* comp_length
 	)
 {
+	as_metrics_add_api_deferred(as);
+
 	as_policy_write merged;
 	as_policy_key pkey;
 	policy = as_policy_write_merge(as, policy, &merged, &pkey);
@@ -1028,7 +1112,7 @@ aerospike_key_put_async_ex(
 	}
 
 	as_queue buffers;
-	as_queue_inita(&buffers, sizeof(as_buffer), rec->bins.size);
+	as_queue_init_auto(&buffers, sizeof(as_buffer), rec->bins.size);
 
 	as_put put;
 	status = as_put_init(&put, policy, pkey, key, rec, &buffers, err);
@@ -1049,7 +1133,7 @@ aerospike_key_put_async_ex(
 		// Send uncompressed command.
 		as_event_command* cmd = as_async_write_command_create(
 			as->cluster, &policy->base, &pi, policy->replica, listener, udata, event_loop,
-			pipe_listener, put.size, as_event_command_parse_header, NULL, 0);
+			pipe_listener, put.size, as_event_command_parse_header, NULL, 0, NULL);
 
 		cmd->write_len = (uint32_t)as_put_write(&put, cmd->buf);
 
@@ -1074,7 +1158,7 @@ aerospike_key_put_async_ex(
 		size_t comp_size = as_command_compress_max_size(size);
 		as_event_command* cmd = as_async_write_command_create(
 			as->cluster, &policy->base, &pi, policy->replica, listener, udata, event_loop,
-			pipe_listener, comp_size, as_event_command_parse_header, ubuf, (uint32_t)size);
+			pipe_listener, comp_size, as_event_command_parse_header, ubuf, (uint32_t)size, NULL);
 
 		return as_async_compress_command_execute(as, err, &policy->base, key, cmd, &put.tdata,
 			ubuf, size, comp_size, length, comp_length);
@@ -1143,9 +1227,11 @@ as_policy_remove_merge(
 	return src;
 }
 
+// Skips feature.api. See aerospike_key_get_internal().
 as_status
-aerospike_key_remove(
-	aerospike* as, as_error* err, const as_policy_remove* policy, const as_key* key
+aerospike_key_remove_internal(
+	aerospike* as, as_error* err, const as_policy_remove* policy, const as_key* key,
+	const bool* batch_sampled
 	)
 {
 	as_policy_remove merged;
@@ -1179,17 +1265,27 @@ aerospike_key_remove(
 
 	cmd.buf = buf;
 	as_command_start_timer(&cmd);
-	status = as_command_execute(&cmd, err);
+	status = as_command_execute_key(&cmd, err, batch_sampled);
 
 	as_command_buffer_free(buf, size);
 	return status;
 }
 
 as_status
-aerospike_key_remove_async_ex(
+aerospike_key_remove(
+	aerospike* as, as_error* err, const as_policy_remove* policy, const as_key* key
+	)
+{
+	as_metrics_add_api_blocking(as);
+	return aerospike_key_remove_internal(as, err, policy, key, NULL);
+}
+
+// Skips feature.api. See aerospike_key_get_internal().
+as_status
+aerospike_key_remove_async_ex_internal(
 	aerospike* as, as_error* err, const as_policy_remove* policy, const as_key* key,
 	as_async_write_listener listener, void* udata, as_event_loop* event_loop,
-	as_pipe_listener pipe_listener, size_t* length
+	as_pipe_listener pipe_listener, size_t* length, const bool* batch_sampled
 	)
 {
 	as_policy_remove merged;
@@ -1210,7 +1306,7 @@ aerospike_key_remove_async_ex(
 
 	as_event_command* cmd = as_async_write_command_create(
 		as->cluster, &policy->base, &pi, policy->replica, listener, udata, event_loop,
-		pipe_listener, size, as_event_command_parse_header, NULL, 0);
+		pipe_listener, size, as_event_command_parse_header, NULL, 0, batch_sampled);
 
 	uint8_t* p = as_command_write_header_write(cmd->buf, &policy->base, policy->commit_level,
 		AS_POLICY_EXISTS_IGNORE, policy->gen, policy->generation, 0, tdata.n_fields, 0,
@@ -1225,6 +1321,30 @@ aerospike_key_remove_async_ex(
 	}
 
 	return as_async_command_execute(as, err, &policy->base, key, cmd, &tdata);
+}
+
+as_status
+aerospike_key_remove_async_ex(
+	aerospike* as, as_error* err, const as_policy_remove* policy, const as_key* key,
+	as_async_write_listener listener, void* udata, as_event_loop* event_loop,
+	as_pipe_listener pipe_listener, size_t* length
+	)
+{
+	as_metrics_add_api_deferred(as);
+	return aerospike_key_remove_async_ex_internal(as, err, policy, key, listener, udata, event_loop, pipe_listener, length,
+		NULL);
+}
+
+// Skips feature.api. See aerospike_key_get_internal().
+as_status
+aerospike_key_remove_async_internal(
+	aerospike* as, as_error* err, const as_policy_remove* policy, const as_key* key,
+	as_async_write_listener listener, void* udata, as_event_loop* event_loop,
+	as_pipe_listener pipe_listener, const bool* batch_sampled
+	)
+{
+	return aerospike_key_remove_async_ex_internal(as, err, policy, key, listener, udata, event_loop, pipe_listener, NULL,
+		batch_sampled);
 }
 
 as_status
@@ -1354,10 +1474,20 @@ as_operate_init(
 			case AS_OPERATOR_HLL_READ:
 			case AS_OPERATOR_STRING_READ:
 			case AS_OPERATOR_TO_STRING:
-				// Map operations require respond_all_ops to be true.
+				// These operations require respond_all_ops to be true.
 				respond_all_ops = true;
-				// Fall through to read.
+				oper->read_attr |= AS_MSG_INFO1_READ;
+				break;
+
 			case AS_OPERATOR_CDT_READ:
+				oper->read_attr |= AS_MSG_INFO1_READ;
+				break;
+
+			// Only a plain read with no bin name means "read all bins". ""
+			// is also a valid bin name, and the server ignores the operation
+			// list when GET_ALL is set, so setting it for a CDT, bit, HLL or
+			// expression read on bin "" would return every bin whole instead
+			// of the operation's result. Matches as_batch_attr_read_adjust_ops.
 			case AS_OPERATOR_READ:
 				oper->read_attr |= AS_MSG_INFO1_READ;
 
@@ -1448,10 +1578,11 @@ as_operate_write(void* udata, uint8_t* buf)
 	return as_command_write_end(buf, p);
 }
 
+// Skips feature.api. See aerospike_key_get_internal().
 as_status
-aerospike_key_operate(
+aerospike_key_operate_internal(
 	aerospike* as, as_error* err, const as_policy_operate* policy, const as_key* key,
-	const as_operations* ops, as_record** rec
+	const as_operations* ops, as_record** rec, const bool* batch_sampled
 	)
 {
 	uint32_t n_operations = ops->binops.size;
@@ -1461,7 +1592,7 @@ aerospike_key_operate(
 	}
 
 	as_queue buffers;
-	as_queue_inita(&buffers, sizeof(as_buffer), n_operations);
+	as_queue_init_auto(&buffers, sizeof(as_buffer), n_operations);
 
 	as_policy_operate policy_local;
 	as_operate oper;
@@ -1511,15 +1642,27 @@ aerospike_key_operate(
 
 	uint32_t compression_threshold = policy->base.compress ? AS_COMPRESS_THRESHOLD : 0;
 
-	status = as_command_send(&cmd, err, compression_threshold, as_operate_write, &oper);
+	status = as_command_send(&cmd, err, compression_threshold, as_operate_write, &oper, batch_sampled);
 
 	return status;
 }
 
 as_status
-aerospike_key_operate_async(
+aerospike_key_operate(
+	aerospike* as, as_error* err, const as_policy_operate* policy, const as_key* key,
+	const as_operations* ops, as_record** rec
+	)
+{
+	as_metrics_add_api_blocking(as);
+	return aerospike_key_operate_internal(as, err, policy, key, ops, rec, NULL);
+}
+
+// Skips feature.api. See aerospike_key_get_internal().
+as_status
+aerospike_key_operate_async_internal(
 	aerospike* as, as_error* err, const as_policy_operate* policy, const as_key* key, const as_operations* ops,
-	as_async_record_listener listener, void* udata, as_event_loop* event_loop, as_pipe_listener pipe_listener
+	as_async_record_listener listener, void* udata, as_event_loop* event_loop, as_pipe_listener pipe_listener,
+	const bool* batch_sampled
 	)
 {
 	uint32_t n_operations = ops->binops.size;
@@ -1530,7 +1673,7 @@ aerospike_key_operate_async(
 	}
 	
 	as_queue buffers;
-	as_queue_inita(&buffers, sizeof(as_buffer), n_operations);
+	as_queue_init_auto(&buffers, sizeof(as_buffer), n_operations);
 
 	as_policy_operate policy_local;
 	as_operate oper;
@@ -1563,7 +1706,7 @@ aerospike_key_operate_async(
 			cmd = as_async_record_command_create(
 				as->cluster, &policy->base, &pi, policy->replica, 0, policy->deserialize,
 				policy->async_heap_rec, 0, listener, udata, event_loop, pipe_listener, oper.size,
-				as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_WRITE, NULL, 0);
+				as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_WRITE, NULL, 0, batch_sampled);
 
 			cmd->write_len = (uint32_t)as_operate_write(&oper, cmd->buf);
 
@@ -1582,7 +1725,7 @@ aerospike_key_operate_async(
 			cmd = as_async_record_command_create(
 				as->cluster, &policy->base, &pi, policy->replica, 0, policy->deserialize,
 				policy->async_heap_rec, 0, listener, udata, event_loop, pipe_listener, comp_size,
-				as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_WRITE, ubuf, (uint32_t)size);
+				as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_WRITE, ubuf, (uint32_t)size, batch_sampled);
 
 			return as_async_compress_command_execute(as, err, &policy->base, key, cmd, &oper.tdata,
 				ubuf, size, comp_size, NULL, NULL);
@@ -1598,7 +1741,7 @@ aerospike_key_operate_async(
 			cmd = as_async_record_command_create(
 				as->cluster, &policy->base, &pi, ri.replica, ri.replica_index, policy->deserialize,
 				policy->async_heap_rec, ri.flags, listener, udata, event_loop, pipe_listener,
-				oper.size, as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0);
+				oper.size, as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0, batch_sampled);
 
 			cmd->write_len = (uint32_t)as_operate_write(&oper, cmd->buf);
 		}
@@ -1618,7 +1761,7 @@ aerospike_key_operate_async(
 			cmd = as_async_record_command_create(
 				as->cluster, &policy->base, &pi, ri.replica, ri.replica_index, policy->deserialize,
 				policy->async_heap_rec, ri.flags, listener, udata, event_loop, pipe_listener,
-				comp_size, as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, ubuf, (uint32_t)size);
+				comp_size, as_event_command_parse_result, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, ubuf, (uint32_t)size, batch_sampled);
 
 			// Compress buffer and execute.
 			status = as_command_compress(err, ubuf, size, cmd->buf, &comp_size);
@@ -1634,6 +1777,17 @@ aerospike_key_operate_async(
 		// Call normal execute since readonly commands do not add keys to the transaction monitor.
 		return as_event_command_execute(cmd, err);
 	}
+}
+
+as_status
+aerospike_key_operate_async(
+	aerospike* as, as_error* err, const as_policy_operate* policy, const as_key* key, const as_operations* ops,
+	as_async_record_listener listener, void* udata, as_event_loop* event_loop, as_pipe_listener pipe_listener
+	)
+{
+	as_metrics_add_api_deferred(as);
+	return aerospike_key_operate_async_internal(as, err, policy, key, ops, listener, udata, event_loop, pipe_listener,
+		NULL);
 }
 
 //---------------------------------
@@ -1749,10 +1903,12 @@ as_apply_write(void* udata, uint8_t* buf)
 	return as_command_write_end(buf, p);
 }
 
+// Skips feature.api. See aerospike_key_get_internal().
 as_status
-aerospike_key_apply(
+aerospike_key_apply_internal(
 	aerospike* as, as_error* err, const as_policy_apply* policy, const as_key* key,
-	const char* module, const char* function, as_list* arglist, as_val** result
+	const char* module, const char* function, as_list* arglist, as_val** result,
+	const bool* batch_sampled
 	)
 {
 	as_policy_apply merged;
@@ -1775,7 +1931,7 @@ aerospike_key_apply(
 
 	uint32_t compression_threshold = policy->base.compress ? AS_COMPRESS_THRESHOLD : 0;
 
-	status = as_command_send(&cmd, err, compression_threshold, as_apply_write, &ap);
+	status = as_command_send(&cmd, err, compression_threshold, as_apply_write, &ap, batch_sampled);
 
 	as_buffer_destroy(&ap.args);
 	as_serializer_destroy(&ap.ser);
@@ -1783,11 +1939,22 @@ aerospike_key_apply(
 }
 
 as_status
-aerospike_key_apply_async(
+aerospike_key_apply(
+	aerospike* as, as_error* err, const as_policy_apply* policy, const as_key* key,
+	const char* module, const char* function, as_list* arglist, as_val** result
+	)
+{
+	as_metrics_add_api_blocking(as);
+	return aerospike_key_apply_internal(as, err, policy, key, module, function, arglist, result, NULL);
+}
+
+// Skips feature.api. See aerospike_key_get_internal().
+as_status
+aerospike_key_apply_async_internal(
 	aerospike* as, as_error* err, const as_policy_apply* policy, const as_key* key,
 	const char* module, const char* function, as_list* arglist,
 	as_async_value_listener listener, void* udata, as_event_loop* event_loop,
-	as_pipe_listener pipe_listener
+	as_pipe_listener pipe_listener, const bool* batch_sampled
 	)
 {
 	as_policy_apply merged;
@@ -1808,7 +1975,7 @@ aerospike_key_apply_async(
 		// Send uncompressed command.
 		as_event_command* cmd = as_async_value_command_create(as->cluster, &policy->base, &pi,
 			policy->replica, listener, udata, event_loop, pipe_listener, size,
-			as_event_command_parse_success_failure, NULL, 0);
+			as_event_command_parse_success_failure, NULL, 0, batch_sampled);
 
 		cmd->write_len = (uint32_t)as_apply_write(&ap, cmd->buf);
 
@@ -1832,11 +1999,24 @@ aerospike_key_apply_async(
 
 		as_event_command* cmd = as_async_value_command_create(as->cluster, &policy->base, &pi,
 			policy->replica, listener, udata, event_loop, pipe_listener, comp_size,
-			as_event_command_parse_success_failure, ubuf, (uint32_t)size);
+			as_event_command_parse_success_failure, ubuf, (uint32_t)size, batch_sampled);
 
 		return as_async_compress_command_execute(as, err, &policy->base, key, cmd, &ap.tdata,
 			ubuf, size, comp_size, NULL, NULL);
 	}
+}
+
+as_status
+aerospike_key_apply_async(
+	aerospike* as, as_error* err, const as_policy_apply* policy, const as_key* key,
+	const char* module, const char* function, as_list* arglist,
+	as_async_value_listener listener, void* udata, as_event_loop* event_loop,
+	as_pipe_listener pipe_listener
+	)
+{
+	as_metrics_add_api_deferred(as);
+	return aerospike_key_apply_async_internal(as, err, policy, key, module, function, arglist, listener, udata,
+		event_loop, pipe_listener, NULL);
 }
 
 //---------------------------------
@@ -1903,7 +2083,7 @@ as_txn_monitor_mark_roll_forward(
 	as_command_init_write(&cmd, as->cluster, &policy.base, policy.replica, key, put.size, &pi,
 						  as_txn_monitor_parse_header, NULL);
 
-	status = as_command_send(&cmd, err, 0, as_put_write, &put);
+	status = as_command_send(&cmd, err, 0, as_put_write, &put, NULL);
 
 	as_record_destroy(&rec);
 	return status;
@@ -1972,7 +2152,7 @@ as_txn_monitor_mark_roll_forward_async(
 
 	as_event_command* cmd = as_async_write_command_create(
 		as->cluster, &policy.base, &pi, policy.replica, listener, udata, event_loop,
-		NULL, put.size, as_txn_monitor_parse_header_async, NULL, 0);
+		NULL, put.size, as_txn_monitor_parse_header_async, NULL, 0, NULL);
 
 	cmd->write_len = (uint32_t)as_put_write(&put, cmd->buf);
 
@@ -1998,7 +2178,7 @@ as_txn_monitor_operate(
 	}
 
 	as_queue buffers;
-	as_queue_inita(&buffers, sizeof(as_buffer), n_operations);
+	as_queue_init_auto(&buffers, sizeof(as_buffer), n_operations);
 
 	as_policy_operate policy_local;
 	as_operate oper;
@@ -2020,7 +2200,7 @@ as_txn_monitor_operate(
 
 	uint32_t compression_threshold = policy->base.compress ? AS_COMPRESS_THRESHOLD : 0;
 
-	return as_command_send(&cmd, err, compression_threshold, as_operate_write, &oper);
+	return as_command_send(&cmd, err, compression_threshold, as_operate_write, &oper, NULL);
 }
 
 as_status
@@ -2039,7 +2219,7 @@ as_txn_monitor_operate_async(
 	}
 	
 	as_queue buffers;
-	as_queue_inita(&buffers, sizeof(as_buffer), n_operations);
+	as_queue_init_auto(&buffers, sizeof(as_buffer), n_operations);
 
 	as_policy_operate policy_local;
 	as_operate oper;
@@ -2062,7 +2242,7 @@ as_txn_monitor_operate_async(
 			as->cluster, &policy->base, &pi, policy->replica, 0, policy->deserialize,
 			policy->async_heap_rec, 0, listener, udata, event_loop, NULL, oper.size,
 			as_event_command_parse_deadline, AS_ASYNC_TYPE_TXN_MONITOR, AS_LATENCY_TYPE_WRITE,
-			NULL, 0);
+			NULL, 0, NULL);
 
 		cmd->txn = txn;
 		cmd->write_len = (uint32_t)as_operate_write(&oper, cmd->buf);
@@ -2082,7 +2262,7 @@ as_txn_monitor_operate_async(
 			as->cluster, &policy->base, &pi, policy->replica, 0, policy->deserialize,
 			policy->async_heap_rec, 0, listener, udata, event_loop, NULL, comp_size,
 			as_event_command_parse_deadline, AS_ASYNC_TYPE_TXN_MONITOR, AS_LATENCY_TYPE_WRITE,
-			ubuf, (uint32_t)size);
+			ubuf, (uint32_t)size, NULL);
 
 		// Compress buffer and execute.
 		status = as_command_compress(err, ubuf, size, cmd->buf, &comp_size);
@@ -2120,7 +2300,8 @@ parse_result_code(as_error* err, as_command* cmd, as_node* node, uint8_t* buf, s
 
 as_status
 as_txn_verify_single(
-	aerospike* as, as_error* err, const as_policy_txn_verify* policy, const as_key* key, uint64_t ver
+	aerospike* as, as_error* err, const as_policy_txn_verify* policy, const as_key* key, uint64_t ver,
+	const bool* batch_sampled
 	)
 {
 	as_cluster* cluster = as->cluster;
@@ -2160,7 +2341,7 @@ as_txn_verify_single(
 	size = as_command_write_end(buf, p);
 
 	status = as_command_execute_read(cluster, err, &policy->base, policy->replica,
-			policy->read_mode_sc, key, buf, size, &pi, parse_result_code, NULL);
+			policy->read_mode_sc, key, buf, size, &pi, parse_result_code, NULL, batch_sampled);
 
 	as_command_buffer_free(buf, size);
 	return status;
@@ -2190,7 +2371,7 @@ txn_verify_parse(as_event_command* cmd)
 as_status
 as_txn_verify_single_async(
 	aerospike* as, as_error* err, const as_policy_txn_verify* policy, const as_key* key, uint64_t ver,
-	as_async_record_listener listener, void* udata, as_event_loop* event_loop
+	as_async_record_listener listener, void* udata, as_event_loop* event_loop, const bool* batch_sampled
 	)
 {
 	as_cluster* cluster = as->cluster;
@@ -2211,7 +2392,7 @@ as_txn_verify_single_async(
 	as_event_command* cmd = as_async_record_command_create(
 		cluster, &policy->base, &pi, ri.replica, ri.replica_index, policy->deserialize,
 		false, ri.flags, listener, udata, event_loop, NULL, size,
-		txn_verify_parse, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0);
+		txn_verify_parse, AS_ASYNC_TYPE_RECORD, AS_LATENCY_TYPE_READ, NULL, 0, batch_sampled);
 
 	uint32_t timeout = as_command_server_timeout(&policy->base);
 	uint8_t* buf = cmd->buf;
@@ -2247,7 +2428,7 @@ as_txn_verify_single_async(
 as_status
 as_txn_roll_single(
 	aerospike* as, as_error* err, as_txn* txn, const as_policy_txn_roll* policy, const as_key* key,
-	uint64_t ver, uint8_t roll_attr
+	uint64_t ver, uint8_t roll_attr, const bool* batch_sampled
 	)
 {
 	as_cluster* cluster = as->cluster;
@@ -2302,7 +2483,7 @@ as_txn_roll_single(
 	cmd.buf = buf;
 	as_command_start_timer(&cmd);
 
-	status = as_command_execute(&cmd, err);
+	status = as_command_execute_key(&cmd, err, batch_sampled);
 
 	as_command_buffer_free(buf, size);
 	return status;
@@ -2333,7 +2514,7 @@ as_status
 as_txn_roll_single_async(
 	aerospike* as, as_error* err, as_txn* txn, const as_policy_txn_roll* policy, const as_key* key,
 	uint64_t ver, uint8_t roll_attr, as_async_write_listener listener, void* udata,
-	as_event_loop* event_loop
+	as_event_loop* event_loop, const bool* batch_sampled
 	)
 {
 	as_cluster* cluster = as->cluster;
@@ -2358,7 +2539,7 @@ as_txn_roll_single_async(
 
 	as_event_command* cmd = as_async_write_command_create(
 		as->cluster, &policy->base, &pi, policy->replica, listener, udata, event_loop,
-		NULL, size, txn_roll_parse, NULL, 0);
+		NULL, size, txn_roll_parse, NULL, 0, batch_sampled);
 
 	uint32_t timeout = as_command_server_timeout(&policy->base);
 	uint8_t* buf = cmd->buf;

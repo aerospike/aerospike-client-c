@@ -91,6 +91,12 @@ as_command_read_message(
 as_status
 as_batch_retry(as_command* cmd, as_error* err);
 
+bool
+as_batch_add_ns_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, uint64_t bytes_in);
+
+void
+as_batch_ns_bytes_begin_attempt(as_command* cmd);
+
 size_t
 as_command_user_key_size(const as_key* key)
 {
@@ -631,7 +637,8 @@ as_command_compress(as_error* err, uint8_t* cmd, size_t cmd_sz, uint8_t* compres
 
 as_status
 as_command_send(
-	as_command* cmd, as_error* err, uint32_t comp_threshold, as_write_fn write_fn, void* udata
+	as_command* cmd, as_error* err, uint32_t comp_threshold, as_write_fn write_fn, void* udata,
+	const bool* batch_sampled
 	)
 {
 	size_t capacity = cmd->buf_size;
@@ -657,7 +664,7 @@ as_command_send(
 
 	as_command_start_timer(cmd);
 
-	as_status status = as_command_execute(cmd, err);
+	as_status status = as_command_execute_key(cmd, err, batch_sampled);
 	as_command_buffer_free(cmd->buf, capacity);
 	return status;
 }
@@ -684,8 +691,74 @@ as_command_prepare_error(as_command* cmd, as_error* err)
 	}
 }
 
+static inline void
+as_command_add_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, uint64_t bytes_in)
+{
+	// Only a successful RPC adds bytes. See as_metrics_namespace_snapshot.bytes_in.
+	if (!metrics) {
+		return;
+	}
+
+	// A batch whose keys are in more than one namespace splits its bytes between them.
+	if ((cmd->flags & AS_COMMAND_FLAGS_BATCH) && as_batch_add_ns_bytes(cmd, node, metrics, bytes_in)) {
+		return;
+	}
+
+	as_node_add_bytes_out(metrics, cmd->buf_size);
+	as_node_add_bytes_in(metrics, bytes_in);
+}
+
+static void
+as_command_add_latencies(as_command* cmd, as_node* node, as_ns_metrics* metrics, uint64_t attempt_begin)
+{
+	if (cmd->latency_type == AS_LATENCY_TYPE_NONE || cmd->command_begin == 0) {
+		return;
+	}
+
+	uint64_t now = cf_getns();
+
+	// Elapsed time from the first attempt, including retries.
+	// The cluster sample has no node. A retry can move to another node.
+	if (cmd->metrics_whole_call) {
+		uint64_t command_elapsed = now - cmd->command_begin;
+		as_cluster_add_command_latency(cmd->cluster, cmd->latency_type, command_elapsed);
+	}
+
+	if (!cmd->metrics_sample_decision) {
+		return;
+	}
+
+	if (!metrics) {
+		metrics = as_node_prepare_metrics(node, cmd->ns);
+	}
+
+	// Namespace latency is this successful RPC. See as_node_rpc_latency_begin().
+	uint64_t rpc_begin = as_node_rpc_latency_begin(cmd->latency_type, cmd->command_begin, attempt_begin);
+	as_node_add_attempt_latency(metrics, cmd->latency_type, now - rpc_begin);
+}
+
 as_status
 as_command_execute(as_command* cmd, as_error* err)
+{
+	return as_command_execute_sample(cmd, err, false, false);
+}
+
+as_status
+as_command_execute_key(as_command* cmd, as_error* err, const bool* batch_sampled)
+{
+	if (!batch_sampled) {
+		return as_command_execute(cmd, err);
+	}
+
+	// A single-key batch fallback already counted the batch. Record batch latency.
+	if (cmd->latency_type != AS_LATENCY_TYPE_NONE) {
+		cmd->latency_type = AS_LATENCY_TYPE_BATCH;
+	}
+	return as_command_execute_sample(cmd, err, true, *batch_sampled);
+}
+
+as_status
+as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, bool metrics_sampled)
 {
 	as_socket_context ctx = {
 		.cluster = cmd->cluster,
@@ -694,6 +767,35 @@ as_command_execute(as_command* cmd, as_error* err)
 
 	as_node* node = NULL;
 	as_status status;
+	bool sampled;
+	bool count_command;
+
+	// One sampler decision for this user call, before retries. Re-sends of this
+	// command reuse it. A user batch draws once and passes that decision here.
+	// See as_command.metrics_sample_decision and as_command_execute_key().
+	if (inherit_sample) {
+		sampled = metrics_sampled;
+		count_command = false;
+	}
+	else {
+		sampled = as_cluster_sample_operational(cmd->cluster);
+		count_command = true;
+	}
+
+	cmd->metrics_sample_decision = sampled;
+	cmd->metrics_whole_call = count_command;
+	// Command latency starts once and includes retries.
+	cmd->command_begin = 0;
+
+	// A null node is a single-record command. Batch, scan, and query set node
+	// on each node command and already counted the user call.
+	if (count_command && cmd->metrics_sample_decision && !cmd->node) {
+		as_incr_uint64(&cmd->cluster->command_count);
+	}
+
+	if (cmd->metrics_sample_decision && cmd->latency_type != AS_LATENCY_TYPE_NONE) {
+		cmd->command_begin = cf_getns();
+	}
 
 	// Execute command until successful, timed out or maximum iterations have been reached.
 	while (true) {
@@ -725,23 +827,31 @@ as_command_execute(as_command* cmd, as_error* err)
 		}
 
 		as_ns_metrics* metrics = NULL;
-		uint64_t begin = 0;
+		// Start of this attempt. See as_node_rpc_latency_begin().
+		uint64_t attempt_begin = 0;
 
-		if (cmd->cluster->metrics_enabled) {
+		if (cmd->metrics_sample_decision) {
 			metrics = as_node_prepare_metrics(node, cmd->ns);
-
-			if (cmd->latency_type != AS_LATENCY_TYPE_NONE) {
-				begin = cf_getns();
-			}
+			attempt_begin = cf_getns();
 		}
 
 		as_socket socket;
 		ctx.state = AS_READ_STATE_AUTH_HEADER;
+		// in_recovery describes the socket of the current attempt only. A stale true value
+		// from a previous attempt's recovered timeout would make this attempt skip closing
+		// its socket on error (leaking the fd and the pool slot).
+		ctx.in_recovery = false;
+
 		status = as_node_get_connection(err, node, cmd, cmd->deadline_ms, &socket, &ctx);
 
 		if (status != AEROSPIKE_OK) {
+			// A connection timeout is a client timeout.
+			as_node_add_attempt_failure(metrics, status, false);
+
+			// Timeouts retry. A positive status such as invalid user/password does not.
 			if (status == AEROSPIKE_ERR_TIMEOUT) {
 				as_node_add_timeout(node, cmd->ns, metrics);
+				goto Retry;
 			}
 			else if (status > 0) {
 				// Do not retry on server error response such as invalid user/password.
@@ -759,6 +869,8 @@ as_command_execute(as_command* cmd, as_error* err)
 										  cmd->socket_timeout, cmd->deadline_ms);
 		
 		if (status != AEROSPIKE_OK) {
+			as_node_add_attempt_failure(metrics, status, false);
+
 			// Socket errors are considered temporary anomalies.  Retry.
 			// Close socket to flush out possible garbage.	Do not put back in pool.
 			as_node_close_conn_error(node, &socket, socket.pool);
@@ -766,11 +878,11 @@ as_command_execute(as_command* cmd, as_error* err)
 		}
 		cmd->sent++;
 
-		if (metrics) {
-			as_node_add_bytes_out(metrics, cmd->buf_size);
-		}
-
 		uint64_t bytes_in = 0;
+
+		if (cmd->flags & AS_COMMAND_FLAGS_BATCH) {
+			as_batch_ns_bytes_begin_attempt(cmd);
+		}
 
 		// Parse results returned by server.
 		if (ctx.is_single) {
@@ -780,15 +892,9 @@ as_command_execute(as_command* cmd, as_error* err)
 			status = as_command_read_messages(err, cmd, &socket, node, &bytes_in, &ctx);
 		}
 
-		if (metrics) {
-			as_node_add_bytes_in(metrics, bytes_in);
-		}
-
 		if (status == AEROSPIKE_OK) {
-			if (metrics && cmd->latency_type != AS_LATENCY_TYPE_NONE) {
-				uint64_t elapsed = cf_getns() - begin;
-				as_node_add_latency(metrics, cmd->latency_type, elapsed);
-			}
+			as_command_add_bytes(cmd, node, metrics, bytes_in);
+			as_command_add_latencies(cmd, node, metrics, attempt_begin);
 
 			// Reset error code if retry had occurred.
 			if (cmd->iteration > 0) {
@@ -797,10 +903,15 @@ as_command_execute(as_command* cmd, as_error* err)
 		}
 		else {
 			err->code = status;
+			as_node_add_attempt_failure(metrics, status, is_server_timeout(err));
 
 			// Close socket on errors that can leave unread data in socket.
 			switch (status) {
 				case AEROSPIKE_ERR_CLUSTER:
+					as_node_add_error(node, cmd->ns, metrics);
+					as_node_put_conn_error(node, &socket);
+					goto Retry;
+
 				case AEROSPIKE_ERR_DEVICE_OVERLOAD:
 					as_node_add_error(node, cmd->ns, metrics);
 					as_node_put_conn_error(node, &socket);
@@ -808,12 +919,22 @@ as_command_execute(as_command* cmd, as_error* err)
 
 				case AEROSPIKE_ERR_CONNECTION:
 					as_node_add_error(node, cmd->ns, metrics);
+
+					if (socket.tls_alert) {
+						// The server rejected the client certificate with a TLS alert before it
+						// processed the command (TLS 1.3 reports the rejection on the first read).
+						// Treat it as a connection failure, not as an in doubt command.
+						if (cmd->sent > 0) {
+							cmd->sent--;
+						}
+						as_node_add_conn_tls_handshake_failure(node);
+					}
 					as_node_close_conn_error(node, &socket, socket.pool);
 					goto Retry;
 
 				case AEROSPIKE_ERR_TIMEOUT:
 					as_node_add_timeout(node, cmd->ns, metrics);
-					
+
 					if (is_server_timeout(err)) {
 						as_node_put_conn_error(node, &socket);
 					}
@@ -838,16 +959,19 @@ as_command_execute(as_command* cmd, as_error* err)
 				
 				case AEROSPIKE_ERR_RECORD_NOT_FOUND:
 					// Do not increment error count on record not found.
-					// Add latency metrics instead.
-					if (metrics && cmd->latency_type != AS_LATENCY_TYPE_NONE) {
-						uint64_t elapsed = cf_getns() - begin;
-						as_node_add_latency(metrics, cmd->latency_type, elapsed);
-					}
+					// Add bytes and latency metrics instead.
+					as_command_add_bytes(cmd, node, metrics, bytes_in);
+					as_command_add_latencies(cmd, node, metrics, attempt_begin);
 					as_command_prepare_error(cmd, err);
 					break;
 
 				case AEROSPIKE_ERR_RECORD_BUSY:
 					as_node_add_key_busy(node, cmd->ns, metrics);
+					as_command_prepare_error(cmd, err);
+					break;
+
+				case AEROSPIKE_ERR_RECORD_TOO_BIG:
+					as_node_add_error(node, cmd->ns, metrics);
 					as_command_prepare_error(cmd, err);
 					break;
 
@@ -928,7 +1052,9 @@ Retry:
 			}
 		}
 
-		as_cluster_add_retry(cmd->cluster);
+		if (cmd->metrics_sample_decision) {
+			as_cluster_add_retry(cmd->cluster);
+		}
 	}
 
 	// Retries have been exhausted.
@@ -2474,6 +2600,14 @@ as_command_parse_value(uint8_t* p, uint8_t type, uint32_t value_size, as_val** v
 			memcpy(v, p, value_size);
 			as_bytes* b = as_bytes_new_wrap(v, value_size, true);
 			b->type = AS_BYTES_HLL;
+			*value = (as_val*)b;
+			break;
+		}
+		case AS_BYTES_VECTOR: {
+			void* v = cf_malloc(value_size);
+			memcpy(v, p, value_size);
+			as_bytes* b = as_bytes_new_wrap(v, value_size, true);
+			b->type = AS_BYTES_VECTOR;
 			*value = (as_val*)b;
 			break;
 		}

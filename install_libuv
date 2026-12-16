@@ -2,12 +2,17 @@
 ver=1.15.0
 dir=libuv-v$ver
 fn=$dir.tar.gz
-url=http://dist.libuv.org/dist/v$ver/$fn
+url=https://dist.libuv.org/dist/v$ver/$fn
+# Pin the upstream tarball so a network MITM cannot swap the contents.
+sha256=28b1b334ae79fdbb025c7a4dacf3cb14738f9d336998bc42bbdbe72b8799fe85
+
+. "$(cd "$(dirname "$0")" && pwd)/install_verify_sha256"
 
 rm -rf $fn $dir
 
 echo Download $url
 wget $url
+verify_sha256 "$fn" "$sha256"
 
 echo Extract $fn 
 tar xf $fn

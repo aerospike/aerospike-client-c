@@ -1,5 +1,5 @@
 /*
- * Copyright 2008-2025 Aerospike, Inc.
+ * Copyright 2008-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -83,6 +83,8 @@ next_reader(as_event_command* reader)
 static void
 cancel_command(as_event_command* cmd, as_error* err, bool retry, bool timeout)
 {
+	as_event_add_attempt_error(cmd, err);
+
 	if (retry && as_event_command_retry(cmd, timeout)) {
 		return;
 	}
@@ -118,6 +120,12 @@ cancel_connection(as_event_command* cmd, as_error* err, int32_t source, bool ret
 
 	conn->canceling = true;
 
+	// The server rejected the client certificate with a TLS alert before it processed any command
+	// on this connection (TLS 1.3 reports the rejection on the first read). None of the pipelined
+	// commands is in doubt.
+	bool rejected = source == CANCEL_CONNECTION_SOCKET &&
+		as_event_conn_tls_alert((as_event_connection*)conn) != 0;
+
 	if (source != CANCEL_CONNECTION_TIMEOUT) {
 		assert(cmd == conn->writer || cf_ll_get_head(&conn->readers) == &cmd->pipe_link);
 	}
@@ -142,6 +150,10 @@ cancel_connection(as_event_command* cmd, as_error* err, int32_t source, bool ret
 
 		as_log_trace("Canceling reader %p on %p", walker, conn);
 		cf_ll_delete(&conn->readers, link);
+
+		if (rejected && walker->command_sent_counter > 0) {
+			walker->command_sent_counter--;
+		}
 		cancel_command(walker, err, retry, false);
 	}
 
@@ -386,6 +398,7 @@ as_pipe_get_connection(as_event_command* cmd)
 			as_event_timer_stop(cmd);
 			as_event_timer_once(cmd, cmd->connect_timeout);
 		}
+		as_event_conn_begin(cmd);
 		as_event_connect(cmd, pool);
 		return;
 	}

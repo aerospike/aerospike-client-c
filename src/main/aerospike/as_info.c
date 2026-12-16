@@ -1,5 +1,5 @@
 /*
- * Copyright 2008-2025 Aerospike, Inc.
+ * Copyright 2008-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -269,7 +269,11 @@ as_info_command(
 		names = "";
 	}
 
-	as_ns_metrics* metrics = (node && node->cluster->metrics_enabled)? as_node_prepare_metrics(node, NULL) : NULL;
+	as_ns_metrics* metrics = NULL;
+
+	if (node && as_cluster_sample_operational(node->cluster)) {
+		metrics = as_node_prepare_metrics(node, NULL);
+	}
 
 	uint8_t* cmd = as_command_buffer_init(size);
 	
@@ -293,10 +297,6 @@ as_info_command(
 
 	if (status) {
 		return status;
-	}
-
-	if (metrics) {
-		as_node_add_bytes_out(metrics, size);
 	}
 
 	// Read response
@@ -326,11 +326,6 @@ as_info_command(
 			if (status) {
 				return status;
 			}
-			
-			if (metrics) {
-				bytes_in += read_len;
-				as_node_add_bytes_in(metrics, bytes_in);
-			}
 
 			buf[read_len] = 0;
 			return as_error_update(err, AEROSPIKE_ERR_CLIENT,
@@ -347,11 +342,7 @@ as_info_command(
 			return status;
 		}
 		response[header.sz] = 0;
-		
-		if (metrics) {
-			bytes_in += header.sz;
-			as_node_add_bytes_in(metrics, bytes_in);
-		}
+		bytes_in += header.sz;
 
 		char* error = 0;
 		status = as_info_validate(response, &error);
@@ -364,6 +355,12 @@ as_info_command(
 		}
 		
 		*values = response;
+	}
+
+	// Only a successful info request adds bytes. See as_metrics_namespace_snapshot.bytes_in.
+	if (metrics) {
+		as_node_add_bytes_out(metrics, size);
+		as_node_add_bytes_in(metrics, bytes_in);
 	}
 	return status;
 }

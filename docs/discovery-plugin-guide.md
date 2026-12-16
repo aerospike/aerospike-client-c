@@ -363,10 +363,10 @@ matching, unchanged, and accepts the certificate when that matches:
 A fallback match logs one warning per TLS name per process:
 
 ```
-TLS certificate matched 'node1' only through the legacy name check, which is not RFC 9525 compliant (for example CN matching or non-conforming wildcards). This fallback is deprecated and will be rejected in the next major release. Issue a certificate with a matching SAN dNSName or iPAddress entry
+TLS certificate matched 'node1' only through the legacy name check, which is not RFC 9525 compliant (for example CN matching or non-conforming wildcards). This fallback is deprecated and will be rejected in a future major release. Issue a certificate with a matching SAN dNSName or iPAddress entry
 ```
 
-The fallback is removed in the next major release. Issue certificates with a SAN dNSName entry for
+The fallback will be removed in a future major release. Issue certificates with a SAN dNSName entry for
 a host-name TLS name, or an iPAddress entry for an IP TLS name.
 
 **Rejected certificates.** A certificate that matches the TLS name in neither way is rejected. The

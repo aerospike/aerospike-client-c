@@ -255,7 +255,7 @@ as_metrics_open_writer(as_metrics_file_exporter* mw, as_error* err)
 	char now_str[128];
 	as_metrics_timestamp(now_str, sizeof(now_str));
 
-	// Keep header(2) until the next major release. Existing shippers expect
+	// Keep header(2) until a future major release. Existing shippers expect
 	// syncConn/asyncConn and latency(columns,shift), without a latency unit.
 	// See as_metrics_file_exporter for the fields that are not written.
 	// 1024 holds this header with room to spare. The timestamp is 19 characters

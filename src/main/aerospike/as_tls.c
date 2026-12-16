@@ -673,7 +673,7 @@ tls_warn_legacy_once(const char* identifier)
 
 	as_log_warn("TLS certificate matched '%s' only through the legacy name check, which is not "
 		"RFC 9525 compliant (for example CN matching or non-conforming wildcards). This "
-		"fallback is deprecated and will be rejected in the next major release. Issue a "
+		"fallback is deprecated and will be rejected in a future major release. Issue a "
 		"certificate with a matching SAN dNSName or iPAddress entry", identifier);
 }
 

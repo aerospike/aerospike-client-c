@@ -35,22 +35,32 @@ struct aerospike_s;
 /**
  * @deprecated
  * Callbacks for the four-callback metrics listener. Prefer as_metrics_exporter.
- * The listener remains until the next major release.
- *
- * Callbacks for metrics listener operations.
+ * The listener remains until a future major release.
  */
 typedef as_status(*as_metrics_enable_listener)(as_error* err, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_snapshot_listener)(as_error* err, struct as_cluster_s* cluster, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_node_close_listener)(as_error* err, struct as_node_s* node, void* udata);
 
+/**
+ * @deprecated
+ * See as_metrics_enable_listener.
+ */
 typedef as_status(*as_metrics_disable_listener)(as_error* err, struct as_cluster_s* cluster, void* udata);
 
 /**
  * @deprecated
  * Metrics listener callbacks. Prefer registering an as_metrics_exporter.
- * Retained until the next major release. Exporters do not receive these callbacks.
+ * Retained until a future major release. Exporters do not receive these callbacks.
  */
 typedef struct as_metrics_listeners_s {
 	/**
@@ -580,7 +590,7 @@ typedef struct as_metrics_policy_s {
 	 * @deprecated
 	 * Four-callback listener. Prefer exporters. When listeners are set, a non-empty
 	 * report_dir does not also install the file exporter (existing listener behavior).
-	 * Retained until the next major release.
+	 * Retained until a future major release.
 	 */
 	as_metrics_listeners metrics_listeners;
 
@@ -840,7 +850,7 @@ as_metrics_policy_add_exporter(as_metrics_policy* policy, as_metrics_exporter* e
 /**
  * @deprecated
  * Set the four-callback metrics listener. Prefer as_metrics_policy_add_exporter().
- * Retained until the next major release.
+ * Retained until a future major release.
  */
 static inline void
 as_metrics_policy_set_listeners(

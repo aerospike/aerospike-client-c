@@ -2002,7 +2002,14 @@ TEST(metrics_exporter_resumes, "a suspended exporter that succeeds is called on 
 
 	uint32_t exporter_before = as_load_uint32(&exporter->calls);
 	uint32_t healthy_before = as_load_uint32(&healthy->calls);
-	as_sleep(1000);
+
+	// Wait for 10 exports instead of a fixed time. An export can take longer
+	// than the interval, such as when operational metrics read the CPU with ps
+	// on macOS.
+	for (int i = 0; i < 200 && as_load_uint32(&healthy->calls) - healthy_before < 10; i++) {
+		as_sleep(50);
+	}
+
 	uint32_t exporter_delta = as_load_uint32(&exporter->calls) - exporter_before;
 	uint32_t healthy_delta = as_load_uint32(&healthy->calls) - healthy_before;
 

@@ -1307,22 +1307,39 @@ as_metrics_departed_destroy(as_cluster* cluster)
 	cluster->metrics_nodes_departed = NULL;
 }
 
-// Point snap->nodes_departed at the entries after exported_seq. all holds clones of
-// every as_cluster.metrics_nodes_departed entry, in the same order. subset has
-// room for all_count entries.
+// Returns the seq of each as_cluster.metrics_nodes_departed entry, in order, or
+// NULL when there are none. Caller holds cluster->metrics_lock and frees the array.
+static uint64_t*
+as_metrics_departed_seqs(const as_cluster* cluster)
+{
+	as_vector* departed = cluster->metrics_nodes_departed;
+
+	if (!departed || departed->size == 0) {
+		return NULL;
+	}
+
+	uint64_t* seqs = cf_malloc(sizeof(uint64_t) * departed->size);
+
+	for (uint32_t i = 0; i < departed->size; i++) {
+		as_metrics_departed* entry = as_vector_get(departed, i);
+		seqs[i] = entry->seq;
+	}
+	return seqs;
+}
+
+// Point snap->nodes_departed at the entries after exported_seq. all holds the
+// clones from as_metrics_snapshot_clone_nodes_departed() and seqs their seqs from
+// as_metrics_departed_seqs(). subset has room for all_count entries.
 static void
 as_metrics_snapshot_set_departed(
-	const as_cluster* cluster, uint64_t exported_seq, as_metrics_node_snapshot** all,
+	const uint64_t* seqs, uint64_t exported_seq, as_metrics_node_snapshot** all,
 	uint32_t all_count, as_metrics_node_snapshot** subset, as_metrics_snapshot* snap
 	)
 {
-	as_vector* departed = cluster->metrics_nodes_departed;
 	uint32_t n = 0;
 
 	for (uint32_t i = 0; i < all_count; i++) {
-		as_metrics_departed* entry = as_vector_get(departed, i);
-
-		if (entry->seq > exported_seq) {
+		if (seqs[i] > exported_seq) {
 			subset[n++] = all[i];
 		}
 	}
@@ -1368,9 +1385,13 @@ as_metrics_departed_drain(as_cluster* cluster, as_metrics_runtime* rt)
 	}
 }
 
+// Calls each exporter with snap. Reads no cluster state, so a periodic export runs
+// this without cluster->metrics_lock. See as_metrics_runtime_notify(). seqs and
+// export_seq come from as_metrics_export_prepare().
 static void
 as_metrics_export_slots(
-	as_cluster* cluster, as_metrics_runtime* rt, as_metrics_snapshot* snap, bool final_export
+	as_metrics_runtime* rt, as_metrics_snapshot* snap, const uint64_t* seqs, uint64_t export_seq,
+	bool final_export
 	)
 {
 	// Each exporter gets the departed entries it has not exported, so an exporter
@@ -1402,7 +1423,7 @@ as_metrics_export_slots(
 		as_error_reset(&err);
 		as_status status = AEROSPIKE_ERR_CLIENT;
 
-		as_metrics_snapshot_set_departed(cluster, slot->departed_seq, all, all_count, subset, snap);
+		as_metrics_snapshot_set_departed(seqs, slot->departed_seq, all, all_count, subset, snap);
 
 		if (slot->exporter && slot->exporter->export_fn) {
 			uint64_t begin = cf_getms();
@@ -1444,7 +1465,7 @@ as_metrics_export_slots(
 			slot->consecutive_failures = 0;
 			slot->suspend_remaining = 0;
 			slot->suspended = false;
-			slot->departed_seq = cluster->metrics_departed_seq;
+			slot->departed_seq = export_seq;
 		}
 	}
 
@@ -1487,29 +1508,63 @@ as_metrics_runtime_has_file_exporter(as_metrics_runtime* rt)
 	return false;
 }
 
+// Builds the snapshot every exporter gets. seqs receives the seq of each
+// snap->nodes_departed entry and export_seq as_cluster.metrics_departed_seq, so
+// the exporters need no cluster state. Caller holds cluster->metrics_lock.
 static as_status
-as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool final_export, as_error* err)
+as_metrics_export_prepare(
+	as_error* err, as_cluster* cluster, as_metrics_runtime* rt, as_metrics_snapshot** snap,
+	uint64_t** seqs, uint64_t* export_seq
+	)
 {
-	as_metrics_snapshot* snap = NULL;
-	// One snapshot is shared by every exporter. When the file exporter is present,
-	// include the learn-metrics fields even if operational metrics are off.
+	// When the file exporter is present, include the learn-metrics fields even if
+	// operational metrics are off.
 	as_status status;
 
 	if (as_metrics_runtime_has_file_exporter(rt)) {
-		status = as_metrics_snapshot_create_file(err, cluster, rt->labels, rt->cpu, &snap);
+		status = as_metrics_snapshot_create_file(err, cluster, rt->labels, rt->cpu, snap);
 	}
 	else {
-		status = as_metrics_snapshot_create(err, cluster, rt->labels, rt->cpu, &snap);
+		status = as_metrics_snapshot_create(err, cluster, rt->labels, rt->cpu, snap);
 	}
 
 	if (status != AEROSPIKE_OK) {
 		return status;
 	}
 
-	as_metrics_snapshot_clone_nodes_departed(cluster, snap);
-	as_metrics_export_slots(cluster, rt, snap, final_export);
+	as_metrics_snapshot_clone_nodes_departed(cluster, *snap);
+	*seqs = as_metrics_departed_seqs(cluster);
+	*export_seq = cluster->metrics_departed_seq;
+	return AEROSPIKE_OK;
+}
+
+// Removes the departed entries every exporter has exported and frees what
+// as_metrics_export_prepare() returned. Caller holds cluster->metrics_lock.
+static void
+as_metrics_export_finish(
+	as_cluster* cluster, as_metrics_runtime* rt, as_metrics_snapshot* snap, uint64_t* seqs
+	)
+{
 	as_metrics_departed_drain(cluster, rt);
 	as_metrics_snapshot_destroy(snap);
+	cf_free(seqs);
+}
+
+// Exports one snapshot with cluster->metrics_lock held throughout.
+static as_status
+as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool final_export, as_error* err)
+{
+	as_metrics_snapshot* snap = NULL;
+	uint64_t* seqs = NULL;
+	uint64_t export_seq = 0;
+	as_status status = as_metrics_export_prepare(err, cluster, rt, &snap, &seqs, &export_seq);
+
+	if (status != AEROSPIKE_OK) {
+		return status;
+	}
+
+	as_metrics_export_slots(rt, snap, seqs, export_seq, final_export);
+	as_metrics_export_finish(cluster, rt, snap, seqs);
 	return AEROSPIKE_OK;
 }
 
@@ -1530,9 +1585,21 @@ as_metrics_runtime_notify(as_cluster* cluster)
 	as_error err;
 
 	if (rt->slots->size > 0) {
-		as_status status = as_metrics_runtime_export(cluster, rt, false, &err);
+		as_metrics_snapshot* snap = NULL;
+		uint64_t* seqs = NULL;
+		uint64_t export_seq = 0;
+		as_status status = as_metrics_export_prepare(&err, cluster, rt, &snap, &seqs, &export_seq);
 
-		if (status != AEROSPIKE_OK) {
+		if (status == AEROSPIKE_OK) {
+			// Tend takes metrics_lock, so the exporters run without it and a slow
+			// exporter cannot stall tend. Only this thread uses rt->slots while it
+			// runs, and disable joins this thread before it frees rt.
+			pthread_mutex_unlock(&cluster->metrics_lock);
+			as_metrics_export_slots(rt, snap, seqs, export_seq, false);
+			pthread_mutex_lock(&cluster->metrics_lock);
+			as_metrics_export_finish(cluster, rt, snap, seqs);
+		}
+		else {
 			as_log_warn("Metrics error: %s %s", as_error_string(status), err.message);
 		}
 	}

@@ -16,4 +16,4 @@
  */
 #include <aerospike/version.h>
 
-AS_EXTERN char* aerospike_client_version = "7.6.2";
+AS_EXTERN char* aerospike_client_version = "8.0.0";

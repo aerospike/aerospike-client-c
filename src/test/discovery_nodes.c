@@ -6270,11 +6270,13 @@ cw_read(as_node* node, cw_counts* c)
 	c->pool_total = as_load_uint32(&node->sync_conn_pools[0].queue.total);
 }
 
-// The failure counters are gated by this flag. Set it only around a failing call: a successful
-// connect would then record its latency.
+// The failure counters record only while metrics and operational metrics are both enabled. See
+// as_cluster_operational_recording(). Set them only around a failing call: a successful connect
+// would then record its latency.
 static void
 cw_metrics(as_cluster* cluster, bool on)
 {
+	cluster->metrics_enabled = on;
 	cluster->metrics_operational_enabled = on;
 }
 

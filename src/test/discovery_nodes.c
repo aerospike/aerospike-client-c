@@ -6271,8 +6271,8 @@ cw_read(as_node* node, cw_counts* c)
 }
 
 // The failure counters record only while metrics and operational metrics are both enabled. See
-// as_cluster_operational_recording(). Enable them only around a failing call: a successful connect
-// would then record its latency.
+// as_cluster_operational_recording(). Each test enables metrics just before the call that should
+// fail and disables them after it, so the counters it compares change only during that call.
 static void
 cw_metrics(aerospike* client, bool on)
 {

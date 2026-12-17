@@ -953,15 +953,17 @@ as_cluster_sample_operational(as_cluster* cluster)
 }
 
 as_status
-as_cluster_enable_metrics(as_error* err, as_cluster* cluster, const as_metrics_policy* policy)
+as_cluster_enable_metrics(
+	as_error* err, as_cluster* cluster, const as_metrics_policy* policy, bool final_export
+	)
 {
-	return as_metrics_runtime_enable(err, cluster, policy);
+	return as_metrics_runtime_enable(err, cluster, policy, final_export);
 }
 
 as_status
-as_cluster_disable_metrics(as_error* err, as_cluster* cluster)
+as_cluster_disable_metrics(as_error* err, as_cluster* cluster, bool final_export)
 {
-	return as_metrics_runtime_disable(err, cluster);
+	return as_metrics_runtime_disable(err, cluster, final_export);
 }
 
 void
@@ -1009,7 +1011,7 @@ as_cluster_set_partition_size(as_cluster* cluster, as_error* err)
 
 		char* response = 0;
 		uint64_t deadline = as_socket_deadline(cluster->conn_timeout_ms);
-		status = as_info_command_node(err, node, "partitions", true, deadline, &response);
+		status = as_info_command_node_tend(err, node, "partitions", true, deadline, &response);
 
 		if (status != AEROSPIKE_OK) {
 			continue;
@@ -1233,6 +1235,7 @@ as_cluster_tend_nodes(as_cluster* cluster, as_error* err, bool is_init)
 		as_seed_snapshot_release(seeds);
 		
 		if (status != AEROSPIKE_OK) {
+			cluster->invalid_node_count += as_peers_invalid_count(&peers);
 			as_cluster_destroy_peers(&peers);
 			return status;
 		}
@@ -1251,6 +1254,7 @@ as_cluster_tend_nodes(as_cluster* cluster, as_error* err, bool is_init)
 			else {
 				status = as_cluster_init_error(&peers.invalid_hosts, err);
 			}
+			cluster->invalid_node_count += as_peers_invalid_count(&peers);
 			as_cluster_destroy_peers(&peers);
 			return status;
 		}
@@ -1948,15 +1952,7 @@ as_cluster_create(aerospike* as, as_error* err)
 	// Heap allocated cluster_name/app_id continue to be owned by as->config.
 	// Make a reference copy here.
 	cluster->cluster_name = config->cluster_name;
-	cluster->app_id = config->app_id;
-
-	if (!cluster->app_id) {
-		cluster->app_id = cluster->user;
-
-		if (!cluster->app_id) {
-			cluster->app_id = "not-set";
-		}
-	}
+	as_cluster_set_app_id(cluster, config->app_id);
 
 	cluster->event_callback = config->event_callback;
 	cluster->event_callback_udata = config->event_callback_udata;
@@ -2136,7 +2132,7 @@ as_cluster_create(aerospike* as, as_error* err)
 		// Call as_cluster_enable_metrics() instead of aerospike_enable_metrics() to avoid
 		// the unnecessary policy merge with the default metrics policy.
 		pthread_mutex_lock(&cluster->metrics_lock);
-		as_status status = as_cluster_enable_metrics(err, cluster, &config->policies.metrics);
+		as_status status = as_cluster_enable_metrics(err, cluster, &config->policies.metrics, true);
 		pthread_mutex_unlock(&cluster->metrics_lock);
 
 		if (status != AEROSPIKE_OK) {
@@ -2246,11 +2242,13 @@ as_cluster_destroy(as_cluster* cluster)
 	if (cluster->metrics_runtime || cluster->metrics_enabled) {
 		as_error metrics_err;
 		pthread_mutex_lock(&cluster->metrics_lock);
-		as_metrics_runtime_disable(&metrics_err, cluster);
+		as_metrics_runtime_disable(&metrics_err, cluster, true);
 		pthread_mutex_unlock(&cluster->metrics_lock);
 	}
 	as_cluster_disable_command_latency(cluster);
 	as_metrics_departed_destroy(cluster);
+	as_metrics_app_policy_clear(cluster);
+	as_metrics_labels_destroy(cluster->metrics_labels);
 
 	// Shutdown thread pool.
 	int rc = as_thread_pool_destroy(&cluster->thread_pool);

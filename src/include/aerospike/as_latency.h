@@ -121,14 +121,14 @@ struct as_metrics_policy_s;
  * @private
  * Allocate a zeroed latency histogram. The caller owns the initial reference.
  */
-as_latency*
+AS_EXTERN as_latency*
 as_latency_create(uint8_t columns, uint8_t shift, as_metrics_latency_unit unit);
 
 /**
  * @private
  * Add one elapsed sample. No-op when latency is NULL.
  */
-void
+AS_EXTERN void
 as_latency_add(as_latency* latency, uint64_t elapsed_nanos);
 
 /**

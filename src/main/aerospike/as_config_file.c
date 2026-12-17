@@ -5083,11 +5083,18 @@ as_config_file_read(
 	// empty and does not install the file writer.
 	as_metrics_policy* metrics = &config->policies.metrics;
 
-	if (as_field_is_set(bitmap, AS_METRICS_EXPORTER) &&
-			!as_field_is_set(bitmap, AS_METRICS_REPORT_DIR) &&
-			metrics->metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE &&
-			metrics->report_dir[0] == '\0') {
-		as_strncpy(metrics->report_dir, ".", sizeof(metrics->report_dir));
+	bool file_selected = as_field_is_set(bitmap, AS_METRICS_EXPORTER) &&
+		metrics->metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE;
+
+	if (!as_field_is_set(bitmap, AS_METRICS_REPORT_DIR)) {
+		if (file_selected && metrics->report_dir[0] == '\0') {
+			as_strncpy(metrics->report_dir, ".", sizeof(metrics->report_dir));
+		}
+		else if (!file_selected && as_field_is_set(bitmap, AS_METRICS_ENABLE)) {
+			// The file owns the metrics state and did not ask for a file. See
+			// as_metrics_policy.report_dir.
+			metrics->report_dir[0] = '\0';
+		}
 	}
 
 	return AEROSPIKE_OK;
@@ -5402,7 +5409,7 @@ as_cluster_update_policies(as_policies* orig, as_policies* src, as_policies* trg
 static as_status
 as_cluster_update_metrics(
 	as_cluster* cluster, as_error* err, as_metrics_policy* orig, as_metrics_policy* src,
-	as_metrics_policy* trg, uint8_t* bitmap
+	as_metrics_policy* trg, uint8_t* bitmap, bool prev_exporter_set
 	)
 {
 	pthread_mutex_lock(&cluster->metrics_lock);
@@ -5417,15 +5424,11 @@ as_cluster_update_metrics(
 	as_strncpy(prev_report_dir, trg->report_dir, sizeof(prev_report_dir));
 	as_strncpy(prev_export_interval, trg->export_interval, sizeof(prev_export_interval));
 
-	// Read the bitmap already in effect before as_cluster_update replaces it.
 	// metrics_exporter is "file" when the key is absent and when the key is "file".
 	// An absent key calls added exporters, or the file writer when none were
 	// added. An explicit "file" does not call added exporters. Compare whether
 	// the key is set as well as the mode. Restart when the key appears or
 	// disappears, or when it stays set and the mode changes.
-	bool prev_exporter_set = cluster->as && cluster->as->config_bitmap &&
-		as_field_is_set(cluster->as->config_bitmap, AS_METRICS_EXPORTER);
-
 	uint8_t prev_exporter = trg->metrics_exporter;
 	bool next_exporter_set = as_field_is_set(bitmap, AS_METRICS_EXPORTER);
 	trg->metrics_exporter = next_exporter_set ? src->metrics_exporter : orig->metrics_exporter;
@@ -5477,11 +5480,16 @@ as_cluster_update_metrics(
 		as_strncpy(trg->report_dir, src->report_dir, sizeof(trg->report_dir));
 	}
 	else if (as_field_is_set(bitmap, AS_METRICS_EXPORTER) &&
-			trg->metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE &&
-			orig->report_dir[0] == '\0') {
+			trg->metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE) {
 		// The file selected the writer and did not set metrics.report_dir.
 		// An explicit empty metrics.report_dir is copied above and installs nothing.
-		as_strncpy(trg->report_dir, ".", sizeof(trg->report_dir));
+		const char* dir = orig->report_dir[0] ? orig->report_dir : ".";
+		as_strncpy(trg->report_dir, dir, sizeof(trg->report_dir));
+	}
+	else if (as_field_is_set(bitmap, AS_METRICS_ENABLE)) {
+		// The file owns the metrics state and did not ask for a file. See
+		// as_metrics_policy.report_dir.
+		trg->report_dir[0] = '\0';
 	}
 	else {
 		as_strncpy(trg->report_dir, orig->report_dir, sizeof(trg->report_dir));
@@ -5507,37 +5515,42 @@ as_cluster_update_metrics(
 	as_status status = AEROSPIKE_OK;
 
 	if (trg->enable) {
+		// What this change enables, with the application's exporters, listeners and labels.
+		as_metrics_policy policy;
+		as_metrics_config_policy(cluster->as, &policy);
+
 		// Restart the metrics thread when an export setting changed. Latency
 		// bucket layout is stored on the cluster, so compare that separately.
 		bool export_changed = strcmp(trg->export_interval, prev_export_interval) != 0 ||
 			trg->report_size_limit != prev_report_size_limit ||
 			exporter_changed ||
 			strcmp(trg->report_dir, prev_report_dir) != 0;
-		bool latency_changed = cluster->metrics_latency_columns != trg->latency_columns ||
-			cluster->metrics_latency_shift != trg->latency_shift ||
-			cluster->metrics_latency_unit != trg->latency_unit;
-		bool tier_changed = cluster->metrics_operational_enabled != trg->operational_enabled ||
-			cluster->metrics_usage_enabled != trg->usage_enabled;
+		bool latency_changed = cluster->metrics_latency_columns != policy.latency_columns ||
+			cluster->metrics_latency_shift != policy.latency_shift ||
+			cluster->metrics_latency_unit != policy.latency_unit;
+		bool tier_changed = cluster->metrics_operational_enabled != policy.operational_enabled ||
+			cluster->metrics_usage_enabled != policy.usage_enabled;
 
 		if (!cluster->metrics_enabled || export_changed || latency_changed || tier_changed) {
 			enable_metrics = true;
 		}
-		else if (as_load_uint32(&cluster->metrics_sampler_range) != trg->sampler_range ||
-				as_load_uint32(&cluster->metrics_sampler_threshold) != trg->sampler_threshold) {
+		else if (as_load_uint32(&cluster->metrics_sampler_range) != policy.sampler_range ||
+				as_load_uint32(&cluster->metrics_sampler_threshold) != policy.sampler_threshold) {
 			// Sampler changes apply to the next command. They do not restart export.
-			as_store_uint32(&cluster->metrics_sampler_range, trg->sampler_range);
-			as_store_uint32(&cluster->metrics_sampler_threshold, trg->sampler_threshold);
+			as_store_uint32(&cluster->metrics_sampler_range, policy.sampler_range);
+			as_store_uint32(&cluster->metrics_sampler_threshold, policy.sampler_threshold);
 		}
 
 		if (enable_metrics) {
+			// Tend applies configuration changes, so skip the final export.
 			as_log_info("Enable metrics");
-			status = as_cluster_enable_metrics(err, cluster, trg);
+			status = as_cluster_enable_metrics(err, cluster, &policy, false);
 		}
 	}
 	else {
 		if (cluster->metrics_enabled) {
 			as_log_info("Disable metrics");
-			status = as_cluster_disable_metrics(err, cluster);
+			status = as_cluster_disable_metrics(err, cluster, false);
 		}
 	}
 
@@ -5616,7 +5629,7 @@ as_cluster_update(
 			pthread_mutex_lock(&cluster->metrics_lock);
 			char* old = config->app_id;
 			config->app_id = src->app_id;
-			cluster->app_id = config->app_id;
+			as_cluster_set_app_id(cluster, config->app_id);
 			cf_free(old);
 			pthread_mutex_unlock(&cluster->metrics_lock);
 		}
@@ -5629,7 +5642,7 @@ as_cluster_update(
 			pthread_mutex_lock(&cluster->metrics_lock);
 			char* old = config->app_id;
 			config->app_id = orig->app_id ? cf_strdup(orig->app_id) : NULL;
-			cluster->app_id = config->app_id;
+			as_cluster_set_app_id(cluster, config->app_id);
 			cf_free(old);
 			pthread_mutex_unlock(&cluster->metrics_lock);
 		}
@@ -5676,11 +5689,12 @@ as_cluster_update(
 
 	as_cluster_update_policies(&orig->policies, &src->policies, &config->policies, bitmap);
 
-	// Update metrics before replacing the bitmap so the previous exporter key is visible.
-	as_status status = as_cluster_update_metrics(cluster, err, &orig->policies.metrics,
-		&src->policies.metrics, &config->policies.metrics, bitmap);
+	// Install the new bitmap before metrics restart, which reads it, and pass whether the
+	// previous one set metrics.exporter.
+	bool prev_exporter_set = as_field_is_set(as->config_bitmap, AS_METRICS_EXPORTER);
 	memcpy(as->config_bitmap, bitmap, AS_CONFIG_BITMAP_SIZE);
-	return status;
+	return as_cluster_update_metrics(cluster, err, &orig->policies.metrics,
+		&src->policies.metrics, &config->policies.metrics, bitmap, prev_exporter_set);
 }
 
 static as_status

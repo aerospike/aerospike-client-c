@@ -167,7 +167,7 @@ typedef struct as_metrics_namespace_snapshot_s {
 	char* name;
 
 	/**
-	 * Command errors for this namespace since the node was initialized.
+	 * Command errors for this namespace since metrics were turned on.
 	 * Counted on each failed attempt of a sampled command.
 	 * Remainder after the split counters below. Timeouts, key busy, record too big,
 	 * and device overload are not included.
@@ -176,21 +176,21 @@ typedef struct as_metrics_namespace_snapshot_s {
 	uint64_t errors;
 
 	/**
-	 * Client timeouts (connect, socket, or total) since the node was initialized.
+	 * Client timeouts (connect, socket, or total) since metrics were turned on.
 	 * Counted on each client timeout attempt of a sampled command.
 	 * Not included in errors or server_timeouts.
 	 */
 	uint64_t client_timeouts;
 
 	/**
-	 * Server timeouts since the node was initialized.
+	 * Server timeouts since metrics were turned on.
 	 * Counted on each server timeout attempt of a sampled command.
 	 * Not included in errors or client_timeouts.
 	 */
 	uint64_t server_timeouts;
 
 	/**
-	 * Key busy errors for this namespace since the node was initialized.
+	 * Key busy errors for this namespace since metrics were turned on.
 	 * Counted on each key busy attempt of a sampled command.
 	 * Not included in errors.
 	 * Not `as_ns_metrics.key_busy_count`. See as_node_stats.key_busy_count.
@@ -198,14 +198,14 @@ typedef struct as_metrics_namespace_snapshot_s {
 	uint64_t key_busy;
 
 	/**
-	 * Record too big errors since the node was initialized.
+	 * Record too big errors since metrics were turned on.
 	 * Counted on each record too big attempt of a sampled command.
 	 * Not included in errors.
 	 */
 	uint64_t record_too_big;
 
 	/**
-	 * Device overload errors since the node was initialized.
+	 * Device overload errors since metrics were turned on.
 	 * Counted on each device overload attempt of a sampled command.
 	 * Not included in errors.
 	 */
@@ -340,7 +340,9 @@ typedef struct as_metrics_event_loop_snapshot_s {
 /**
  * Point-in-time metrics snapshot passed to each exporter.
  * Valid only for the duration of the export call. Copy fields that must be retained.
- * Counters and histogram buckets are cumulative. Gauges are the values at build time.
+ * Counters and histogram buckets are cumulative since metrics were last turned on: each
+ * off-to-on edge restarts them from zero. A policy change while metrics are on, an
+ * export, and an on-demand read do not. Gauges are the values at build time.
  *
  * Enabling metrics does not turn on usage metrics. Set `as_metrics_policy.usage_enabled`
  * for that block. See `as_metrics_policy.operational_enabled` for when operational
@@ -451,20 +453,20 @@ typedef struct as_metrics_snapshot_s {
 	uint32_t validation_auth_failures;
 
 	/**
-	 * Commands that timed out in the delay queue. Cumulative since the cluster started.
+	 * Commands that timed out in the delay queue.
 	 */
 	uint64_t delay_queue_timeout_count;
 
 	/**
-	 * User calls chosen by the operational sampler. Cumulative since the
-	 * cluster started. Increments only while operational metrics are enabled.
+	 * User calls chosen by the operational sampler. Increments only while
+	 * operational metrics are enabled.
 	 */
 	uint64_t command_count;
 
 	/**
-	 * Retries of sampled commands since the cluster started. There can be
-	 * multiple retries for one command. Increments only while operational
-	 * metrics are enabled. Same counter as `as_cluster_stats.retry_count`.
+	 * Retries of sampled commands. There can be multiple retries for one command.
+	 * Increments only while operational metrics are enabled. Counts from the same
+	 * counter as `as_cluster_stats.retry_count`, which does not restart.
 	 */
 	uint64_t retry_count;
 
@@ -715,6 +717,10 @@ typedef struct as_metrics_policy_s {
 	/**
 	 * Bucket unit for latency histograms. Elapsed time truncates to this unit, so a
 	 * sample shorter than one unit records 0 in the first bucket.
+	 *
+	 * The learn-metrics log file writes its buckets in this unit, but its header(2) has no
+	 * unit field, and existing readers assume milliseconds. Enable logs a warning when a
+	 * file writer is installed with another unit.
 	 *
 	 * Default: AS_METRICS_LATENCY_MILLISECONDS
 	 */
@@ -978,6 +984,17 @@ as_metrics_timestamp(char* str, size_t str_size);
  */
 AS_EXTERN void
 as_metrics_node_snapshot_destroy(as_metrics_node_snapshot* snapshot);
+
+/**
+ * @private
+ * Restart every counter a snapshot reports from zero. Called when metrics turn on, not
+ * when a policy change restarts metrics that are already on. Counters that legacy stats
+ * also read keep counting, and snapshots subtract their value from this call. Departed
+ * nodes not yet exported keep their samples.
+ * Called with cluster->metrics_lock held, before recording starts.
+ */
+void
+as_metrics_counters_reset(struct as_cluster_s* cluster);
 
 /**
  * @private

@@ -239,12 +239,27 @@ metrics_is_log_filename(const char* filename)
 {
 	size_t n = strlen(filename);
 
-	// metrics-YYYYMMDDHHMMSS.log
-	if (n != 26 || strncmp(filename, "metrics-", 8) != 0 || strcmp(filename + 22, ".log") != 0) {
+	// metrics-YYYYMMDDHHMMSS.log, or metrics-YYYYMMDDHHMMSS-N.log when that name was taken.
+	if (n < 26 || strncmp(filename, "metrics-", 8) != 0 || strcmp(filename + n - 4, ".log") != 0) {
 		return false;
 	}
 
 	for (int i = 8; i < 22; i++) {
+		if (filename[i] < '0' || filename[i] > '9') {
+			return false;
+		}
+	}
+
+	if (n == 26) {
+		return true;
+	}
+
+	// A suffix is '-' and at least one digit.
+	if (n < 28 || filename[22] != '-') {
+		return false;
+	}
+
+	for (size_t i = 23; i < n - 4; i++) {
 		if (filename[i] < '0' || filename[i] > '9') {
 			return false;
 		}
@@ -1679,6 +1694,29 @@ TEST(metrics_labels, "static labels are copied onto the snapshot")
 	as_metrics_policy_destroy(&policy);
 }
 
+TEST(metrics_labels_after_disable, "an on-demand snapshot after disable keeps the last enable's labels")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	as_metrics_policy_add_label(&policy, "region", "us-east");
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	as_metrics_snapshot* metrics_snapshot = NULL;
+	assert_int_eq(aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot), AEROSPIKE_OK);
+	uint32_t label_count = metrics_snapshot->label_count;
+	bool label_ok = label_count == 1 &&
+		strcmp(metrics_snapshot->labels[0].name, "region") == 0 &&
+		strcmp(metrics_snapshot->labels[0].value, "us-east") == 0;
+	as_metrics_snapshot_destroy(metrics_snapshot);
+
+	assert_int_eq(label_count, 1);
+	assert_true(label_ok);
+}
+
 TEST(metrics_file_header, "report_dir installs a camelCase metrics log")
 {
 	char dir[256];
@@ -1728,10 +1766,8 @@ TEST(metrics_file_opens_on_export, "re-enable opens a new log on the next export
 	as_status reopen_status = metrics_enable(&policy, &err);
 	int logs_after_reenable = metrics_count_logs(dir);
 
-	// The log name is metrics-YYYYMMDDHHMMSS.log. Wait so the second export
-	// does not truncate the file created by the first.
-	as_sleep(1100);
-
+	// The second file usually opens in the same second as the first. It gets a
+	// sequence suffix instead of replacing the first.
 	as_status second_disable_status = aerospike_disable_metrics(as, &err);
 	int logs_after_second_disable = metrics_count_logs(dir);
 	metrics_remove_dir(dir);
@@ -3648,6 +3684,112 @@ metrics_read_dynamic_client_config_policy(
 		yaml_body, policy, app_report_dir_empty, app_report_dir, exporter, false, false);
 }
 
+static bool
+metrics_write_file(const char* path, const char* body)
+{
+	FILE* fp = fopen(path, "w");
+
+	if (!fp) {
+		return false;
+	}
+	fputs(body, fp);
+	fclose(fp);
+	return true;
+}
+
+// Wait up to 5 seconds for tend to apply a dynamic config change that sets this
+// export interval.
+static bool
+metrics_wait_for_interval(aerospike* client, uint64_t interval_ms)
+{
+	for (int i = 0; i < 100; i++) {
+		pthread_mutex_lock(&client->cluster->metrics_lock);
+		uint64_t current = client->cluster->metrics_interval;
+		pthread_mutex_unlock(&client->cluster->metrics_lock);
+
+		if (current == interval_ms) {
+			return true;
+		}
+		as_sleep(50);
+	}
+	return false;
+}
+
+// Wait up to 5 seconds for the exporter to be called more times than calls.
+static uint32_t
+metrics_wait_for_calls(metrics_test_exporter* exporter, uint32_t calls)
+{
+	uint32_t current = 0;
+
+	for (int i = 0; i < 100; i++) {
+		current = as_load_uint32(&exporter->calls);
+
+		if (current > calls) {
+			break;
+		}
+		as_sleep(50);
+	}
+	return current;
+}
+
+TEST(metrics_dynamic_restart_keeps_exporters, "a dynamic config restart keeps added exporters and starts no file writer")
+{
+	char dir[256];
+	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
+
+	char path[512];
+	snprintf(path, sizeof(path), "%s/aerospike-metrics.yml", dir);
+	assert_true(metrics_write_file(path,
+		"version: 1.2.0\n"
+		"dynamic:\n"
+		"  metrics:\n"
+		"    enabled: true\n"
+		"    export_interval: 50ms\n"));
+
+	// The application directory would have received the file before this change.
+	as_config config;
+	as_config_init(&config);
+	as_metrics_policy_set_report_dir(&config.policies.metrics, dir);
+	as_config_provider_set(&config, path, 250);
+	config.tender_interval = 250;
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	as_metrics_policy_add_exporter(&policy, &exporter->base);
+
+	as_error err;
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	as_metrics_policy_destroy(&policy);
+	uint32_t before_restart = metrics_wait_for_calls(exporter, 0);
+
+	// A new export interval restarts metrics.
+	bool written = metrics_write_file(path,
+		"version: 1.2.0\n"
+		"dynamic:\n"
+		"  metrics:\n"
+		"    enabled: true\n"
+		"    export_interval: 60ms\n");
+	bool restarted = metrics_wait_for_interval(client, 60);
+	uint32_t at_restart = as_load_uint32(&exporter->calls);
+	uint32_t after_restart = metrics_wait_for_calls(exporter, at_restart);
+	int logs = metrics_count_logs(dir);
+
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	cf_free(exporter);
+	metrics_remove_dir(dir);
+
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_true(before_restart > 0);
+	assert_true(written);
+	assert_true(restarted);
+	assert_true(after_restart > at_restart);
+	assert_int_eq(logs, 0);
+}
+
 TEST(metrics_dynamic_config_export, "dynamic config sets export interval, exporter, and report file")
 {
 	as_metrics_policy policy;
@@ -3902,6 +4044,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_async_conn_latency);
 	suite_add(metrics_latency_unit_microseconds);
 	suite_add(metrics_labels);
+	suite_add(metrics_labels_after_disable);
 	suite_add(metrics_file_header);
 	suite_add(metrics_file_opens_on_export);
 	suite_add(metrics_file_header_microseconds);
@@ -3950,6 +4093,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_dynamic_config_enabled_and_operational);
 	suite_add(metrics_dynamic_config_sampler);
 	suite_add(metrics_dynamic_config_usage);
+	suite_add(metrics_dynamic_restart_keeps_exporters);
 	suite_add(metrics_dynamic_config_legacy_enable);
 	suite_add(metrics_dynamic_config_enabled_leaves_operational);
 }

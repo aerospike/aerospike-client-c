@@ -615,6 +615,28 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
+	 * Copy of the policy from the last aerospike_enable_metrics() call with a policy, so
+	 * that a dynamic configuration restart keeps the application's exporters, listeners
+	 * and labels. The exporters stay owned by the application. Released by
+	 * aerospike_disable_metrics() and on close. NULL otherwise.
+	 */
+	as_metrics_policy* metrics_app_policy;
+
+	/**
+	 * @private
+	 * Labels of the last enable, kept after disable for on-demand snapshots. Valid when
+	 * metrics_labels_set is true. NULL is a valid list with no labels.
+	 */
+	as_vector* metrics_labels;
+
+	/**
+	 * @private
+	 * Metrics were enabled since the client was created. See metrics_labels.
+	 */
+	bool metrics_labels_set;
+
+	/**
+	 * @private
 	 * Final samples for nodes that left, one entry per node name. Kept until
 	 * every exporter has exported the entry. On-demand snapshots copy this list
 	 * and do not clear it.
@@ -1042,17 +1064,19 @@ as_partition_shm_get_node(
 
 /**
  * @private
- * Enable the collection of metrics
+ * Enable the collection of metrics. See as_metrics_runtime_enable().
  */
 as_status
-as_cluster_enable_metrics(as_error* err, as_cluster* cluster, const as_metrics_policy* policy);
+as_cluster_enable_metrics(
+	as_error* err, as_cluster* cluster, const as_metrics_policy* policy, bool final_export
+	);
 
 /**
  * @private
- * Disable the collection of metrics
+ * Disable the collection of metrics. See as_metrics_runtime_disable().
  */
 as_status
-as_cluster_disable_metrics(as_error* err, as_cluster* cluster);
+as_cluster_disable_metrics(as_error* err, as_cluster* cluster, bool final_export);
 
 /**
  * @private

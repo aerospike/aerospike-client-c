@@ -1400,6 +1400,8 @@ TEST(metrics_failed_seed_invalid_node, "a seed that fails to connect counts as a
 	as_config_add_host(&config, "127.0.0.1", 1);
 	config.fail_if_not_connected = false;
 	config.tender_interval = 250;
+	// Windows times out a connect to a closed local port instead of refusing it.
+	config.conn_timeout_ms = 100;
 
 	aerospike* client = aerospike_new(&config);
 	as_error err;
@@ -1410,16 +1412,20 @@ TEST(metrics_failed_seed_invalid_node, "a seed that fails to connect counts as a
 	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
 	as_metrics_policy_destroy(&policy);
 
-	// Enable restarts the count, so let tend try the seed again.
-	as_sleep(config.tender_interval * 3);
-
-	as_metrics_snapshot* metrics_snapshot = NULL;
-	as_status snapshot_status = aerospike_get_metrics_snapshot(client, &err, &metrics_snapshot);
+	// Enable restarts the count, so wait up to 10 seconds for tend to try the seed again.
+	as_status snapshot_status = AEROSPIKE_OK;
 	uint32_t invalid_node_count = 0;
 
-	if (snapshot_status == AEROSPIKE_OK) {
-		invalid_node_count = metrics_snapshot->invalid_node_count;
-		as_metrics_snapshot_destroy(metrics_snapshot);
+	for (int i = 0; i < 100 && snapshot_status == AEROSPIKE_OK && invalid_node_count == 0; i++) {
+		as_sleep(100);
+
+		as_metrics_snapshot* metrics_snapshot = NULL;
+		snapshot_status = aerospike_get_metrics_snapshot(client, &err, &metrics_snapshot);
+
+		if (snapshot_status == AEROSPIKE_OK) {
+			invalid_node_count = metrics_snapshot->invalid_node_count;
+			as_metrics_snapshot_destroy(metrics_snapshot);
+		}
 	}
 	aerospike_close(client, &err);
 	aerospike_destroy(client);

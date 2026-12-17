@@ -53,6 +53,17 @@ as_info_command_node(
 
 /**
  * @private
+ * as_info_command_node() for tend. Adds no bytes to namespace metrics. See
+ * as_info_command_tend().
+ */
+as_status
+as_info_command_node_tend(
+	as_error* err, as_node* node, char* command, bool send_asis, uint64_t deadline_ms,
+	char** response
+	);
+
+/**
+ * @private
  * Asynchronously send info command to specific node.
  */
 AS_EXTERN as_status
@@ -85,6 +96,17 @@ as_info_command_host(
  */
 AS_EXTERN as_status
 as_info_command(
+	as_error* err, as_socket* sock, as_node* node, char* names, bool send_asis, uint64_t deadline_ms,
+	uint64_t max_response_length, char** values
+	);
+
+/**
+ * @private
+ * as_info_command() for tend. Adds no bytes to namespace metrics: only command-path
+ * RPCs do.
+ */
+as_status
+as_info_command_tend(
 	as_error* err, as_socket* sock, as_node* node, char* names, bool send_asis, uint64_t deadline_ms,
 	uint64_t max_response_length, char** values
 	);

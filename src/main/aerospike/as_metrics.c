@@ -1703,6 +1703,20 @@ as_metrics_export_interval_to_ms(const char* interval, uint64_t* ms)
 	return true;
 }
 
+// Bucket limits are 1, then powers of 2 up to 2^((latency_columns - 2) * latency_shift),
+// which must fit in uint64_t. See as_metrics_policy.latency_columns.
+static bool
+as_metrics_latency_layout_valid(const as_metrics_policy* policy)
+{
+	uint32_t columns = policy->latency_columns;
+	uint32_t shift = policy->latency_shift;
+
+	if (columns == 0 || shift == 0 || shift > 63) {
+		return false;
+	}
+	return columns < 2 || (columns - 2) * shift <= 63;
+}
+
 as_status
 as_metrics_runtime_enable(as_error* err, as_cluster* cluster, const as_metrics_policy* policy)
 {
@@ -1721,6 +1735,12 @@ as_metrics_runtime_enable(as_error* err, as_cluster* cluster, const as_metrics_p
 	if (policy->sampler_range < 1 || policy->sampler_threshold > policy->sampler_range) {
 		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
 			"Invalid metrics sampler: range must be >= 1 and threshold must be <= range");
+	}
+
+	if (!as_metrics_latency_layout_valid(policy)) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"Invalid metrics latency layout: latency_columns must be >= 1, latency_shift 1 to 63, "
+			"and (latency_columns - 2) * latency_shift <= 63");
 	}
 
 	uint32_t tend_ms = cluster->tend_interval;

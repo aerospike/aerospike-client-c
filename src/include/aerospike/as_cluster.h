@@ -218,7 +218,8 @@ typedef struct as_cluster_s {
 	char* cluster_name;
 	
 	/**
-	 * Application identifier.  May be null.
+	 * Application identifier. as_config.app_id when set, otherwise the user name,
+	 * otherwise "not-set". See as_cluster_set_app_id().
 	 */
 	char* app_id;
 
@@ -1076,6 +1077,25 @@ as_cluster_disable_command_latency(as_cluster* cluster);
  */
 void
 as_cluster_add_command_latency(as_cluster* cluster, as_latency_type latency_type, uint64_t elapsed_nanos);
+
+/**
+ * @private
+ * Point as_cluster.app_id at config_app_id, or fall back to the user name and
+ * then "not-set" when it is NULL. config_app_id stays owned by as_config.
+ */
+static inline void
+as_cluster_set_app_id(as_cluster* cluster, char* config_app_id)
+{
+	cluster->app_id = config_app_id;
+
+	if (!cluster->app_id) {
+		cluster->app_id = cluster->user;
+	}
+
+	if (!cluster->app_id) {
+		cluster->app_id = "not-set";
+	}
+}
 
 /**
  * @private

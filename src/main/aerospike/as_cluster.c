@@ -1009,7 +1009,7 @@ as_cluster_set_partition_size(as_cluster* cluster, as_error* err)
 
 		char* response = 0;
 		uint64_t deadline = as_socket_deadline(cluster->conn_timeout_ms);
-		status = as_info_command_node(err, node, "partitions", true, deadline, &response);
+		status = as_info_command_node_tend(err, node, "partitions", true, deadline, &response);
 
 		if (status != AEROSPIKE_OK) {
 			continue;
@@ -1233,6 +1233,7 @@ as_cluster_tend_nodes(as_cluster* cluster, as_error* err, bool is_init)
 		as_seed_snapshot_release(seeds);
 		
 		if (status != AEROSPIKE_OK) {
+			cluster->invalid_node_count += as_peers_invalid_count(&peers);
 			as_cluster_destroy_peers(&peers);
 			return status;
 		}
@@ -1251,6 +1252,7 @@ as_cluster_tend_nodes(as_cluster* cluster, as_error* err, bool is_init)
 			else {
 				status = as_cluster_init_error(&peers.invalid_hosts, err);
 			}
+			cluster->invalid_node_count += as_peers_invalid_count(&peers);
 			as_cluster_destroy_peers(&peers);
 			return status;
 		}
@@ -1948,15 +1950,7 @@ as_cluster_create(aerospike* as, as_error* err)
 	// Heap allocated cluster_name/app_id continue to be owned by as->config.
 	// Make a reference copy here.
 	cluster->cluster_name = config->cluster_name;
-	cluster->app_id = config->app_id;
-
-	if (!cluster->app_id) {
-		cluster->app_id = cluster->user;
-
-		if (!cluster->app_id) {
-			cluster->app_id = "not-set";
-		}
-	}
+	as_cluster_set_app_id(cluster, config->app_id);
 
 	cluster->event_callback = config->event_callback;
 	cluster->event_callback_udata = config->event_callback_udata;

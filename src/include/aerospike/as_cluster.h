@@ -218,7 +218,8 @@ typedef struct as_cluster_s {
 	char* cluster_name;
 	
 	/**
-	 * Application identifier.  May be null.
+	 * Application identifier. as_config.app_id when set, otherwise the user name,
+	 * otherwise "not-set". See as_cluster_set_app_id().
 	 */
 	char* app_id;
 
@@ -611,6 +612,28 @@ typedef struct as_cluster_s {
 	 * not require an exporter.
 	 */
 	struct as_metrics_runtime_s* metrics_runtime;
+
+	/**
+	 * @private
+	 * Copy of the policy from the last aerospike_enable_metrics() call with a policy, so
+	 * that a dynamic configuration restart keeps the application's exporters, listeners
+	 * and labels. The exporters stay owned by the application. Released by
+	 * aerospike_disable_metrics() and on close. NULL otherwise.
+	 */
+	as_metrics_policy* metrics_app_policy;
+
+	/**
+	 * @private
+	 * Labels of the last enable, kept after disable for on-demand snapshots. Valid when
+	 * metrics_labels_set is true. NULL is a valid list with no labels.
+	 */
+	as_vector* metrics_labels;
+
+	/**
+	 * @private
+	 * Metrics were enabled since the client was created. See metrics_labels.
+	 */
+	bool metrics_labels_set;
 
 	/**
 	 * @private
@@ -1041,17 +1064,19 @@ as_partition_shm_get_node(
 
 /**
  * @private
- * Enable the collection of metrics
+ * Enable the collection of metrics. See as_metrics_runtime_enable().
  */
 as_status
-as_cluster_enable_metrics(as_error* err, as_cluster* cluster, const as_metrics_policy* policy);
+as_cluster_enable_metrics(
+	as_error* err, as_cluster* cluster, const as_metrics_policy* policy, bool final_export
+	);
 
 /**
  * @private
- * Disable the collection of metrics
+ * Disable the collection of metrics. See as_metrics_runtime_disable().
  */
 as_status
-as_cluster_disable_metrics(as_error* err, as_cluster* cluster);
+as_cluster_disable_metrics(as_error* err, as_cluster* cluster, bool final_export);
 
 /**
  * @private
@@ -1076,6 +1101,25 @@ as_cluster_disable_command_latency(as_cluster* cluster);
  */
 void
 as_cluster_add_command_latency(as_cluster* cluster, as_latency_type latency_type, uint64_t elapsed_nanos);
+
+/**
+ * @private
+ * Point as_cluster.app_id at config_app_id, or fall back to the user name and
+ * then "not-set" when it is NULL. config_app_id stays owned by as_config.
+ */
+static inline void
+as_cluster_set_app_id(as_cluster* cluster, char* config_app_id)
+{
+	cluster->app_id = config_app_id;
+
+	if (!cluster->app_id) {
+		cluster->app_id = cluster->user;
+	}
+
+	if (!cluster->app_id) {
+		cluster->app_id = "not-set";
+	}
+}
 
 /**
  * @private

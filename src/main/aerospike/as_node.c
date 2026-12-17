@@ -138,7 +138,8 @@ as_node_send_user_agent(as_node* node)
 	as_error err;
 	uint64_t deadline_ms = as_socket_deadline(cluster->conn_timeout_ms);
 	char* response;
-	as_status status = as_info_command(&err, &node->info_socket, node, cmd, true, deadline_ms, 0, &response);
+	as_status status = as_info_command_tend(&err, &node->info_socket, node, cmd, true, deadline_ms, 0,
+		&response);
 
 	if (status != AEROSPIKE_OK) {
 		node->retry_user_agent = true;
@@ -1197,12 +1198,6 @@ as_node_get_info(as_error* err, as_node* node, const char* names, size_t names_l
 		return 0;
 	}
 	
-	as_ns_metrics* metrics = NULL;
-
-	if (as_cluster_sample_operational(node->cluster)) {
-		metrics = as_node_prepare_metrics(node, NULL);
-	}
-
 	// Reuse the buffer, read the response - first 8 bytes contains body size.
 	if (as_socket_read_deadline(err, sock, node, stack_buf, sizeof(as_proto), 0, deadline_ms, NULL) != AEROSPIKE_OK) {
 		return 0;
@@ -1210,7 +1205,6 @@ as_node_get_info(as_error* err, as_node* node, const char* names, size_t names_l
 
 	proto = (as_proto*)stack_buf;
 
-	uint64_t bytes_in = sizeof(as_proto);
 	as_status status = as_proto_parse_type(err, proto, AS_INFO_MESSAGE_TYPE);
 
 	if (status) {
@@ -1242,12 +1236,8 @@ as_node_get_info(as_error* err, as_node* node, const char* names, size_t names_l
 		return 0;
 	}
 	
-	// Only a successful info request adds bytes. See as_metrics_namespace_snapshot.bytes_in.
-	if (metrics) {
-		bytes_in += proto_sz;
-		as_node_add_bytes_out(metrics, write_size);
-		as_node_add_bytes_in(metrics, bytes_in);
-	}
+	// Tend requests add no bytes. Only command-path RPCs do. See
+	// as_metrics_namespace_snapshot.bytes_in.
 
 	// Null-terminate the response body and return it.
 	rbuf[proto_sz] = 0;

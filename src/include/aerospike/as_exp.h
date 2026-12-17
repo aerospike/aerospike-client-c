@@ -2051,7 +2051,8 @@ as_exp_destroy_base64(char* base64)
  * Create expression that sorts list.
  *
  * @param __ctx			Optional context path for nested CDT (as_cdt_ctx).
- * @param __order		Sort order (as_list_sort_flags).
+ * @param __order		Sort flags (as_list_sort_flags): AS_LIST_SORT_DEFAULT,
+ *						AS_LIST_SORT_DESCENDING or AS_LIST_SORT_DROP_DUPLICATES.
  * @param __bin			List bin or list value expression.
  * @return (list expression)
  * @ingroup expression

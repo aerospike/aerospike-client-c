@@ -955,10 +955,10 @@ as_metrics_snapshot_destroy(as_metrics_snapshot* snapshot)
 	cf_free(snapshot);
 }
 
-static as_status
-as_metrics_snapshot_create_impl(
+as_status
+as_metrics_snapshot_create(
 	as_error* err, as_cluster* cluster, as_vector* labels, as_metrics_cpu_state* cpu,
-	bool file_fields, as_metrics_snapshot** snapshot
+	as_metrics_snapshot** snapshot
 	)
 {
 	*snapshot = NULL;
@@ -1008,8 +1008,9 @@ as_metrics_snapshot_create_impl(
 	snap->latency_shift = cluster->metrics_latency_shift;
 
 	// Command latency spans retries, which can change nodes, so it is copied
-	// once for the cluster. The learn-metrics file does not write this series.
-	if (cluster->metrics_operational_enabled && !file_fields) {
+	// once for the cluster. Every exporter shares this snapshot, so it is always
+	// copied. The learn-metrics file writer does not print it.
+	if (cluster->metrics_operational_enabled) {
 		for (uint8_t i = 0; i < AS_LATENCY_TYPE_MAX; i++) {
 			as_metrics_copy_latency(&snap->command_latencies[i], cluster->command_latency[i], i);
 		}
@@ -1052,24 +1053,6 @@ as_metrics_snapshot_create_impl(
 	as_nodes_release(nodes);
 	*snapshot = snap;
 	return AEROSPIKE_OK;
-}
-
-as_status
-as_metrics_snapshot_create(
-	as_error* err, as_cluster* cluster, as_vector* labels, as_metrics_cpu_state* cpu,
-	as_metrics_snapshot** snapshot
-	)
-{
-	return as_metrics_snapshot_create_impl(err, cluster, labels, cpu, false, snapshot);
-}
-
-as_status
-as_metrics_snapshot_create_file(
-	as_error* err, as_cluster* cluster, as_vector* labels, as_metrics_cpu_state* cpu,
-	as_metrics_snapshot** snapshot
-	)
-{
-	return as_metrics_snapshot_create_impl(err, cluster, labels, cpu, true, snapshot);
 }
 
 as_status
@@ -1584,16 +1567,7 @@ as_metrics_export_prepare(
 	uint64_t** seqs, uint64_t* export_seq
 	)
 {
-	// When the file exporter is present, include the learn-metrics fields even if
-	// operational metrics are off.
-	as_status status;
-
-	if (as_metrics_runtime_has_file_exporter(rt)) {
-		status = as_metrics_snapshot_create_file(err, cluster, rt->labels, rt->cpu, snap);
-	}
-	else {
-		status = as_metrics_snapshot_create(err, cluster, rt->labels, rt->cpu, snap);
-	}
+	as_status status = as_metrics_snapshot_create(err, cluster, rt->labels, rt->cpu, snap);
 
 	if (status != AEROSPIKE_OK) {
 		return status;

@@ -924,18 +924,6 @@ as_metrics_snapshot_create(
 
 /**
  * @private
- * Learn-metrics file snapshot. Same fields as as_metrics_snapshot_create().
- * Histograms are copied only when operational metrics are enabled.
- * operational_metrics_enabled still follows the policy.
- */
-as_status
-as_metrics_snapshot_create_file(
-	as_error* err, struct as_cluster_s* cluster, as_vector* labels, as_metrics_cpu_state* cpu,
-	as_metrics_snapshot** snapshot
-	);
-
-/**
- * @private
  * Release a snapshot and every heap field it owns, including nodes_departed.
  */
 AS_EXTERN void

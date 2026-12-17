@@ -379,6 +379,15 @@ as_event_command_execute(as_event_command* cmd, as_error* err)
 {
 	cmd->total_deadline = (cmd->total_timeout > 0)? cf_getms() + cmd->total_timeout : 0;
 	cmd->command_sent_counter = 0;
+	cmd->command_begin = 0;
+
+	// Command latency runs from API entry, so it includes time waiting for the event loop
+	// and in the delay queue. A sub-command of a batch, scan or query starts its clock in
+	// as_event_command_begin().
+	if (cmd->metrics_whole_call && cmd->metrics_sample_decision &&
+		cmd->latency_type != AS_LATENCY_TYPE_NONE) {
+		cmd->command_begin = cf_getns();
+	}
 
 	as_event_loop* event_loop = cmd->event_loop;
 
@@ -432,8 +441,12 @@ as_event_prequeue_error(as_event_loop* event_loop, as_event_command* cmd, as_err
 void
 as_event_command_execute_in_loop(as_event_loop* event_loop, as_event_command* cmd)
 {
+	// A whole user call keeps the clock as_event_command_execute() started.
+	if (!cmd->metrics_whole_call) {
+		cmd->command_begin = 0;
+	}
+
 	// Initialize read buffer (buf) to be located after write buffer.
-	cmd->command_begin = 0;
 	cmd->write_offset = (uint32_t)(cmd->buf - (uint8_t*)cmd);
 	cmd->buf += cmd->write_len;
 	cmd->conn = NULL;
@@ -730,7 +743,8 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 		as_node_reserve(cmd->node);
 	}
 
-	// Command latency starts on the first attempt and includes retries.
+	// A sub-command's latency starts on its first attempt and includes retries. A whole
+	// user call started its clock in as_event_command_execute().
 	if (cmd->metrics_sample_decision && cmd->command_begin == 0 &&
 			cmd->latency_type != AS_LATENCY_TYPE_NONE) {
 		cmd->command_begin = cf_getns();

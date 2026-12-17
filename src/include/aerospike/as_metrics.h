@@ -664,7 +664,9 @@ typedef struct as_metrics_policy_s {
 	char export_interval[32];
 
 	/**
-	 * Number of elapsed time range buckets in latency histograms.
+	 * Number of elapsed time range buckets in latency histograms. Must be at least 1, and
+	 * (latency_columns - 2) * latency_shift must be at most 63, or enable fails with
+	 * AEROSPIKE_ERR_PARAM.
 	 *
 	 * Default: 7
 	 */
@@ -682,12 +684,15 @@ typedef struct as_metrics_policy_s {
 	 * <=1ms >1ms >8ms >64ms >512ms
 	 * @endcode
 	 *
+	 * Must be 1 to 63. See latency_columns.
+	 *
 	 * Default: 1
 	 */
 	uint8_t latency_shift;
 
 	/**
-	 * Bucket unit for latency histograms.
+	 * Bucket unit for latency histograms. Elapsed time truncates to this unit, so a
+	 * sample shorter than one unit records 0 in the first bucket.
 	 *
 	 * Default: AS_METRICS_LATENCY_MILLISECONDS
 	 */

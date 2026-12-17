@@ -30,6 +30,7 @@
 #include <aerospike/as_event.h>
 #include <aerospike/as_info.h>
 #include <aerospike/as_key.h>
+#include <aerospike/as_latency.h>
 #include <aerospike/as_metrics.h>
 #include <aerospike/as_metrics_internal.h>
 #include <aerospike/as_monitor.h>
@@ -586,8 +587,9 @@ metrics_identity_ok(const as_metrics_snapshot* metrics_snapshot)
 	return metrics_snapshot->nodes_departed_count == 0 && metrics_snapshot->nodes_departed == NULL;
 }
 
-// Each recorded sample is at least one unit because elapsed time rounds up, so the
-// sum is zero without samples and at least the number of samples otherwise.
+// The sum is zero without samples. Elapsed time truncates to the unit, so callers
+// record in microseconds, where every RPC takes at least one unit. Then the sum is at
+// least the number of samples.
 static bool
 metrics_latency_sum_ok(const as_metrics_latency_snapshot* latency_snapshot)
 {
@@ -1102,6 +1104,8 @@ TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
 	policy.operational_enabled = true;
+	// See metrics_latency_sum_ok().
+	policy.latency_unit = AS_METRICS_LATENCY_MICROSECONDS;
 
 	as_error err;
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
@@ -1136,6 +1140,147 @@ TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
 	assert_true(command_ok);
 	assert_true(namespace_ok);
 	assert_true(namespace_write_sum >= 2);
+}
+
+TEST(metrics_latency_truncates, "elapsed time truncates to the histogram unit")
+{
+	as_latency* latency = as_latency_create(7, 1, AS_METRICS_LATENCY_MILLISECONDS);
+
+	// 0.5 ms records 0 ms in bucket 0, and 2.9 ms records 2 ms in bucket 1 (> 1 ms).
+	as_latency_add(latency, 500000);
+	as_latency_add(latency, 2900000);
+
+	uint64_t sum = latency->sum;
+	uint64_t bucket0 = as_latency_get_bucket(latency, 0);
+	uint64_t bucket1 = as_latency_get_bucket(latency, 1);
+	as_latency_release(latency);
+
+	assert_int_eq(sum, 2);
+	assert_int_eq(bucket0, 1);
+	assert_int_eq(bucket1, 1);
+}
+
+TEST(metrics_latency_layout_rejected, "enable rejects a latency layout the histogram cannot hold")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+
+	as_error err;
+	policy.latency_columns = 0;
+	as_status no_columns = metrics_enable(&policy, &err);
+
+	policy.latency_columns = 7;
+	policy.latency_shift = 0;
+	as_status no_shift = metrics_enable(&policy, &err);
+
+	// The last bucket limit would be 2^((10 - 2) * 8) = 2^64.
+	policy.latency_columns = 10;
+	policy.latency_shift = 8;
+	as_status overflow = metrics_enable(&policy, &err);
+	bool enabled = as->cluster->metrics_enabled;
+
+	policy.latency_shift = 7;
+	as_status widest = metrics_enable(&policy, &err);
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(no_columns, AEROSPIKE_ERR_PARAM);
+	assert_int_eq(no_shift, AEROSPIKE_ERR_PARAM);
+	assert_int_eq(overflow, AEROSPIKE_ERR_PARAM);
+	assert_false(enabled);
+	assert_int_eq(widest, AEROSPIKE_OK);
+}
+
+// Bytes on the namespace-less entries, which info requests record into.
+static uint64_t
+metrics_info_bytes(const as_metrics_snapshot* metrics_snapshot)
+{
+	uint64_t total = 0;
+
+	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
+		const as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
+
+		for (uint32_t j = 0; j < node_snapshot->namespace_count; j++) {
+			const as_metrics_namespace_snapshot* ns = &node_snapshot->namespaces[j];
+
+			if (ns->name && ns->name[0] == '\0') {
+				total += ns->bytes_in + ns->bytes_out;
+			}
+		}
+	}
+	return total;
+}
+
+TEST(metrics_tend_adds_no_bytes, "tend info requests add no bytes, user info requests do")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	as_metrics_snapshot* before_snapshot = NULL;
+	assert_int_eq(aerospike_get_metrics_snapshot(as, &err, &before_snapshot), AEROSPIKE_OK);
+	uint64_t before = metrics_info_bytes(before_snapshot);
+	as_metrics_snapshot_destroy(before_snapshot);
+
+	// Let several tends run.
+	as_sleep(as->config.tender_interval * 3 + 100);
+
+	as_metrics_snapshot* tend_snapshot = NULL;
+	assert_int_eq(aerospike_get_metrics_snapshot(as, &err, &tend_snapshot), AEROSPIKE_OK);
+	uint64_t after_tend = metrics_info_bytes(tend_snapshot);
+	as_metrics_snapshot_destroy(tend_snapshot);
+
+	char* response = NULL;
+	as_status status = aerospike_info_any(as, &err, NULL, "build", &response);
+	free(response);
+
+	as_metrics_snapshot* info_snapshot = NULL;
+	assert_int_eq(aerospike_get_metrics_snapshot(as, &err, &info_snapshot), AEROSPIKE_OK);
+	uint64_t after_info = metrics_info_bytes(info_snapshot);
+	as_metrics_snapshot_destroy(info_snapshot);
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(after_tend, before);
+	assert_true(after_info > after_tend);
+}
+
+TEST(metrics_failed_seed_invalid_node, "a seed that fails to connect counts as an invalid node")
+{
+	as_config config;
+	as_config_init(&config);
+	// Nothing listens on port 1, so the connect is refused at once.
+	as_config_add_host(&config, "127.0.0.1", 1);
+	config.fail_if_not_connected = false;
+
+	aerospike* client = aerospike_new(&config);
+	as_error err;
+	as_status connect_status = aerospike_connect(client, &err);
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	as_metrics_policy_destroy(&policy);
+
+	as_metrics_snapshot* metrics_snapshot = NULL;
+	as_status snapshot_status = aerospike_get_metrics_snapshot(client, &err, &metrics_snapshot);
+	uint32_t invalid_node_count = 0;
+
+	if (snapshot_status == AEROSPIKE_OK) {
+		invalid_node_count = metrics_snapshot->invalid_node_count;
+		as_metrics_snapshot_destroy(metrics_snapshot);
+	}
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+
+	assert_int_eq(connect_status, AEROSPIKE_OK);
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_int_eq(snapshot_status, AEROSPIKE_OK);
+	assert_true(invalid_node_count >= 1);
 }
 
 TEST(metrics_rejoin_leaves_nodes_departed, "a node that rejoins before export leaves nodes_departed and keeps its counters")
@@ -3731,6 +3876,10 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_enable_leaves_operational_off);
 	suite_add(metrics_operational_namespace_latency);
 	suite_add(metrics_latency_sum);
+	suite_add(metrics_latency_truncates);
+	suite_add(metrics_latency_layout_rejected);
+	suite_add(metrics_tend_adds_no_bytes);
+	suite_add(metrics_failed_seed_invalid_node);
 	suite_add(metrics_rejoin_leaves_nodes_departed);
 	suite_add(metrics_departed_per_exporter);
 	suite_add(metrics_disable_exports_operational_latencies);

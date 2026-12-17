@@ -101,12 +101,9 @@ as_latency_add(as_latency* latency, uint64_t elapsed_nanos)
 	latency = as_latency_reserve(latency);
 	uint64_t scale = latency->unit == AS_METRICS_LATENCY_MICROSECONDS ? NS_TO_US : NS_TO_MS;
 
-	// Convert nanoseconds to the histogram unit and round up.
+	// Convert nanoseconds to the histogram unit. Integer division truncates, as the
+	// tech spec requires, so a sample shorter than one unit records 0.
 	uint64_t elapsed = elapsed_nanos / scale;
-
-	if ((elapsed_nanos - (elapsed * scale)) > 0) {
-		elapsed++;
-	}
 
 	uint8_t index = latency_bucket_index(latency, elapsed);
 	as_incr_uint64(&latency->buckets[index]);

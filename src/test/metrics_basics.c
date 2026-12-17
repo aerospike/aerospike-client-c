@@ -1264,6 +1264,81 @@ TEST(metrics_tend_adds_no_bytes, "tend info requests add no bytes, user info req
 	assert_true(after_info > after_tend);
 }
 
+// Bytes received on all of a node's namespaces.
+static uint64_t
+metrics_node_bytes_in(const as_metrics_node_snapshot* node_snapshot)
+{
+	uint64_t total = 0;
+
+	for (uint32_t i = 0; i < node_snapshot->namespace_count; i++) {
+		total += node_snapshot->namespaces[i].bytes_in;
+	}
+	return total;
+}
+
+// Command count and namespace bytes from an on-demand snapshot.
+static bool
+metrics_read_counts(uint64_t* command_count, uint64_t* bytes_in)
+{
+	as_error err;
+	as_metrics_snapshot* metrics_snapshot = NULL;
+
+	if (aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot) != AEROSPIKE_OK) {
+		return false;
+	}
+
+	*command_count = metrics_snapshot->command_count;
+	*bytes_in = 0;
+
+	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
+		*bytes_in += metrics_node_bytes_in(metrics_snapshot->nodes[i]);
+	}
+	as_metrics_snapshot_destroy(metrics_snapshot);
+	return true;
+}
+
+TEST(metrics_enable_restarts_counters, "counters restart on each enable but not on a policy change while on")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+	assert_int_eq(metrics_put(&err, "metrics-restart-1"), AEROSPIKE_OK);
+
+	// Enabling again while on is a policy change.
+	as_status reenable_status = aerospike_enable_metrics(as, &err, &policy);
+	uint64_t on_commands = 0;
+	uint64_t on_bytes = 0;
+	bool on_read = metrics_read_counts(&on_commands, &on_bytes);
+
+	// The values freeze on disable, and the next enable restarts them.
+	metrics_disable();
+	uint64_t off_commands = 0;
+	uint64_t off_bytes = 0;
+	bool off_read = metrics_read_counts(&off_commands, &off_bytes);
+
+	as_status enable_status = aerospike_enable_metrics(as, &err, &policy);
+	uint64_t new_commands = 0;
+	uint64_t new_bytes = 0;
+	bool new_read = metrics_read_counts(&new_commands, &new_bytes);
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(reenable_status, AEROSPIKE_OK);
+	assert_true(on_read);
+	assert_true(on_commands >= 1);
+	assert_true(on_bytes > 0);
+	assert_true(off_read);
+	assert_int_eq(off_commands, on_commands);
+	assert_int_eq(off_bytes, on_bytes);
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_true(new_read);
+	assert_int_eq(new_commands, 0);
+	assert_int_eq(new_bytes, 0);
+}
+
 TEST(metrics_failed_seed_invalid_node, "a seed that fails to connect counts as an invalid node")
 {
 	as_config config;
@@ -1271,6 +1346,7 @@ TEST(metrics_failed_seed_invalid_node, "a seed that fails to connect counts as a
 	// Nothing listens on port 1, so the connect is refused at once.
 	as_config_add_host(&config, "127.0.0.1", 1);
 	config.fail_if_not_connected = false;
+	config.tender_interval = 250;
 
 	aerospike* client = aerospike_new(&config);
 	as_error err;
@@ -1280,6 +1356,9 @@ TEST(metrics_failed_seed_invalid_node, "a seed that fails to connect counts as a
 	metrics_policy_init_without_default_file_exporter(&policy);
 	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
 	as_metrics_policy_destroy(&policy);
+
+	// Enable restarts the count, so let tend try the seed again.
+	as_sleep(config.tender_interval * 3);
 
 	as_metrics_snapshot* metrics_snapshot = NULL;
 	as_status snapshot_status = aerospike_get_metrics_snapshot(client, &err, &metrics_snapshot);
@@ -1302,9 +1381,17 @@ TEST(metrics_rejoin_leaves_nodes_departed, "a node that rejoins before export le
 {
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
 
 	as_error err;
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	// Counters restart on enable, so write enough keys to reach every node.
+	for (int i = 0; i < 32; i++) {
+		char key_name[32];
+		snprintf(key_name, sizeof(key_name), "metrics-rejoin-%d", i);
+		assert_int_eq(metrics_put(&err, key_name), AEROSPIKE_OK);
+	}
 
 	as_cluster* cluster = as->cluster;
 	as_node* node = as_node_get_random(cluster);
@@ -1321,23 +1408,23 @@ TEST(metrics_rejoin_leaves_nodes_departed, "a node that rejoins before export le
 	as_metrics_snapshot* departed_snapshot = NULL;
 	as_status departed_status = aerospike_get_metrics_snapshot(as, &err, &departed_snapshot);
 	uint32_t departed_count = 0;
-	uint32_t departed_opened = 0;
+	uint64_t departed_bytes = 0;
 
 	if (departed_status == AEROSPIKE_OK) {
 		departed_count = departed_snapshot->nodes_departed_count;
 
 		if (departed_count == 1) {
-			departed_opened = departed_snapshot->nodes_departed[0]->sync.opened;
+			departed_bytes = metrics_node_bytes_in(departed_snapshot->nodes_departed[0]);
 		}
 		as_metrics_snapshot_destroy(departed_snapshot);
 	}
 
 	pthread_mutex_lock(&cluster->metrics_lock);
 	as_metrics_departed_move_to_prior(cluster, node);
-	uint32_t prior_opened = 0;
+	uint64_t prior_bytes = 0;
 
 	if (node->metrics_prior) {
-		prior_opened = node->metrics_prior->sync.opened;
+		prior_bytes = metrics_node_bytes_in(node->metrics_prior);
 	}
 	pthread_mutex_unlock(&cluster->metrics_lock);
 
@@ -1366,8 +1453,8 @@ TEST(metrics_rejoin_leaves_nodes_departed, "a node that rejoins before export le
 	assert_int_eq(close_status, AEROSPIKE_OK);
 	assert_int_eq(departed_status, AEROSPIKE_OK);
 	assert_int_eq(departed_count, 1);
-	assert_true(departed_opened > 0);
-	assert_int_eq(prior_opened, departed_opened);
+	assert_true(departed_bytes > 0);
+	assert_int_eq(prior_bytes, departed_bytes);
 	assert_int_eq(rejoin_status, AEROSPIKE_OK);
 	assert_int_eq(rejoin_departed_count, 0);
 	assert_true(rejoined_found);
@@ -4038,6 +4125,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_latency_layout_rejected);
 	suite_add(metrics_tend_adds_no_bytes);
 	suite_add(metrics_failed_seed_invalid_node);
+	suite_add(metrics_enable_restarts_counters);
 	suite_add(metrics_rejoin_leaves_nodes_departed);
 	suite_add(metrics_departed_per_exporter);
 	suite_add(metrics_disable_skips_added_exporters);

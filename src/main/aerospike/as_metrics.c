@@ -1999,6 +1999,12 @@ as_metrics_runtime_enable(
 		cluster->metrics_listeners.snapshot_listener == as_metrics_writer_snapshot;
 	cluster->metrics_enabled = true;
 
+	// The header(2) file has no latency unit, so shippers read its buckets as milliseconds.
+	if (cluster->metrics_file_writer && policy->latency_unit != AS_METRICS_LATENCY_MILLISECONDS) {
+		as_log_warn("Metrics latency_unit is not milliseconds. The metrics log file does not "
+			"record the unit, so readers that expect milliseconds misread its latency buckets");
+	}
+
 	if (rt->slots->size > 0 || cluster->metrics_listeners.snapshot_listener) {
 		pthread_mutex_lock(&rt->lock);
 

@@ -699,6 +699,10 @@ typedef struct as_metrics_policy_s {
 	 * Bucket unit for latency histograms. Elapsed time truncates to this unit, so a
 	 * sample shorter than one unit records 0 in the first bucket.
 	 *
+	 * The learn-metrics log file writes its buckets in this unit, but its header(2) has no
+	 * unit field, and existing readers assume milliseconds. Enable logs a warning when a
+	 * file writer is installed with another unit.
+	 *
 	 * Default: AS_METRICS_LATENCY_MILLISECONDS
 	 */
 	as_metrics_latency_unit latency_unit;

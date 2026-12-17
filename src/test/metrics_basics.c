@@ -31,6 +31,7 @@
 #include <aerospike/as_info.h>
 #include <aerospike/as_key.h>
 #include <aerospike/as_latency.h>
+#include <aerospike/as_log.h>
 #include <aerospike/as_metrics.h>
 #include <aerospike/as_metrics_internal.h>
 #include <aerospike/as_monitor.h>
@@ -1868,6 +1869,62 @@ TEST(metrics_file_opens_on_export, "re-enable opens a new log on the next export
 	assert_int_eq(second_disable_status, AEROSPIKE_OK);
 	assert_int_eq(logs_after_second_disable, 2);
 	as_metrics_policy_destroy(&policy);
+}
+
+// Warnings about the file latency unit seen by metrics_unit_log_capture().
+static uint32_t metrics_unit_warnings;
+
+static bool
+metrics_unit_log_capture(as_log_level level, const char* func, const char* file, uint32_t line,
+	const char* fmt, ...)
+{
+	(void)func;
+	(void)file;
+	(void)line;
+
+	if (level == AS_LOG_LEVEL_WARN && strstr(fmt, "latency_unit is not milliseconds")) {
+		as_incr_uint32(&metrics_unit_warnings);
+	}
+	return true;
+}
+
+// Enable with a file writer in this unit and return how many unit warnings it logged.
+static uint32_t
+metrics_unit_warnings_on_enable(const char* dir, as_metrics_latency_unit unit)
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.latency_unit = unit;
+	policy.interval = 3600;
+	as_metrics_policy_set_report_dir(&policy, dir);
+
+	as_log_callback prev = g_as_log.callback;
+	as_store_uint32(&metrics_unit_warnings, 0);
+	as_log_set_callback(metrics_unit_log_capture);
+
+	as_error err;
+	as_status status = metrics_enable(&policy, &err);
+	as_log_set_callback(prev);
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	if (status != AEROSPIKE_OK) {
+		return UINT32_MAX;
+	}
+	return as_load_uint32(&metrics_unit_warnings);
+}
+
+TEST(metrics_file_unit_warning, "enable warns when the file writer uses a latency unit other than milliseconds")
+{
+	char dir[256];
+	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
+
+	uint32_t microseconds = metrics_unit_warnings_on_enable(dir, AS_METRICS_LATENCY_MICROSECONDS);
+	uint32_t milliseconds = metrics_unit_warnings_on_enable(dir, AS_METRICS_LATENCY_MILLISECONDS);
+	metrics_remove_dir(dir);
+
+	assert_int_eq(microseconds, 1);
+	assert_int_eq(milliseconds, 0);
 }
 
 TEST(metrics_file_header_microseconds, "file header stays latency(columns,shift) when latency_unit is microseconds")
@@ -4136,6 +4193,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_file_header);
 	suite_add(metrics_file_opens_on_export);
 	suite_add(metrics_file_header_microseconds);
+	suite_add(metrics_file_unit_warning);
 	suite_add(metrics_file_turns_operational_on);
 	suite_add(metrics_file_writes_node_conn_latency);
 	suite_add(metrics_file_omits_usage_columns);

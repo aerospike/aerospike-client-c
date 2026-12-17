@@ -820,6 +820,112 @@ as_metrics_copy_latency(as_metrics_latency_snapshot* dst, as_latency* latency, u
 	as_latency_release(latency);
 }
 
+// The node's cumulative sync and async connection counts.
+static void
+as_metrics_node_conn_stats(as_node* node, as_conn_stats* sync_stats, as_conn_stats* async_stats)
+{
+	as_conn_stats_init(sync_stats);
+	as_conn_stats_init(async_stats);
+
+	uint32_t max = node->cluster->conn_pools_per_node;
+
+	for (uint32_t i = 0; i < max; i++) {
+		as_conn_pool* pool = &node->sync_conn_pools[i];
+
+		pthread_mutex_lock(&pool->lock);
+		uint32_t in_pool = as_queue_size(&pool->queue);
+		uint32_t total = pool->queue.total;
+		pthread_mutex_unlock(&pool->lock);
+
+		sync_stats->in_pool += in_pool;
+		sync_stats->in_use += total - in_pool;
+	}
+	sync_stats->opened = as_node_get_sync_conns_opened(node);
+	sync_stats->closed = as_node_get_sync_conns_closed(node);
+	sync_stats->recovered = as_node_get_sync_conns_recovered(node);
+	sync_stats->aborted = as_node_get_sync_conns_aborted(node);
+
+	for (uint32_t i = 0; i < as_event_loop_size; i++) {
+		as_conn_stats_sum(async_stats, &node->async_conn_pools[i]);
+	}
+}
+
+static void
+as_metrics_conn_counts_set(as_node_conn_counts* dst, const as_conn_stats* src)
+{
+	dst->opened = src->opened;
+	dst->closed = src->closed;
+	dst->recovered = src->recovered;
+	dst->aborted = src->aborted;
+}
+
+// Counts since metrics were turned on. Unsigned subtraction also handles a counter
+// that wrapped. See as_node.metrics_sync_base.
+static void
+as_metrics_conn_since_enable(as_metrics_conn_snapshot* dst, const as_conn_stats* src,
+	const as_node_conn_counts* base)
+{
+	as_metrics_conn_from_stats(dst, src);
+	dst->opened -= base->opened;
+	dst->closed -= base->closed;
+	dst->recovered -= base->recovered;
+	dst->aborted -= base->aborted;
+}
+
+// Restart a node's counters on the off-to-on edge. See as_metrics_counters_reset().
+static void
+as_metrics_node_counters_reset(as_node* node)
+{
+	as_conn_stats sync_stats;
+	as_conn_stats async_stats;
+	as_metrics_node_conn_stats(node, &sync_stats, &async_stats);
+	as_metrics_conn_counts_set(&node->metrics_sync_base, &sync_stats);
+	as_metrics_conn_counts_set(&node->metrics_async_base, &async_stats);
+
+	as_store_uint32(&node->conn_open_failures, 0);
+	as_store_uint32(&node->conn_tls_handshake_failures, 0);
+	as_store_uint32(&node->conn_auth_failures, 0);
+
+	// error_count, timeout_count and key_busy_count also feed legacy stats, so they stay.
+	for (uint8_t i = 0; i < node->metrics_size; i++) {
+		as_ns_metrics* metrics = node->metrics[i];
+		as_store_uint64(&metrics->bytes_in, 0);
+		as_store_uint64(&metrics->bytes_out, 0);
+		as_store_uint64(&metrics->client_timeout_count, 0);
+		as_store_uint64(&metrics->server_timeout_count, 0);
+		as_store_uint64(&metrics->record_too_big_count, 0);
+		as_store_uint64(&metrics->device_overload_count, 0);
+		as_store_uint64(&metrics->snapshot_error_count, 0);
+		as_store_uint64(&metrics->snapshot_key_busy_count, 0);
+	}
+
+	// Counters from before the node rejoined belong to the previous enable.
+	as_metrics_node_snapshot_destroy(node->metrics_prior);
+	node->metrics_prior = NULL;
+}
+
+void
+as_metrics_counters_reset(as_cluster* cluster)
+{
+	cluster->metrics_command_count_base = as_load_uint64(&cluster->command_count);
+	cluster->metrics_retry_count_base = as_load_uint64(&cluster->retry_count);
+	cluster->metrics_delay_queue_timeout_base = as_load_uint64(&cluster->delay_queue_timeout_count);
+	cluster->invalid_node_count = 0;
+	as_store_uint64(&cluster->metrics_api_blocking, 0);
+	as_store_uint64(&cluster->metrics_api_deferred, 0);
+	as_store_uint64(&cluster->metrics_api_background, 0);
+	as_store_uint32(&cluster->metrics_validation_open_failures, 0);
+	as_store_uint32(&cluster->metrics_validation_tls_handshake_failures, 0);
+	as_store_uint32(&cluster->metrics_validation_auth_failures, 0);
+
+	as_nodes* nodes = as_nodes_reserve(cluster);
+
+	for (uint32_t i = 0; i < nodes->size; i++) {
+		as_metrics_node_counters_reset(nodes->array[i]);
+	}
+	as_nodes_release(nodes);
+}
+
 void
 as_metrics_node_snapshot_create(as_node* node, as_metrics_node_snapshot** snapshot)
 {
@@ -835,32 +941,9 @@ as_metrics_node_snapshot_create(as_node* node, as_metrics_node_snapshot** snapsh
 
 	as_conn_stats sync_stats;
 	as_conn_stats async_stats;
-	as_conn_stats_init(&sync_stats);
-	as_conn_stats_init(&async_stats);
-
-	uint32_t max = node->cluster->conn_pools_per_node;
-
-	for (uint32_t i = 0; i < max; i++) {
-		as_conn_pool* pool = &node->sync_conn_pools[i];
-
-		pthread_mutex_lock(&pool->lock);
-		uint32_t in_pool = as_queue_size(&pool->queue);
-		uint32_t total = pool->queue.total;
-		pthread_mutex_unlock(&pool->lock);
-
-		sync_stats.in_pool += in_pool;
-		sync_stats.in_use += total - in_pool;
-	}
-	sync_stats.opened = as_node_get_sync_conns_opened(node);
-	sync_stats.closed = as_node_get_sync_conns_closed(node);
-	sync_stats.recovered = as_node_get_sync_conns_recovered(node);
-	sync_stats.aborted = as_node_get_sync_conns_aborted(node);
-	as_metrics_conn_from_stats(&snap->sync, &sync_stats);
-
-	for (uint32_t i = 0; i < as_event_loop_size; i++) {
-		as_conn_stats_sum(&async_stats, &node->async_conn_pools[i]);
-	}
-	as_metrics_conn_from_stats(&snap->async, &async_stats);
+	as_metrics_node_conn_stats(node, &sync_stats, &async_stats);
+	as_metrics_conn_since_enable(&snap->sync, &sync_stats, &node->metrics_sync_base);
+	as_metrics_conn_since_enable(&snap->async, &async_stats, &node->metrics_async_base);
 
 	if (node->cluster->metrics_operational_enabled) {
 		snap->conn_open_failures = as_load_uint32(&node->conn_open_failures);
@@ -997,9 +1080,12 @@ as_metrics_snapshot_create(
 		snap->validation_auth_failures = as_load_uint32(&cluster->metrics_validation_auth_failures);
 	}
 	snap->recover_queue_size = as_cluster_recover_queue_size(cluster);
-	snap->delay_queue_timeout_count = as_cluster_get_delay_queue_timeout_count(cluster);
-	snap->command_count = as_cluster_get_command_count(cluster);
-	snap->retry_count = as_cluster_get_retry_count(cluster);
+	// Counts since metrics were turned on. See as_metrics_counters_reset().
+	snap->delay_queue_timeout_count = as_cluster_get_delay_queue_timeout_count(cluster) -
+		cluster->metrics_delay_queue_timeout_base;
+	snap->command_count = as_cluster_get_command_count(cluster) -
+		cluster->metrics_command_count_base;
+	snap->retry_count = as_cluster_get_retry_count(cluster) - cluster->metrics_retry_count_base;
 	snap->api_blocking = as_load_uint64(&cluster->metrics_api_blocking);
 	snap->api_deferred = as_load_uint64(&cluster->metrics_api_deferred);
 	snap->api_background = as_load_uint64(&cluster->metrics_api_background);
@@ -1866,6 +1952,9 @@ as_metrics_runtime_enable(
 		}
 	}
 
+	// Counters restart on the off-to-on edge only. See as_metrics_counters_reset().
+	bool turning_on = !cluster->metrics_enabled;
+
 	if (cluster->metrics_enabled || cluster->metrics_runtime) {
 		as_status status = as_metrics_runtime_disable(err, cluster, final_export);
 
@@ -1929,6 +2018,10 @@ as_metrics_runtime_enable(
 		as_node_enable_metrics(nodes->array[i], policy);
 	}
 	as_nodes_release(nodes);
+
+	if (turning_on) {
+		as_metrics_counters_reset(cluster);
+	}
 	as_cluster_enable_command_latency(cluster, policy);
 
 	if (custom_listener) {
@@ -1946,6 +2039,12 @@ as_metrics_runtime_enable(
 	cluster->metrics_file_writer = as_metrics_runtime_has_file_exporter(rt) ||
 		cluster->metrics_listeners.snapshot_listener == as_metrics_writer_snapshot;
 	cluster->metrics_enabled = true;
+
+	// The header(2) file has no latency unit, so shippers read its buckets as milliseconds.
+	if (cluster->metrics_file_writer && policy->latency_unit != AS_METRICS_LATENCY_MILLISECONDS) {
+		as_log_warn("Metrics latency_unit is not milliseconds. The metrics log file does not "
+			"record the unit, so readers that expect milliseconds misread its latency buckets");
+	}
 
 	if (rt->slots->size > 0 || cluster->metrics_listeners.snapshot_listener) {
 		pthread_mutex_lock(&rt->lock);

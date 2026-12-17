@@ -711,6 +711,16 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
+	 * command_count, retry_count and delay_queue_timeout_count when metrics were last
+	 * turned on. Legacy stats read those counters too, so a snapshot subtracts these
+	 * instead of resetting them. See as_metrics_counters_reset().
+	 */
+	uint64_t metrics_command_count_base;
+	uint64_t metrics_retry_count_base;
+	uint64_t metrics_delay_queue_timeout_base;
+
+	/**
+	 * @private
 	 * Aerospike back pointer.
 	 */
 	struct aerospike_s* as;

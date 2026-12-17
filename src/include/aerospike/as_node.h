@@ -315,6 +315,17 @@ struct as_cluster_s;
 /**
  * Server node representation.
  */
+/**
+ * @private
+ * Cumulative connection counts. See as_node.metrics_sync_base.
+ */
+typedef struct as_node_conn_counts_s {
+	uint32_t opened;
+	uint32_t closed;
+	uint32_t recovered;
+	uint32_t aborted;
+} as_node_conn_counts;
+
 typedef struct as_node_s {
 	/**
 	 * Reference count of node.
@@ -463,6 +474,15 @@ typedef struct as_node_s {
 	 * Also included in conn_open_failures.
 	 */
 	uint32_t conn_auth_failures;
+
+	/**
+	 * @private
+	 * Sync and async connection counts when metrics were last turned on. Legacy stats
+	 * read the same counts, so a metrics snapshot subtracts these instead of resetting
+	 * them. See as_metrics_counters_reset().
+	 */
+	as_node_conn_counts metrics_sync_base;
+	as_node_conn_counts metrics_async_base;
 
 	/**
 	 * Error count for this node's error_rate_window.

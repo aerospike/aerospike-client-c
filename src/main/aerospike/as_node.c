@@ -211,6 +211,8 @@ as_node_create(as_cluster* cluster, as_node_info* node_info)
 	node->conn_open_failures = 0;
 	node->conn_tls_handshake_failures = 0;
 	node->conn_auth_failures = 0;
+	memset(&node->metrics_sync_base, 0, sizeof(node->metrics_sync_base));
+	memset(&node->metrics_async_base, 0, sizeof(node->metrics_async_base));
 	node->conn_latency = NULL;
 	node->metrics_prior = NULL;
 	node->conn_iter = 0;

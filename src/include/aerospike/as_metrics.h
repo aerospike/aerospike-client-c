@@ -430,7 +430,8 @@ typedef struct as_metrics_snapshot_s {
 	uint32_t recover_queue_size;
 
 	/**
-	 * Peers that failed node validation. Cumulative since the cluster was created.
+	 * Seed and peer validation failures, one per failed attempt. A host that keeps
+	 * failing adds one each tend. Counts since metrics were turned on.
 	 */
 	uint32_t invalid_node_count;
 

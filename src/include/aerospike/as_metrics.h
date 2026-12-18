@@ -170,7 +170,9 @@ typedef struct as_metrics_namespace_snapshot_s {
 
 	/**
 	 * Command errors for this namespace since metrics were turned on.
-	 * Counted on each failed attempt of a sampled command.
+	 * Counted on each failed attempt of a sampled command. A node connection pool
+	 * that refuses a command at its connection limit counts once per command,
+	 * however many times it refuses it.
 	 * Remainder after the split counters below. Timeouts, key busy, record too big,
 	 * and device overload are not included.
 	 * Not `as_ns_metrics.error_count`. See as_node_stats.error_count.

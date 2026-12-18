@@ -4459,7 +4459,7 @@ as_batch_records_execute(
 	)
 {
 	as_cluster* cluster = as->cluster;
-	uint64_t call_begin = 0;
+	uint64_t call_begin = AS_LATENCY_NOT_STARTED;
 	bool sampled = false;
 
 	// The async entry point already counted this user batch.

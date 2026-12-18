@@ -619,7 +619,7 @@ as_metrics_writer_snapshot(as_error* err, as_cluster* cluster, void* udata)
 	}
 
 	as_metrics_snapshot* snapshot = NULL;
-	as_status status = as_metrics_snapshot_create_file(err, cluster, mw->labels, mw->cpu, &snapshot);
+	as_status status = as_metrics_snapshot_create(err, cluster, mw->labels, mw->cpu, &snapshot);
 
 	if (status != AEROSPIKE_OK) {
 		return status;
@@ -672,7 +672,7 @@ as_metrics_writer_disable(as_error* err, as_cluster* cluster, void* udata)
 
 	if (mw->legacy_active) {
 		as_metrics_snapshot* snapshot = NULL;
-		status = as_metrics_snapshot_create_file(err, cluster, mw->labels, mw->cpu, &snapshot);
+		status = as_metrics_snapshot_create(err, cluster, mw->labels, mw->cpu, &snapshot);
 
 		if (status == AEROSPIKE_OK) {
 			status = as_metrics_file_export(&mw->base, err, snapshot);

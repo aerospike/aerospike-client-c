@@ -580,6 +580,8 @@ typedef struct as_metrics_snapshot_s {
 
 /**
  * Export one snapshot. The snapshot is valid only for this call.
+ * Periodic exports run on the metrics thread without the client's metrics lock,
+ * so a slow export does not delay cluster tend.
  * Return AEROSPIKE_OK on success. The client isolates a failure to this exporter.
  * A returned error, or a call that takes longer than 10 seconds, is a failed
  * export. The client does not interrupt a slow call. After 3 consecutive failed
@@ -938,18 +940,6 @@ as_metrics_cpu_state_destroy(as_metrics_cpu_state* state);
  */
 AS_EXTERN as_status
 as_metrics_snapshot_create(
-	as_error* err, struct as_cluster_s* cluster, as_vector* labels, as_metrics_cpu_state* cpu,
-	as_metrics_snapshot** snapshot
-	);
-
-/**
- * @private
- * Learn-metrics file snapshot. Same fields as as_metrics_snapshot_create().
- * Histograms are copied only when operational metrics are enabled.
- * operational_metrics_enabled still follows the policy.
- */
-as_status
-as_metrics_snapshot_create_file(
 	as_error* err, struct as_cluster_s* cluster, as_vector* labels, as_metrics_cpu_state* cpu,
 	as_metrics_snapshot** snapshot
 	);

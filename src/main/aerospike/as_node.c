@@ -138,7 +138,8 @@ as_node_send_user_agent(as_node* node)
 	as_error err;
 	uint64_t deadline_ms = as_socket_deadline(cluster->conn_timeout_ms);
 	char* response;
-	as_status status = as_info_command(&err, &node->info_socket, node, cmd, true, deadline_ms, 0, &response);
+	as_status status = as_info_command_tend(&err, &node->info_socket, node, cmd, true, deadline_ms, 0,
+		&response);
 
 	if (status != AEROSPIKE_OK) {
 		node->retry_user_agent = true;
@@ -210,6 +211,8 @@ as_node_create(as_cluster* cluster, as_node_info* node_info)
 	node->conn_open_failures = 0;
 	node->conn_tls_handshake_failures = 0;
 	node->conn_auth_failures = 0;
+	memset(&node->metrics_sync_base, 0, sizeof(node->metrics_sync_base));
+	memset(&node->metrics_async_base, 0, sizeof(node->metrics_async_base));
 	node->conn_latency = NULL;
 	node->metrics_prior = NULL;
 	node->conn_iter = 0;
@@ -440,7 +443,7 @@ as_node_set_hostname(as_node* node, const char* hostname)
 void
 as_node_add_conn_open_failure(as_node* node)
 {
-	if (node->cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(node->cluster)) {
 		as_incr_uint32(&node->conn_open_failures);
 	}
 }
@@ -448,7 +451,7 @@ as_node_add_conn_open_failure(as_node* node)
 void
 as_node_add_conn_tls_handshake_failure(as_node* node)
 {
-	if (node->cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(node->cluster)) {
 		as_incr_uint32(&node->conn_tls_handshake_failures);
 		as_incr_uint32(&node->conn_open_failures);
 	}
@@ -457,7 +460,7 @@ as_node_add_conn_tls_handshake_failure(as_node* node)
 void
 as_node_add_conn_auth_failure(as_node* node)
 {
-	if (node->cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(node->cluster)) {
 		as_incr_uint32(&node->conn_auth_failures);
 		as_incr_uint32(&node->conn_open_failures);
 	}
@@ -699,7 +702,7 @@ as_node_create_connection(
 	// view. Re-reading the flag could leave begin at 0 if operational metrics
 	// are turned on during connection setup. See as_node_add_conn_latency().
 	// The async path is as_event_add_conn_latency().
-	bool record_conn_open = node->cluster->metrics_operational_enabled;
+	bool record_conn_open = as_cluster_operational_recording(node->cluster);
 	uint64_t begin = 0;
 
 	if (record_conn_open) {
@@ -1197,12 +1200,6 @@ as_node_get_info(as_error* err, as_node* node, const char* names, size_t names_l
 		return 0;
 	}
 	
-	as_ns_metrics* metrics = NULL;
-
-	if (as_cluster_sample_operational(node->cluster)) {
-		metrics = as_node_prepare_metrics(node, NULL);
-	}
-
 	// Reuse the buffer, read the response - first 8 bytes contains body size.
 	if (as_socket_read_deadline(err, sock, node, stack_buf, sizeof(as_proto), 0, deadline_ms, NULL) != AEROSPIKE_OK) {
 		return 0;
@@ -1210,7 +1207,6 @@ as_node_get_info(as_error* err, as_node* node, const char* names, size_t names_l
 
 	proto = (as_proto*)stack_buf;
 
-	uint64_t bytes_in = sizeof(as_proto);
 	as_status status = as_proto_parse_type(err, proto, AS_INFO_MESSAGE_TYPE);
 
 	if (status) {
@@ -1242,12 +1238,8 @@ as_node_get_info(as_error* err, as_node* node, const char* names, size_t names_l
 		return 0;
 	}
 	
-	// Only a successful info request adds bytes. See as_metrics_namespace_snapshot.bytes_in.
-	if (metrics) {
-		bytes_in += proto_sz;
-		as_node_add_bytes_out(metrics, write_size);
-		as_node_add_bytes_in(metrics, bytes_in);
-	}
+	// Tend requests add no bytes. Only command-path RPCs do. See
+	// as_metrics_namespace_snapshot.bytes_in.
 
 	// Null-terminate the response body and return it.
 	rbuf[proto_sz] = 0;
@@ -1824,7 +1816,7 @@ as_node_prepare_metrics(as_node* node, const char* ns)
 }
 
 void
-as_node_add_attempt_latency(as_ns_metrics* metrics, as_latency_type latency_type, uint64_t elapsed_nanos)
+as_node_add_rpc_latency(as_ns_metrics* metrics, as_latency_type latency_type, uint64_t elapsed_nanos)
 {
 	if (!metrics) {
 		return;
@@ -1896,7 +1888,6 @@ as_node_add_attempt_failure(as_ns_metrics* metrics, as_status status, bool serve
 	switch (status) {
 	case AEROSPIKE_OK:
 	case AEROSPIKE_ERR_RECORD_NOT_FOUND:
-	case AEROSPIKE_ERR_NO_MORE_CONNECTIONS:
 	case AEROSPIKE_MAX_ERROR_RATE:
 	case AEROSPIKE_ERR_INVALID_NODE:
 		break;

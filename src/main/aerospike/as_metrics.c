@@ -33,6 +33,7 @@
 #include <citrusleaf/cf_clock.h>
 
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdint.h>
 #include <pthread.h>
@@ -381,8 +382,13 @@ as_metrics_policy_add_label(as_metrics_policy* policy, const char* name, const c
 // Snapshot and export runtime
 //---------------------------------
 
+// A suspended exporter is retried on every AS_METRICS_EXPORTER_RETRY_INTERVAL
+// export until one export succeeds. An export that takes longer than
+// AS_METRICS_EXPORTER_TIMEOUT_MS counts as a failure, except for the built-in
+// file exporter, which has no call timeout.
 #define AS_METRICS_EXPORTER_MAX_FAILURES 3
-#define AS_METRICS_EXPORTER_SUSPEND_CYCLES 3
+#define AS_METRICS_EXPORTER_RETRY_INTERVAL 10
+#define AS_METRICS_EXPORTER_TIMEOUT_MS 10000
 
 extern char* aerospike_client_language;
 
@@ -392,7 +398,9 @@ typedef struct as_metrics_exporter_slot_s {
 	// See as_cluster.metrics_departed_seq.
 	uint64_t departed_seq;
 	uint32_t consecutive_failures;
+	// Periodic exports to skip before the next retry of a suspended exporter.
 	uint32_t suspend_remaining;
+	bool suspended;
 	bool owned;
 } as_metrics_exporter_slot;
 
@@ -698,6 +706,16 @@ as_metrics_timestamp(char* str, size_t str_size)
 		local->tm_hour, local->tm_min, local->tm_sec);
 }
 
+static void
+as_metrics_namespace_snapshot_free(as_metrics_namespace_snapshot* ns)
+{
+	cf_free(ns->name);
+
+	for (uint8_t j = 0; j < AS_LATENCY_TYPE_MAX; j++) {
+		cf_free(ns->latencies[j].buckets);
+	}
+}
+
 void
 as_metrics_node_snapshot_destroy(as_metrics_node_snapshot* snapshot)
 {
@@ -711,12 +729,7 @@ as_metrics_node_snapshot_destroy(as_metrics_node_snapshot* snapshot)
 
 	if (snapshot->namespaces) {
 		for (uint32_t i = 0; i < snapshot->namespace_count; i++) {
-			as_metrics_namespace_snapshot* ns = &snapshot->namespaces[i];
-			cf_free(ns->name);
-
-			for (uint8_t j = 0; j < AS_LATENCY_TYPE_MAX; j++) {
-				cf_free(ns->latencies[j].buckets);
-			}
+			as_metrics_namespace_snapshot_free(&snapshot->namespaces[i]);
 		}
 		cf_free(snapshot->namespaces);
 	}
@@ -748,6 +761,135 @@ as_metrics_copy_latency(as_metrics_latency_snapshot* dst, as_latency* latency, u
 	as_latency_release(latency);
 }
 
+// The node's cumulative sync and async connection counts.
+static void
+as_metrics_node_conn_stats(as_node* node, as_conn_stats* sync_stats, as_conn_stats* async_stats)
+{
+	as_conn_stats_init(sync_stats);
+	as_conn_stats_init(async_stats);
+
+	uint32_t max = node->cluster->conn_pools_per_node;
+
+	for (uint32_t i = 0; i < max; i++) {
+		as_conn_pool* pool = &node->sync_conn_pools[i];
+
+		pthread_mutex_lock(&pool->lock);
+		uint32_t in_pool = as_queue_size(&pool->queue);
+		uint32_t total = pool->queue.total;
+		pthread_mutex_unlock(&pool->lock);
+
+		sync_stats->in_pool += in_pool;
+		sync_stats->in_use += total - in_pool;
+	}
+	sync_stats->opened = as_node_get_sync_conns_opened(node);
+	sync_stats->closed = as_node_get_sync_conns_closed(node);
+	sync_stats->recovered = as_node_get_sync_conns_recovered(node);
+	sync_stats->aborted = as_node_get_sync_conns_aborted(node);
+
+	for (uint32_t i = 0; i < as_event_loop_size; i++) {
+		as_conn_stats_sum(async_stats, &node->async_conn_pools[i]);
+	}
+}
+
+static void
+as_metrics_conn_counts_set(as_node_conn_counts* dst, const as_conn_stats* src)
+{
+	dst->opened = src->opened;
+	dst->closed = src->closed;
+	dst->recovered = src->recovered;
+	dst->aborted = src->aborted;
+}
+
+// Counts since metrics were turned on. See as_node.metrics_sync_base.
+static void
+as_metrics_conn_since_enable(as_metrics_conn_snapshot* dst, const as_conn_stats* src,
+	const as_node_conn_counts* base)
+{
+	as_metrics_conn_from_stats(dst, src);
+	dst->opened -= base->opened;
+	dst->closed -= base->closed;
+	dst->recovered -= base->recovered;
+	dst->aborted -= base->aborted;
+}
+
+// Restart a node's counters on the off-to-on edge. See as_metrics_counters_reset().
+static void
+as_metrics_node_counters_reset(as_node* node)
+{
+	as_conn_stats sync_stats;
+	as_conn_stats async_stats;
+	as_metrics_node_conn_stats(node, &sync_stats, &async_stats);
+	as_metrics_conn_counts_set(&node->metrics_sync_base, &sync_stats);
+	as_metrics_conn_counts_set(&node->metrics_async_base, &async_stats);
+
+	as_store_uint32(&node->conn_open_failures, 0);
+	as_store_uint32(&node->conn_tls_handshake_failures, 0);
+	as_store_uint32(&node->conn_auth_failures, 0);
+
+	// error_count, timeout_count and key_busy_count also feed legacy stats, so they stay.
+	for (uint8_t i = 0; i < node->metrics_size; i++) {
+		as_ns_metrics* metrics = node->metrics[i];
+		as_store_uint64(&metrics->bytes_in, 0);
+		as_store_uint64(&metrics->bytes_out, 0);
+		as_store_uint64(&metrics->client_timeout_count, 0);
+		as_store_uint64(&metrics->server_timeout_count, 0);
+		as_store_uint64(&metrics->record_too_big_count, 0);
+		as_store_uint64(&metrics->device_overload_count, 0);
+		as_store_uint64(&metrics->snapshot_error_count, 0);
+		as_store_uint64(&metrics->snapshot_key_busy_count, 0);
+	}
+
+	// Counters from before the node rejoined belong to the previous enable.
+	as_metrics_node_snapshot_destroy(node->metrics_prior);
+	node->metrics_prior = NULL;
+}
+
+void
+as_metrics_counters_reset(as_cluster* cluster)
+{
+	cluster->metrics_command_count_base = as_load_uint64(&cluster->command_count);
+	cluster->metrics_retry_count_base = as_load_uint64(&cluster->retry_count);
+	cluster->metrics_delay_queue_timeout_base = as_load_uint64(&cluster->delay_queue_timeout_count);
+	cluster->invalid_node_count = 0;
+	cluster->metrics_departed_seq_base = cluster->metrics_departed_seq;
+	as_store_uint64(&cluster->metrics_api_blocking, 0);
+	as_store_uint64(&cluster->metrics_api_deferred, 0);
+	as_store_uint64(&cluster->metrics_api_background, 0);
+	as_store_uint32(&cluster->metrics_validation_open_failures, 0);
+	as_store_uint32(&cluster->metrics_validation_tls_handshake_failures, 0);
+	as_store_uint32(&cluster->metrics_validation_auth_failures, 0);
+
+	as_nodes* nodes = as_nodes_reserve(cluster);
+
+	for (uint32_t i = 0; i < nodes->size; i++) {
+		as_metrics_node_counters_reset(nodes->array[i]);
+	}
+	as_nodes_release(nodes);
+}
+
+// Whether a namespace recorded anything since metrics were turned on. The off-to-on edge
+// zeroes every field below, so a namespace with nothing recorded is left out of the snapshot.
+// See as_metrics_namespace_snapshot.
+static bool
+as_metrics_namespace_recorded(const as_metrics_namespace_snapshot* ns)
+{
+	if (ns->errors || ns->client_timeouts || ns->server_timeouts || ns->key_busy ||
+		ns->record_too_big || ns->device_overload || ns->bytes_in || ns->bytes_out) {
+		return true;
+	}
+
+	for (uint8_t j = 0; j < AS_LATENCY_TYPE_MAX; j++) {
+		const as_metrics_latency_snapshot* latency = &ns->latencies[j];
+
+		for (uint8_t k = 0; k < latency->bucket_count; k++) {
+			if (latency->buckets[k] > 0) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 void
 as_metrics_node_snapshot_create(as_node* node, as_metrics_node_snapshot** snapshot)
 {
@@ -763,32 +905,9 @@ as_metrics_node_snapshot_create(as_node* node, as_metrics_node_snapshot** snapsh
 
 	as_conn_stats sync_stats;
 	as_conn_stats async_stats;
-	as_conn_stats_init(&sync_stats);
-	as_conn_stats_init(&async_stats);
-
-	uint32_t max = node->cluster->conn_pools_per_node;
-
-	for (uint32_t i = 0; i < max; i++) {
-		as_conn_pool* pool = &node->sync_conn_pools[i];
-
-		pthread_mutex_lock(&pool->lock);
-		uint32_t in_pool = as_queue_size(&pool->queue);
-		uint32_t total = pool->queue.total;
-		pthread_mutex_unlock(&pool->lock);
-
-		sync_stats.in_pool += in_pool;
-		sync_stats.in_use += total - in_pool;
-	}
-	sync_stats.opened = as_node_get_sync_conns_opened(node);
-	sync_stats.closed = as_node_get_sync_conns_closed(node);
-	sync_stats.recovered = as_node_get_sync_conns_recovered(node);
-	sync_stats.aborted = as_node_get_sync_conns_aborted(node);
-	as_metrics_conn_from_stats(&snap->sync, &sync_stats);
-
-	for (uint32_t i = 0; i < as_event_loop_size; i++) {
-		as_conn_stats_sum(&async_stats, &node->async_conn_pools[i]);
-	}
-	as_metrics_conn_from_stats(&snap->async, &async_stats);
+	as_metrics_node_conn_stats(node, &sync_stats, &async_stats);
+	as_metrics_conn_since_enable(&snap->sync, &sync_stats, &node->metrics_sync_base);
+	as_metrics_conn_since_enable(&snap->async, &async_stats, &node->metrics_async_base);
 
 	if (node->cluster->metrics_operational_enabled) {
 		snap->conn_open_failures = as_load_uint32(&node->conn_open_failures);
@@ -831,6 +950,12 @@ as_metrics_node_snapshot_create(as_node* node, as_metrics_node_snapshot** snapsh
 
 		for (uint8_t j = 0; j < AS_LATENCY_TYPE_MAX; j++) {
 			as_metrics_copy_latency(&ns->latencies[j], metrics->latency[j], j);
+		}
+
+		// The slot is reused by the next namespace.
+		if (!as_metrics_namespace_recorded(ns)) {
+			as_metrics_namespace_snapshot_free(ns);
+			continue;
 		}
 		snap->namespace_count++;
 	}
@@ -890,7 +1015,7 @@ as_metrics_snapshot_create_impl(
 	)
 {
 	*snapshot = NULL;
-	bool operational = cluster->metrics_enabled && cluster->metrics_operational_enabled;
+	bool operational = as_cluster_operational_recording(cluster);
 	uint32_t cpu_usage = 0;
 	uint64_t mem = 0;
 
@@ -915,16 +1040,22 @@ as_metrics_snapshot_create_impl(
 	snap->mem = mem;
 	snap->invalid_node_count = cluster->invalid_node_count;
 
-	if (operational) {
+	// Disable leaves metrics_operational_enabled set, so an on-demand snapshot
+	// after disable returns the frozen values. Same rule as the node connection
+	// failure counters in as_metrics_node_snapshot_create().
+	if (cluster->metrics_operational_enabled) {
 		snap->validation_open_failures = as_load_uint32(&cluster->metrics_validation_open_failures);
 		snap->validation_tls_handshake_failures =
 			as_load_uint32(&cluster->metrics_validation_tls_handshake_failures);
 		snap->validation_auth_failures = as_load_uint32(&cluster->metrics_validation_auth_failures);
 	}
 	snap->recover_queue_size = as_cluster_recover_queue_size(cluster);
-	snap->delay_queue_timeout_count = as_cluster_get_delay_queue_timeout_count(cluster);
-	snap->command_count = as_cluster_get_command_count(cluster);
-	snap->retry_count = as_cluster_get_retry_count(cluster);
+	// Counts since metrics were turned on. See as_metrics_counters_reset().
+	snap->delay_queue_timeout_count = as_cluster_get_delay_queue_timeout_count(cluster) -
+		cluster->metrics_delay_queue_timeout_base;
+	snap->command_count = as_cluster_get_command_count(cluster) -
+		cluster->metrics_command_count_base;
+	snap->retry_count = as_cluster_get_retry_count(cluster) - cluster->metrics_retry_count_base;
 	snap->api_blocking = as_load_uint64(&cluster->metrics_api_blocking);
 	snap->api_deferred = as_load_uint64(&cluster->metrics_api_deferred);
 	snap->api_background = as_load_uint64(&cluster->metrics_api_background);
@@ -1280,7 +1411,15 @@ as_metrics_departed_move_to_prior(as_cluster* cluster, as_node* node)
 	}
 
 	as_metrics_departed* entry = as_vector_get(departed, (uint32_t)idx);
-	node->metrics_prior = entry->snap;
+
+	// Counts from before metrics were last turned on do not carry over. The node is back,
+	// so its entry is not exported as a final either.
+	if (entry->seq <= cluster->metrics_departed_seq_base) {
+		as_metrics_node_snapshot_destroy(entry->snap);
+	}
+	else {
+		node->metrics_prior = entry->snap;
+	}
 	as_vector_remove(departed, (uint32_t)idx);
 }
 
@@ -1385,7 +1524,14 @@ as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_
 		as_metrics_snapshot_set_departed(cluster, slot->departed_seq, all, all_count, subset, snap);
 
 		if (slot->exporter && slot->exporter->export_fn) {
+			uint64_t begin = cf_getms();
 			status = slot->exporter->export_fn(slot->exporter, &err, snap);
+			uint64_t elapsed = cf_getms() - begin;
+
+			if (status == AEROSPIKE_OK && !slot->owned && elapsed > AS_METRICS_EXPORTER_TIMEOUT_MS) {
+				status = AEROSPIKE_ERR_TIMEOUT;
+				as_error_update(&err, status, "Metrics export took %" PRIu64 " ms", elapsed);
+			}
 		}
 		else {
 			as_error_set_message(&err, AEROSPIKE_ERR_CLIENT, "Metrics exporter is missing an export function");
@@ -1393,18 +1539,30 @@ as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_
 
 		if (status != AEROSPIKE_OK) {
 			as_log_warn("Metrics exporter error: %s %s", as_error_string(status), err.message);
+
+			if (slot->suspended) {
+				// A failed retry keeps the exporter suspended until the next retry.
+				slot->suspend_remaining = AS_METRICS_EXPORTER_RETRY_INTERVAL - 1;
+				continue;
+			}
+
 			slot->consecutive_failures++;
 
 			if (slot->consecutive_failures >= AS_METRICS_EXPORTER_MAX_FAILURES) {
-				slot->suspend_remaining = AS_METRICS_EXPORTER_SUSPEND_CYCLES;
+				slot->suspended = true;
+				slot->suspend_remaining = AS_METRICS_EXPORTER_RETRY_INTERVAL - 1;
 				slot->consecutive_failures = 0;
-				as_log_warn("Metrics exporter suspended after %u consecutive failures",
-					AS_METRICS_EXPORTER_MAX_FAILURES);
+				as_log_warn("Metrics exporter suspended after %u consecutive failures. Retry every %u exports",
+					AS_METRICS_EXPORTER_MAX_FAILURES, AS_METRICS_EXPORTER_RETRY_INTERVAL);
 			}
 		}
 		else {
+			if (slot->suspended) {
+				as_log_info("Metrics exporter resumed");
+			}
 			slot->consecutive_failures = 0;
 			slot->suspend_remaining = 0;
+			slot->suspended = false;
 			slot->departed_seq = cluster->metrics_departed_seq;
 		}
 	}
@@ -1647,6 +1805,21 @@ as_metrics_export_interval_to_ms(const char* interval, uint64_t* ms)
 	return true;
 }
 
+// Bucket limits are 1, then powers of 2 up to 2^((latency_columns - 2) * latency_shift),
+// which must fit in uint64_t, so the exponent is at most 63. See
+// as_metrics_policy.latency_columns.
+static bool
+as_metrics_latency_layout_valid(const as_metrics_policy* policy)
+{
+	uint32_t columns = policy->latency_columns;
+	uint32_t shift = policy->latency_shift;
+
+	if (columns == 0 || shift == 0 || shift > 63) {
+		return false;
+	}
+	return columns <= 2 + 63 / shift;
+}
+
 as_status
 as_metrics_runtime_enable(as_error* err, as_cluster* cluster, const as_metrics_policy* policy)
 {
@@ -1667,6 +1840,12 @@ as_metrics_runtime_enable(as_error* err, as_cluster* cluster, const as_metrics_p
 			"Invalid metrics sampler: range must be >= 1 and threshold must be <= range");
 	}
 
+	if (!as_metrics_latency_layout_valid(policy)) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"Invalid metrics latency layout: latency_shift must be 1 to 63, and latency_columns "
+			"1 to 2 + 63 / latency_shift");
+	}
+
 	uint32_t tend_ms = cluster->tend_interval;
 
 	// An empty export_interval leaves interval_ms at 0. Fall back to the
@@ -1679,6 +1858,9 @@ as_metrics_runtime_enable(as_error* err, as_cluster* cluster, const as_metrics_p
 			interval_ms = (uint64_t)policy->interval * tend_ms;
 		}
 	}
+
+	// Counters restart on the off-to-on edge only. See as_metrics_counters_reset().
+	bool turning_on = !cluster->metrics_enabled;
 
 	if (cluster->metrics_enabled || cluster->metrics_runtime) {
 		as_status status = as_metrics_runtime_disable(err, cluster);
@@ -1743,6 +1925,10 @@ as_metrics_runtime_enable(as_error* err, as_cluster* cluster, const as_metrics_p
 		as_node_enable_metrics(nodes->array[i], policy);
 	}
 	as_nodes_release(nodes);
+
+	if (turning_on) {
+		as_metrics_counters_reset(cluster);
+	}
 	as_cluster_enable_command_latency(cluster, policy);
 
 	if (custom_listener) {

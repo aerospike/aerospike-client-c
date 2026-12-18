@@ -138,7 +138,9 @@ typedef struct as_metrics_latency_snapshot_s {
 
 /**
  * Per-namespace counters and histograms copied into a metrics snapshot.
- * Present only when operational metrics are enabled.
+ * Present only when operational metrics are enabled, and only for a namespace
+ * that recorded a sample, bytes or a failed attempt on the node since metrics
+ * were turned on. Fields with nothing recorded are zero.
  * Each failed attempt of a sampled command increments one of errors,
  * client_timeouts, server_timeouts, key_busy, record_too_big, or
  * device_overload, including an attempt that a later retry recovers. These are
@@ -152,8 +154,10 @@ typedef struct as_metrics_namespace_snapshot_s {
 	char* name;
 
 	/**
-	 * Command errors for this namespace since the node was initialized.
-	 * Counted on each failed attempt of a sampled command.
+	 * Command errors for this namespace since metrics were turned on.
+	 * Counted on each failed attempt of a sampled command. A node connection pool
+	 * that refuses a command at its connection limit counts once per command,
+	 * however many times it refuses it.
 	 * Remainder after the split counters below. Timeouts, key busy, record too big,
 	 * and device overload are not included.
 	 * Not `as_ns_metrics.error_count`. See as_node_stats.error_count.
@@ -161,21 +165,21 @@ typedef struct as_metrics_namespace_snapshot_s {
 	uint64_t errors;
 
 	/**
-	 * Client timeouts (connect, socket, or total) since the node was initialized.
+	 * Client timeouts (connect, socket, or total) since metrics were turned on.
 	 * Counted on each client timeout attempt of a sampled command.
 	 * Not included in errors or server_timeouts.
 	 */
 	uint64_t client_timeouts;
 
 	/**
-	 * Server timeouts since the node was initialized.
+	 * Server timeouts since metrics were turned on.
 	 * Counted on each server timeout attempt of a sampled command.
 	 * Not included in errors or client_timeouts.
 	 */
 	uint64_t server_timeouts;
 
 	/**
-	 * Key busy errors for this namespace since the node was initialized.
+	 * Key busy errors for this namespace since metrics were turned on.
 	 * Counted on each key busy attempt of a sampled command.
 	 * Not included in errors.
 	 * Not `as_ns_metrics.key_busy_count`. See as_node_stats.key_busy_count.
@@ -183,14 +187,14 @@ typedef struct as_metrics_namespace_snapshot_s {
 	uint64_t key_busy;
 
 	/**
-	 * Record too big errors since the node was initialized.
+	 * Record too big errors since metrics were turned on.
 	 * Counted on each record too big attempt of a sampled command.
 	 * Not included in errors.
 	 */
 	uint64_t record_too_big;
 
 	/**
-	 * Device overload errors since the node was initialized.
+	 * Device overload errors since metrics were turned on.
 	 * Counted on each device overload attempt of a sampled command.
 	 * Not included in errors.
 	 */
@@ -200,6 +204,10 @@ typedef struct as_metrics_namespace_snapshot_s {
 	 * Bytes received from the server for this namespace by sampled commands.
 	 * Added only when the RPC or batch sub-batch succeeds. A failed attempt adds
 	 * no bytes. A query or scan adds its bytes once when that node RPC completes.
+	 * A batch sub-batch with keys from several namespaces splits all of its bytes,
+	 * including headers that belong to no key, between them in proportion to the
+	 * bytes of their rows, so the namespaces add up to the bytes sent and received.
+	 * A sub-batch response with no rows adds its bytes to the empty namespace.
 	 * Same counter as `as_ns_metrics.bytes_in`.
 	 */
 	uint64_t bytes_in;
@@ -214,9 +222,11 @@ typedef struct as_metrics_namespace_snapshot_s {
 	 * Namespace latency histograms, one entry per `AS_LATENCY_TYPE_*`.
 	 * Read, write, batch, and query buckets record one sample per successful
 	 * RPC, only when operational metrics are on and the command was sampled.
-	 * A retry is a new RPC, so the sample starts at the attempt that succeeded.
-	 * A batch sub-batch re-sent to its node is one RPC that includes the
-	 * re-sends. latencies[AS_LATENCY_TYPE_CONN] is deprecated and not recorded.
+	 * The sample starts at the first attempt on the node that succeeded, so it
+	 * includes retries on that node. A retry on another node starts a new sample.
+	 * A batch sub-batch with keys from several namespaces records one sample,
+	 * with the same duration, in each of them.
+	 * latencies[AS_LATENCY_TYPE_CONN] is deprecated and not recorded.
 	 * See AS_LATENCY_TYPE_CONN. Connection-open latency is per node in
 	 * as_metrics_node_snapshot.conn_latency.
 	 * Same rules as as_ns_metrics.latency.
@@ -325,7 +335,11 @@ typedef struct as_metrics_event_loop_snapshot_s {
 /**
  * Point-in-time metrics snapshot passed to each exporter.
  * Valid only for the duration of the export call. Copy fields that must be retained.
- * Counters and histogram buckets are cumulative. Gauges are the values at build time.
+ * Counters and histogram buckets are cumulative since metrics were last turned on: each
+ * off-to-on edge restarts them from zero. A policy change while metrics are on, an
+ * export, and an on-demand read do not. Gauges, such as connections in use, queue
+ * sizes, CPU and memory, are read when the snapshot is created, so they show the value
+ * at that moment rather than a total.
  *
  * Enabling metrics does not turn on usage metrics. Set `as_metrics_policy.usage_enabled`
  * for that block. See `as_metrics_policy.operational_enabled` for when operational
@@ -391,7 +405,8 @@ typedef struct as_metrics_snapshot_s {
 	char* client_version;
 
 	/**
-	 * Application identifier. Empty string when unset.
+	 * Application identifier. as_config.app_id when set, otherwise the
+	 * authenticated user name, otherwise "not-set".
 	 */
 	char* app_id;
 
@@ -412,7 +427,8 @@ typedef struct as_metrics_snapshot_s {
 	uint32_t recover_queue_size;
 
 	/**
-	 * Add-node failures in the most recent cluster tend iteration.
+	 * Seed and peer validation failures, one per failed attempt. A host that keeps
+	 * failing adds one each tend. Counts since metrics were turned on.
 	 */
 	uint32_t invalid_node_count;
 
@@ -435,18 +451,20 @@ typedef struct as_metrics_snapshot_s {
 	uint32_t validation_auth_failures;
 
 	/**
-	 * Commands that timed out in the delay queue. Cumulative since the cluster started.
+	 * Commands that timed out in the delay queue.
 	 */
 	uint64_t delay_queue_timeout_count;
 
 	/**
-	 * Commands issued. Cumulative since the cluster started.
+	 * User calls chosen by the operational sampler. Increments only while
+	 * operational metrics are enabled.
 	 */
 	uint64_t command_count;
 
 	/**
-	 * Command retries since the cluster started. There can be multiple retries
-	 * for one command. Same counter as `as_cluster_stats.retry_count`.
+	 * Retries of sampled commands. There can be multiple retries for one command.
+	 * Increments only while operational metrics are enabled. Counts from the same
+	 * counter as `as_cluster_stats.retry_count`, which does not restart.
 	 */
 	uint64_t retry_count;
 
@@ -563,6 +581,10 @@ typedef struct as_metrics_snapshot_s {
 /**
  * Export one snapshot. The snapshot is valid only for this call.
  * Return AEROSPIKE_OK on success. The client isolates a failure to this exporter.
+ * A returned error, or a call that takes longer than 10 seconds, is a failed
+ * export. The client does not interrupt a slow call. After 3 consecutive failed
+ * exports, the exporter is suspended and retried on every 10th export until one
+ * export succeeds.
  */
 typedef as_status (*as_metrics_export_fn)(
 	struct as_metrics_exporter_s* exporter, as_error* err, const as_metrics_snapshot* snapshot);
@@ -659,7 +681,10 @@ typedef struct as_metrics_policy_s {
 	char export_interval[32];
 
 	/**
-	 * Number of elapsed time range buckets in latency histograms.
+	 * Number of elapsed time range buckets in latency histograms. Must be at least 1
+	 * and at most 2 + 63 / latency_shift, rounded down, so the last bucket limit fits
+	 * in 64 bits. For example, latency_shift 1 allows 65 columns and latency_shift 3
+	 * allows 23. Otherwise enable fails with AEROSPIKE_ERR_PARAM.
 	 *
 	 * Default: 7
 	 */
@@ -677,12 +702,15 @@ typedef struct as_metrics_policy_s {
 	 * <=1ms >1ms >8ms >64ms >512ms
 	 * @endcode
 	 *
+	 * Must be 1 to 63. See latency_columns.
+	 *
 	 * Default: 1
 	 */
 	uint8_t latency_shift;
 
 	/**
-	 * Bucket unit for latency histograms.
+	 * Bucket unit for latency histograms. Elapsed time truncates to this unit, so a
+	 * sample shorter than one unit records 0 in the first bucket.
 	 *
 	 * Default: AS_METRICS_LATENCY_MILLISECONDS
 	 */
@@ -950,6 +978,17 @@ as_metrics_node_snapshot_destroy(as_metrics_node_snapshot* snapshot);
 
 /**
  * @private
+ * Restart every counter a snapshot reports from zero. Called when metrics turn on, not
+ * when a policy change restarts metrics that are already on. Counters that legacy stats
+ * also read keep counting, and snapshots subtract their value from this call. Departed
+ * nodes not yet exported keep their samples.
+ * Called with cluster->metrics_lock held, before recording starts.
+ */
+void
+as_metrics_counters_reset(struct as_cluster_s* cluster);
+
+/**
+ * @private
  * Install exporters, keep deprecated listeners, and start the metrics thread.
  * Called with cluster->metrics_lock held.
  */
@@ -981,8 +1020,9 @@ as_metrics_departed_destroy(struct as_cluster_s* cluster);
 
 /**
  * @private
- * Move a rejoined node's nodes_departed entry to as_node.metrics_prior. Does nothing if the
- * node has no entry.
+ * Move a rejoined node's nodes_departed entry to as_node.metrics_prior. An entry from
+ * before metrics were last turned on is freed instead. Does nothing if the node has no
+ * entry.
  * Caller holds as_cluster.metrics_lock.
  */
 AS_EXTERN void

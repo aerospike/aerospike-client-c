@@ -116,10 +116,16 @@ as_info_keep_connection(as_status status)
 // Functions
 //---------------------------------
 
-as_status
-as_info_command_node(
+static as_status
+as_info_command_impl(
+	as_error* err, as_socket* sock, as_node* node, char* names, bool send_asis, uint64_t deadline_ms,
+	uint64_t max_response_length, char** values, bool record_bytes
+	);
+
+static as_status
+as_info_command_node_impl(
 	as_error* err, as_node* node, char* command, bool send_asis, uint64_t deadline_ms,
-	char** response
+	char** response, bool record_bytes
 	)
 {
 	as_socket socket;
@@ -129,7 +135,8 @@ as_info_command_node(
 		return status;
 	}
 	
-	status = as_info_command(err, &socket, node, command, send_asis, deadline_ms, 0, response);
+	status = as_info_command_impl(err, &socket, node, command, send_asis, deadline_ms, 0, response,
+		record_bytes);
 
 	if (status != AEROSPIKE_OK) {
 		if (as_info_keep_connection(status)) {
@@ -148,6 +155,24 @@ as_info_command_node(
 
 	as_node_put_connection(node, &socket);
 	return status;
+}
+
+as_status
+as_info_command_node(
+	as_error* err, as_node* node, char* command, bool send_asis, uint64_t deadline_ms,
+	char** response
+	)
+{
+	return as_info_command_node_impl(err, node, command, send_asis, deadline_ms, response, true);
+}
+
+as_status
+as_info_command_node_tend(
+	as_error* err, as_node* node, char* command, bool send_asis, uint64_t deadline_ms,
+	char** response
+	)
+{
+	return as_info_command_node_impl(err, node, command, send_asis, deadline_ms, response, false);
 }
 
 as_status
@@ -234,6 +259,28 @@ as_info_command(
 	uint64_t max_response_length, char** values
 	)
 {
+	return as_info_command_impl(err, sock, node, names, send_asis, deadline_ms, max_response_length,
+		values, true);
+}
+
+as_status
+as_info_command_tend(
+	as_error* err, as_socket* sock, as_node* node, char* names, bool send_asis, uint64_t deadline_ms,
+	uint64_t max_response_length, char** values
+	)
+{
+	return as_info_command_impl(err, sock, node, names, send_asis, deadline_ms, max_response_length,
+		values, false);
+}
+
+// Bytes count only on command-path RPCs, so a tend request passes record_bytes false. See
+// as_metrics_namespace_snapshot.bytes_in.
+static as_status
+as_info_command_impl(
+	as_error* err, as_socket* sock, as_node* node, char* names, bool send_asis, uint64_t deadline_ms,
+	uint64_t max_response_length, char** values, bool record_bytes
+	)
+{
 	*values = 0;
 	
 	size_t size = 8;  // header size.
@@ -271,7 +318,7 @@ as_info_command(
 
 	as_ns_metrics* metrics = NULL;
 
-	if (node && as_cluster_sample_operational(node->cluster)) {
+	if (record_bytes && node && as_cluster_sample_operational(node->cluster)) {
 		metrics = as_node_prepare_metrics(node, NULL);
 	}
 

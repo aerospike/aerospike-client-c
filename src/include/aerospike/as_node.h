@@ -315,6 +315,17 @@ struct as_cluster_s;
 /**
  * Server node representation.
  */
+/**
+ * @private
+ * Cumulative connection counts. See as_node.metrics_sync_base.
+ */
+typedef struct as_node_conn_counts_s {
+	uint32_t opened;
+	uint32_t closed;
+	uint32_t recovered;
+	uint32_t aborted;
+} as_node_conn_counts;
+
 typedef struct as_node_s {
 	/**
 	 * Reference count of node.
@@ -463,6 +474,15 @@ typedef struct as_node_s {
 	 * Also included in conn_open_failures.
 	 */
 	uint32_t conn_auth_failures;
+
+	/**
+	 * @private
+	 * Sync and async connection counts when metrics were last turned on. Legacy stats
+	 * read the same counts, so a metrics snapshot subtracts these instead of resetting
+	 * them. See as_metrics_counters_reset().
+	 */
+	as_node_conn_counts metrics_sync_base;
+	as_node_conn_counts metrics_async_base;
 
 	/**
 	 * Error count for this node's error_rate_window.
@@ -865,8 +885,9 @@ as_node_incr_sync_conns_aborted(as_node* node)
 /**
  * @private
  * Record connection.open.failure when operational metrics are enabled.
+ * Exported for the Windows test link.
  */
-void
+AS_EXTERN void
 as_node_add_conn_open_failure(as_node* node);
 
 /**
@@ -961,27 +982,13 @@ as_node_prepare_metrics(as_node* node, const char* ns);
 /**
  * @private
  * Record one latency sample for a successful RPC in the namespace histogram.
+ * The sample starts at the first attempt on the node that succeeded, so it
+ * includes retries on that node. A retry on another node starts a new sample.
  * Connection-open latency is as_node_add_conn_latency().
  * See as_metrics_namespace_snapshot.latencies.
  */
 void
-as_node_add_attempt_latency(as_ns_metrics* metrics, as_latency_type latency_type, uint64_t elapsed_nanos);
-
-/**
- * @private
- * Start time of a namespace latency sample. A retry is a new RPC, so the sample
- * starts at the attempt that succeeded. A batch sub-batch re-sent to its node is
- * one RPC, so its sample starts at the first send and includes the re-sends.
- * See as_metrics_namespace_snapshot.latencies.
- */
-static inline uint64_t
-as_node_rpc_latency_begin(as_latency_type latency_type, uint64_t command_begin, uint64_t attempt_begin)
-{
-	if (latency_type == AS_LATENCY_TYPE_BATCH) {
-		return command_begin;
-	}
-	return attempt_begin;
-}
+as_node_add_rpc_latency(as_ns_metrics* metrics, as_latency_type latency_type, uint64_t elapsed_nanos);
 
 /**
  * @private
@@ -1060,10 +1067,12 @@ as_node_add_error(as_node* node, const char* ns, as_ns_metrics* metrics);
  * counters. Each failed attempt increments one counter, including an attempt
  * that a later retry recovers. metrics is NULL when the command was not
  * sampled, and nothing is recorded. Record not found and failures that never
- * reached the node (no more connections, max error rate, invalid node) are not
- * counted. server_timeout applies only to AEROSPIKE_ERR_TIMEOUT. These counters
- * do not change as_node_stats.error_count, timeout_count, or key_busy_count.
- * See as_metrics_namespace_snapshot.
+ * reached the node (max error rate, invalid node) are not counted. A connection
+ * pool's refusal at its connection limit (AEROSPIKE_ERR_NO_MORE_CONNECTIONS) is
+ * an attempt, but the caller passes it only once per command, however many times
+ * the pool refuses that command. server_timeout applies only to
+ * AEROSPIKE_ERR_TIMEOUT. These counters do not change as_node_stats.error_count,
+ * timeout_count, or key_busy_count. See as_metrics_namespace_snapshot.
  */
 AS_EXTERN void
 as_node_add_attempt_failure(as_ns_metrics* metrics, as_status status, bool server_timeout);

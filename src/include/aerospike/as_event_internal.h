@@ -146,11 +146,13 @@ typedef struct as_event_command {
 	uint8_t* buf;
 	// See as_command.command_begin.
 	uint64_t command_begin;
-	// Monotonic nanoseconds at the start of this attempt. Set only when this
-	// command records namespace metrics. See as_node_rpc_latency_begin().
-	uint64_t attempt_begin;
+	// Monotonic nanoseconds at the start of the namespace latency sample.
+	// AS_LATENCY_NOT_STARTED until this command records namespace metrics.
+	// See as_node_add_rpc_latency().
+	uint64_t rpc_begin;
 	// Monotonic nanoseconds when this command started opening a new connection.
-	// 0 when no connection-open latency is recorded. See as_event_conn_begin().
+	// AS_LATENCY_NOT_STARTED when no connection-open latency is recorded.
+	// See as_event_conn_begin().
 	uint64_t conn_begin;
 	uint32_t iteration;
 	uint32_t command_sent_counter;
@@ -179,6 +181,8 @@ typedef struct as_event_command {
 	bool metrics_sample_decision;
 	// See as_command.metrics_whole_call.
 	bool metrics_whole_call;
+	// Whether a full connection pool was counted. See as_event_add_attempt_failure().
+	bool metrics_pool_refused;
 } as_event_command;
 
 typedef struct {
@@ -203,7 +207,7 @@ typedef struct as_event_executor {
 	bool valid;
 	// User-call sampler decision. Partition retries reuse it.
 	bool metrics_sample_decision;
-	// Start of the user call's cluster latency sample. 0 when not sampled.
+	// Start of the user call's cluster latency sample. AS_LATENCY_NOT_STARTED when not sampled.
 	// Partition retries reuse it. See as_cluster_add_call_latency().
 	uint64_t metrics_call_begin;
 } as_event_executor;
@@ -269,9 +273,9 @@ as_event_command_sample_key(as_event_command* cmd, const bool* batch_sampled)
 static inline void
 as_event_conn_begin(as_event_command* cmd)
 {
-	cmd->conn_begin = 0;
+	cmd->conn_begin = AS_LATENCY_NOT_STARTED;
 
-	if (cmd->cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(cmd->cluster)) {
 		cmd->conn_begin = cf_getns();
 	}
 }
@@ -280,13 +284,22 @@ as_event_conn_begin(as_event_command* cmd)
  * @private
  * Record the failure of this attempt once. Clears cmd->metrics so a later error
  * path for the same attempt does not count it again. as_event_command_begin()
- * sets it for the next attempt. See as_node_add_attempt_failure().
+ * sets it for the next attempt. A full connection pool counts once per command,
+ * including when the error callback of a command that runs out of retries passes
+ * it again. See as_node_add_attempt_failure().
  */
 static inline void
 as_event_add_attempt_failure(as_event_command* cmd, as_status status, bool server_timeout)
 {
 	as_ns_metrics* metrics = cmd->metrics;
 	cmd->metrics = NULL;
+
+	if (status == AEROSPIKE_ERR_NO_MORE_CONNECTIONS) {
+		if (cmd->metrics_pool_refused) {
+			return;
+		}
+		cmd->metrics_pool_refused = true;
+	}
 	as_node_add_attempt_failure(metrics, status, server_timeout);
 }
 

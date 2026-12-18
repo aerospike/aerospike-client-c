@@ -218,7 +218,8 @@ typedef struct as_cluster_s {
 	char* cluster_name;
 	
 	/**
-	 * Application identifier.  May be null.
+	 * Application identifier. as_config.app_id when set, otherwise the user name,
+	 * otherwise "not-set". See as_cluster_set_app_id().
 	 */
 	char* app_id;
 
@@ -445,7 +446,7 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
-	 * Count of add node failures in the most recent cluster tend iteration.
+	 * Seed and peer validation failures. See as_metrics_snapshot.invalid_node_count.
 	 */
 	uint32_t invalid_node_count;
 
@@ -630,6 +631,13 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
+	 * metrics_departed_seq when metrics were last turned on. A nodes_departed entry
+	 * at or below it holds counts from before that. See as_metrics_departed_move_to_prior().
+	 */
+	uint64_t metrics_departed_seq_base;
+
+	/**
+	 * @private
 	 * Command retry count. There can be multiple retries for a single command.
 	 * The value is cumulative and not reset per metrics interval.
 	 */
@@ -685,6 +693,16 @@ typedef struct as_cluster_s {
 	 * Recorded only when operational metrics are enabled.
 	 */
 	uint32_t metrics_validation_auth_failures;
+
+	/**
+	 * @private
+	 * command_count, retry_count and delay_queue_timeout_count when metrics were last
+	 * turned on. Legacy stats read those counters too, so a snapshot subtracts these
+	 * instead of resetting them. See as_metrics_counters_reset().
+	 */
+	uint64_t metrics_command_count_base;
+	uint64_t metrics_retry_count_base;
+	uint64_t metrics_delay_queue_timeout_base;
 
 	/**
 	 * @private
@@ -1079,6 +1097,38 @@ as_cluster_add_command_latency(as_cluster* cluster, as_latency_type latency_type
 
 /**
  * @private
+ * Point as_cluster.app_id at config_app_id, or fall back to the user name and
+ * then "not-set" when it is NULL. config_app_id stays owned by as_config.
+ */
+static inline void
+as_cluster_set_app_id(as_cluster* cluster, char* config_app_id)
+{
+	cluster->app_id = config_app_id;
+
+	if (!cluster->app_id) {
+		cluster->app_id = cluster->user;
+	}
+
+	if (!cluster->app_id) {
+		cluster->app_id = "not-set";
+	}
+}
+
+/**
+ * @private
+ * True when operational metrics are recording. Disable leaves
+ * metrics_operational_enabled set so an on-demand snapshot still returns the
+ * last values, so recording also requires metrics_enabled. That keeps
+ * operational counters frozen while metrics are disabled.
+ */
+static inline bool
+as_cluster_operational_recording(const as_cluster* cluster)
+{
+	return cluster->metrics_enabled && cluster->metrics_operational_enabled;
+}
+
+/**
+ * @private
  * True when this draw should record command-path operational metrics.
  * One call is one decision. Draw before the retry loop and reuse the result.
  */
@@ -1090,13 +1140,14 @@ as_cluster_sample_operational(as_cluster* cluster);
  * Draw the sampler once for this batch, scan, or query user call and increment
  * command count when it is sampled. Returns the sampler decision, so node
  * commands and retries of that same call can reuse it. call_begin is set to the
- * start of the call's cluster latency sample, or 0 when the call is not sampled.
+ * start of the call's cluster latency sample, or AS_LATENCY_NOT_STARTED when the
+ * call is not sampled.
  * See as_cluster_sample_operational() and as_cluster_add_call_latency().
  */
 static inline bool
 as_cluster_sample_command(as_cluster* cluster, uint64_t* call_begin)
 {
-	*call_begin = 0;
+	*call_begin = AS_LATENCY_NOT_STARTED;
 
 	if (!as_cluster_sample_operational(cluster)) {
 		return false;
@@ -1117,7 +1168,7 @@ as_cluster_sample_command(as_cluster* cluster, uint64_t* call_begin)
 static inline void
 as_cluster_add_call_latency(as_cluster* cluster, as_latency_type latency_type, uint64_t call_begin)
 {
-	if (call_begin == 0) {
+	if (call_begin == AS_LATENCY_NOT_STARTED) {
 		return;
 	}
 
@@ -1193,7 +1244,7 @@ as_cluster_add_delay_queue_timeout(as_cluster* cluster)
 static inline void
 as_cluster_add_validation_open_failure(as_cluster* cluster)
 {
-	if (cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(cluster)) {
 		as_incr_uint32(&cluster->metrics_validation_open_failures);
 	}
 }
@@ -1205,7 +1256,7 @@ as_cluster_add_validation_open_failure(as_cluster* cluster)
 static inline void
 as_cluster_add_validation_tls_handshake_failure(as_cluster* cluster)
 {
-	if (cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(cluster)) {
 		as_incr_uint32(&cluster->metrics_validation_tls_handshake_failures);
 		as_incr_uint32(&cluster->metrics_validation_open_failures);
 	}
@@ -1218,7 +1269,7 @@ as_cluster_add_validation_tls_handshake_failure(as_cluster* cluster)
 static inline void
 as_cluster_add_validation_auth_failure(as_cluster* cluster)
 {
-	if (cluster->metrics_operational_enabled) {
+	if (as_cluster_operational_recording(cluster)) {
 		as_incr_uint32(&cluster->metrics_validation_auth_failures);
 		as_incr_uint32(&cluster->metrics_validation_open_failures);
 	}

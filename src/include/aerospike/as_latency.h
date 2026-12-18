@@ -44,6 +44,13 @@ typedef uint8_t as_latency_type;
 #define AS_LATENCY_TYPE_MAX 5
 
 /**
+ * @private
+ * Start time of a latency sample that is not taken. Start times come from
+ * cf_getns(), which never returns 0.
+ */
+#define AS_LATENCY_NOT_STARTED 0
+
+/**
  * Histogram bucket unit. Default is milliseconds, matching learn-metrics.
  */
 typedef enum as_metrics_latency_unit_e {
@@ -118,14 +125,14 @@ struct as_metrics_policy_s;
  * @private
  * Allocate a zeroed latency histogram. The caller owns the initial reference.
  */
-as_latency*
+AS_EXTERN as_latency*
 as_latency_create(uint8_t columns, uint8_t shift, as_metrics_latency_unit unit);
 
 /**
  * @private
  * Add one elapsed sample. No-op when latency is NULL.
  */
-void
+AS_EXTERN void
 as_latency_add(as_latency* latency, uint64_t elapsed_nanos);
 
 /**

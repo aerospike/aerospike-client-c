@@ -97,6 +97,9 @@ as_batch_add_ns_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, ui
 void
 as_batch_ns_bytes_begin_attempt(as_command* cmd);
 
+bool
+as_batch_add_ns_latency(as_command* cmd, as_node* node, uint64_t elapsed_nanos);
+
 size_t
 as_command_user_key_size(const as_key* key)
 {
@@ -709,9 +712,9 @@ as_command_add_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, uin
 }
 
 static void
-as_command_add_latencies(as_command* cmd, as_node* node, as_ns_metrics* metrics, uint64_t attempt_begin)
+as_command_add_latencies(as_command* cmd, as_node* node, as_ns_metrics* metrics, uint64_t rpc_begin)
 {
-	if (cmd->latency_type == AS_LATENCY_TYPE_NONE || cmd->command_begin == 0) {
+	if (cmd->latency_type == AS_LATENCY_TYPE_NONE || cmd->command_begin == AS_LATENCY_NOT_STARTED) {
 		return;
 	}
 
@@ -728,13 +731,18 @@ as_command_add_latencies(as_command* cmd, as_node* node, as_ns_metrics* metrics,
 		return;
 	}
 
+	uint64_t rpc_elapsed = now - rpc_begin;
+
+	// A batch whose keys are in more than one namespace adds the sample to each of them.
+	if ((cmd->flags & AS_COMMAND_FLAGS_BATCH) && as_batch_add_ns_latency(cmd, node, rpc_elapsed)) {
+		return;
+	}
+
 	if (!metrics) {
 		metrics = as_node_prepare_metrics(node, cmd->ns);
 	}
 
-	// Namespace latency is this successful RPC. See as_node_rpc_latency_begin().
-	uint64_t rpc_begin = as_node_rpc_latency_begin(cmd->latency_type, cmd->command_begin, attempt_begin);
-	as_node_add_attempt_latency(metrics, cmd->latency_type, now - rpc_begin);
+	as_node_add_rpc_latency(metrics, cmd->latency_type, rpc_elapsed);
 }
 
 as_status
@@ -785,7 +793,7 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 	cmd->metrics_sample_decision = sampled;
 	cmd->metrics_whole_call = count_command;
 	// Command latency starts once and includes retries.
-	cmd->command_begin = 0;
+	cmd->command_begin = AS_LATENCY_NOT_STARTED;
 
 	// A null node is a single-record command. Batch, scan, and query set node
 	// on each node command and already counted the user call.
@@ -797,8 +805,15 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 		cmd->command_begin = cf_getns();
 	}
 
+	// Start of the namespace latency sample. See as_node_add_rpc_latency().
+	uint64_t rpc_begin = AS_LATENCY_NOT_STARTED;
+	// Whether a full connection pool was counted. See as_node_add_attempt_failure().
+	bool pool_refused = false;
+
 	// Execute command until successful, timed out or maximum iterations have been reached.
 	while (true) {
+		as_node* prev_node = node;
+
 		if (cmd->node) {
 			node = cmd->node;
 			ctx.is_single = false;
@@ -827,12 +842,14 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 		}
 
 		as_ns_metrics* metrics = NULL;
-		// Start of this attempt. See as_node_rpc_latency_begin().
-		uint64_t attempt_begin = 0;
 
 		if (cmd->metrics_sample_decision) {
 			metrics = as_node_prepare_metrics(node, cmd->ns);
-			attempt_begin = cf_getns();
+
+			// prev_node is only compared. See as_partition_get_node() above.
+			if (rpc_begin == AS_LATENCY_NOT_STARTED || node != prev_node) {
+				rpc_begin = cf_getns();
+			}
 		}
 
 		as_socket socket;
@@ -845,8 +862,14 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 		status = as_node_get_connection(err, node, cmd, cmd->deadline_ms, &socket, &ctx);
 
 		if (status != AEROSPIKE_OK) {
-			// A connection timeout is a client timeout.
-			as_node_add_attempt_failure(metrics, status, false);
+			// A full pool counts once per call. A connection timeout is a client timeout.
+			if (status != AEROSPIKE_ERR_NO_MORE_CONNECTIONS || !pool_refused) {
+				as_node_add_attempt_failure(metrics, status, false);
+			}
+
+			if (status == AEROSPIKE_ERR_NO_MORE_CONNECTIONS) {
+				pool_refused = true;
+			}
 
 			// Timeouts retry. A positive status such as invalid user/password does not.
 			if (status == AEROSPIKE_ERR_TIMEOUT) {
@@ -894,7 +917,7 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 
 		if (status == AEROSPIKE_OK) {
 			as_command_add_bytes(cmd, node, metrics, bytes_in);
-			as_command_add_latencies(cmd, node, metrics, attempt_begin);
+			as_command_add_latencies(cmd, node, metrics, rpc_begin);
 
 			// Reset error code if retry had occurred.
 			if (cmd->iteration > 0) {
@@ -961,7 +984,7 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 					// Do not increment error count on record not found.
 					// Add bytes and latency metrics instead.
 					as_command_add_bytes(cmd, node, metrics, bytes_in);
-					as_command_add_latencies(cmd, node, metrics, attempt_begin);
+					as_command_add_latencies(cmd, node, metrics, rpc_begin);
 					as_command_prepare_error(cmd, err);
 					break;
 

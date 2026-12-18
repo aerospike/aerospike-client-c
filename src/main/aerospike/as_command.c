@@ -862,12 +862,15 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 		status = as_node_get_connection(err, node, cmd, cmd->deadline_ms, &socket, &ctx);
 
 		if (status != AEROSPIKE_OK) {
-			// A connection timeout is a client timeout.
-			as_node_add_attempt_failure(metrics, status, false);
-
-			if (status == AEROSPIKE_ERR_NO_MORE_CONNECTIONS && !pool_refused) {
-				as_node_add_pool_refusal(metrics);
-				pool_refused = true;
+			if (status == AEROSPIKE_ERR_NO_MORE_CONNECTIONS) {
+				if (!pool_refused) {
+					as_node_add_pool_refusal(metrics);
+					pool_refused = true;
+				}
+			}
+			else {
+				// A connection timeout is a client timeout.
+				as_node_add_attempt_failure(metrics, status, false);
 			}
 
 			// Timeouts retry. A positive status such as invalid user/password does not.

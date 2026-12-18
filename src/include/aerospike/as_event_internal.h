@@ -147,7 +147,7 @@ typedef struct as_event_command {
 	// See as_command.command_begin.
 	uint64_t command_begin;
 	// Monotonic nanoseconds at the start of the namespace latency sample. Set only
-	// when this command records namespace metrics. See as_node_add_attempt_latency().
+	// when this command records namespace metrics. See as_node_add_rpc_latency().
 	uint64_t rpc_begin;
 	// Monotonic nanoseconds when this command started opening a new connection.
 	// 0 when no connection-open latency is recorded. See as_event_conn_begin().

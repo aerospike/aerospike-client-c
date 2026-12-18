@@ -1309,35 +1309,39 @@ TEST(metrics_enable_restarts_counters, "counters restart on each enable but not 
 	assert_int_eq(metrics_put(&err, "metrics-restart-1"), AEROSPIKE_OK);
 
 	// Enabling again while on is a policy change.
-	as_status reenable_status = aerospike_enable_metrics(as, &err, &policy);
-	uint64_t on_commands = 0;
-	uint64_t on_bytes = 0;
-	bool on_read = metrics_read_counts(&on_commands, &on_bytes);
+	as_status change_status = aerospike_enable_metrics(as, &err, &policy);
+	uint64_t changed_commands = 0;
+	uint64_t changed_bytes = 0;
+	bool changed_read = metrics_read_counts(&changed_commands, &changed_bytes);
 
-	// The values freeze on disable, and the next enable restarts them.
 	metrics_disable();
-	uint64_t off_commands = 0;
-	uint64_t off_bytes = 0;
-	bool off_read = metrics_read_counts(&off_commands, &off_bytes);
+	uint64_t disabled_commands = 0;
+	uint64_t disabled_bytes = 0;
+	bool disabled_read = metrics_read_counts(&disabled_commands, &disabled_bytes);
 
-	as_status enable_status = aerospike_enable_metrics(as, &err, &policy);
-	uint64_t new_commands = 0;
-	uint64_t new_bytes = 0;
-	bool new_read = metrics_read_counts(&new_commands, &new_bytes);
+	as_status reenable_status = aerospike_enable_metrics(as, &err, &policy);
+	uint64_t reenabled_commands = 0;
+	uint64_t reenabled_bytes = 0;
+	bool reenabled_read = metrics_read_counts(&reenabled_commands, &reenabled_bytes);
 	metrics_disable();
 	as_metrics_policy_destroy(&policy);
 
+	// The policy change keeps the put's command and bytes.
+	assert_int_eq(change_status, AEROSPIKE_OK);
+	assert_true(changed_read);
+	assert_true(changed_commands >= 1);
+	assert_true(changed_bytes > 0);
+
+	// Disable freezes them.
+	assert_true(disabled_read);
+	assert_int_eq(disabled_commands, changed_commands);
+	assert_int_eq(disabled_bytes, changed_bytes);
+
+	// Enabling again after disable restarts them.
 	assert_int_eq(reenable_status, AEROSPIKE_OK);
-	assert_true(on_read);
-	assert_true(on_commands >= 1);
-	assert_true(on_bytes > 0);
-	assert_true(off_read);
-	assert_int_eq(off_commands, on_commands);
-	assert_int_eq(off_bytes, on_bytes);
-	assert_int_eq(enable_status, AEROSPIKE_OK);
-	assert_true(new_read);
-	assert_int_eq(new_commands, 0);
-	assert_int_eq(new_bytes, 0);
+	assert_true(reenabled_read);
+	assert_int_eq(reenabled_commands, 0);
+	assert_int_eq(reenabled_bytes, 0);
 }
 
 TEST(metrics_failed_seed_invalid_node, "a seed that fails to connect counts as an invalid node")

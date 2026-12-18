@@ -706,6 +706,16 @@ as_metrics_timestamp(char* str, size_t str_size)
 		local->tm_hour, local->tm_min, local->tm_sec);
 }
 
+static void
+as_metrics_namespace_snapshot_free(as_metrics_namespace_snapshot* ns)
+{
+	cf_free(ns->name);
+
+	for (uint8_t j = 0; j < AS_LATENCY_TYPE_MAX; j++) {
+		cf_free(ns->latencies[j].buckets);
+	}
+}
+
 void
 as_metrics_node_snapshot_destroy(as_metrics_node_snapshot* snapshot)
 {
@@ -719,12 +729,7 @@ as_metrics_node_snapshot_destroy(as_metrics_node_snapshot* snapshot)
 
 	if (snapshot->namespaces) {
 		for (uint32_t i = 0; i < snapshot->namespace_count; i++) {
-			as_metrics_namespace_snapshot* ns = &snapshot->namespaces[i];
-			cf_free(ns->name);
-
-			for (uint8_t j = 0; j < AS_LATENCY_TYPE_MAX; j++) {
-				cf_free(ns->latencies[j].buckets);
-			}
+			as_metrics_namespace_snapshot_free(&snapshot->namespaces[i]);
 		}
 		cf_free(snapshot->namespaces);
 	}
@@ -862,6 +867,29 @@ as_metrics_counters_reset(as_cluster* cluster)
 	as_nodes_release(nodes);
 }
 
+// Whether a namespace recorded anything since metrics were turned on. The off-to-on edge
+// zeroes every field below, so a namespace with nothing recorded is left out of the snapshot.
+// See as_metrics_namespace_snapshot.
+static bool
+as_metrics_namespace_recorded(const as_metrics_namespace_snapshot* ns)
+{
+	if (ns->errors || ns->client_timeouts || ns->server_timeouts || ns->key_busy ||
+		ns->record_too_big || ns->device_overload || ns->bytes_in || ns->bytes_out) {
+		return true;
+	}
+
+	for (uint8_t j = 0; j < AS_LATENCY_TYPE_MAX; j++) {
+		const as_metrics_latency_snapshot* latency = &ns->latencies[j];
+
+		for (uint8_t k = 0; k < latency->bucket_count; k++) {
+			if (latency->buckets[k] > 0) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 void
 as_metrics_node_snapshot_create(as_node* node, as_metrics_node_snapshot** snapshot)
 {
@@ -922,6 +950,12 @@ as_metrics_node_snapshot_create(as_node* node, as_metrics_node_snapshot** snapsh
 
 		for (uint8_t j = 0; j < AS_LATENCY_TYPE_MAX; j++) {
 			as_metrics_copy_latency(&ns->latencies[j], metrics->latency[j], j);
+		}
+
+		// The slot is reused by the next namespace.
+		if (!as_metrics_namespace_recorded(ns)) {
+			as_metrics_namespace_snapshot_free(ns);
+			continue;
 		}
 		snap->namespace_count++;
 	}

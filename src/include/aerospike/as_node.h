@@ -1068,12 +1068,24 @@ as_node_add_error(as_node* node, const char* ns, as_ns_metrics* metrics);
  * that a later retry recovers. metrics is NULL when the command was not
  * sampled, and nothing is recorded. Record not found and failures that never
  * reached the node (no more connections, max error rate, invalid node) are not
- * counted. server_timeout applies only to AEROSPIKE_ERR_TIMEOUT. These counters
- * do not change as_node_stats.error_count, timeout_count, or key_busy_count.
- * See as_metrics_namespace_snapshot.
+ * counted. A full connection pool is counted once per command by
+ * as_node_add_pool_refusal() instead. server_timeout applies only to
+ * AEROSPIKE_ERR_TIMEOUT. These counters do not change as_node_stats.error_count,
+ * timeout_count, or key_busy_count. See as_metrics_namespace_snapshot.
  */
 AS_EXTERN void
 as_node_add_attempt_failure(as_ns_metrics* metrics, as_status status, bool server_timeout);
+
+/**
+ * @private
+ * Record a node connection pool's refusal at its connection limit as one failed
+ * attempt in the namespace errors of a sampled command. Call it once per
+ * command, however many times the pool refuses that command. metrics is NULL
+ * when the command was not sampled, and nothing is recorded.
+ * See as_metrics_namespace_snapshot.errors.
+ */
+void
+as_node_add_pool_refusal(as_ns_metrics* metrics);
 
 /**
  * Return command timeout count. The value is cumulative and not reset per metrics interval.

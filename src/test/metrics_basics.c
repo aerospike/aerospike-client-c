@@ -3417,6 +3417,125 @@ TEST(metrics_enable_clears_namespaces, "a namespace appears on its first recorde
 
 #define METRICS_SAMPLER_CALLS 8
 
+
+typedef struct metrics_pool_refusal_s {
+	aerospike* client;
+	as_status get_status;
+	bool get_done;
+} metrics_pool_refusal;
+
+// Read a record on the same client while the scan holds the node's only connection.
+static bool
+metrics_pool_refusal_callback(const as_val* val, void* udata)
+{
+	metrics_pool_refusal* refusal = udata;
+
+	if (!val || refusal->get_done) {
+		return true;
+	}
+
+	refusal->get_done = true;
+
+	as_policy_read read_policy;
+	as_policy_read_init(&read_policy);
+	// Each retry finds the pool full again.
+	read_policy.base.max_retries = 3;
+	read_policy.base.sleep_between_retries = 0;
+
+	as_key key;
+	as_key_init_str(&key, "test", "metrics", "metrics-pool-refusal");
+
+	as_error err;
+	as_record* rec = NULL;
+	refusal->get_status = aerospike_key_get(refusal->client, &err, &read_policy, &key, &rec);
+	as_record_destroy(rec);
+	as_key_destroy(&key);
+	return true;
+}
+
+// Namespace errors of "test", summed over the nodes of client.
+static bool
+metrics_read_test_errors(aerospike* client, uint64_t* errors)
+{
+	as_error err;
+	as_metrics_snapshot* metrics_snapshot = NULL;
+
+	if (aerospike_get_metrics_snapshot(client, &err, &metrics_snapshot) != AEROSPIKE_OK) {
+		return false;
+	}
+
+	*errors = 0;
+
+	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
+		as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
+
+		for (uint32_t j = 0; j < node_snapshot->namespace_count; j++) {
+			as_metrics_namespace_snapshot* namespace_snapshot = &node_snapshot->namespaces[j];
+
+			if (namespace_snapshot->name && strcmp(namespace_snapshot->name, "test") == 0) {
+				*errors += namespace_snapshot->errors;
+			}
+		}
+	}
+	as_metrics_snapshot_destroy(metrics_snapshot);
+	return true;
+}
+
+TEST(metrics_pool_refusal_once, "a full connection pool counts one namespace error per call however often it refuses")
+{
+	as_error err;
+	assert_int_eq(metrics_put(&err, "metrics-pool-refusal"), AEROSPIKE_OK);
+
+	as_config config;
+	as_config_init(&config);
+	config.max_conns_per_node = 1;
+	config.conn_pools_per_node = 1;
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	as_metrics_policy_destroy(&policy);
+
+	uint64_t before = 0;
+	bool before_ok = metrics_read_test_errors(client, &before);
+
+	as_policy_scan scan_policy;
+	as_policy_scan_init(&scan_policy);
+	scan_policy.max_records = 1;
+
+	as_scan scan;
+	as_scan_init(&scan, "test", "metrics");
+
+	metrics_pool_refusal refusal = {
+		.client = client,
+		.get_status = AEROSPIKE_OK,
+		.get_done = false
+	};
+	as_status scan_status = aerospike_scan_foreach(client, &err, &scan_policy, &scan,
+		metrics_pool_refusal_callback, &refusal);
+	as_scan_destroy(&scan);
+
+	uint64_t after = 0;
+	bool after_ok = metrics_read_test_errors(client, &after);
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_int_eq(scan_status, AEROSPIKE_OK);
+	assert_true(refusal.get_done);
+	assert_true(before_ok && after_ok);
+
+	// With more than one node, the key can be on a node the scan is not using.
+	if (refusal.get_status != AEROSPIKE_ERR_NO_MORE_CONNECTIONS) {
+		info("Skip because the key's node had a free connection");
+		return;
+	}
+	assert_int_eq(after - before, 1);
+}
+
 TEST(metrics_scan_query_sample_once, "scan and query node commands reuse the user-call sampler decision")
 {
 	as_metrics_policy policy;
@@ -4125,6 +4244,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_async_batch_mixed_namespace_bytes);
 	suite_add(metrics_batch_keys_mixed_namespace_bytes);
 	suite_add(metrics_enable_clears_namespaces);
+	suite_add(metrics_pool_refusal_once);
 	suite_add(metrics_scan_query_sample_once);
 	suite_add(metrics_async_scan_query_sample_once);
 	suite_add(metrics_attempt_failure_split);

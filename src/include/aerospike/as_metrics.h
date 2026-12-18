@@ -415,7 +415,8 @@ typedef struct as_metrics_snapshot_s {
 	uint32_t recover_queue_size;
 
 	/**
-	 * Add-node failures in the most recent cluster tend iteration.
+	 * Seed and peer validation failures, one per failed attempt. A host that keeps
+	 * failing adds one each tend. Counts since metrics were turned on.
 	 */
 	uint32_t invalid_node_count;
 
@@ -443,13 +444,15 @@ typedef struct as_metrics_snapshot_s {
 	uint64_t delay_queue_timeout_count;
 
 	/**
-	 * Commands issued.
+	 * User calls chosen by the operational sampler. Increments only while
+	 * operational metrics are enabled.
 	 */
 	uint64_t command_count;
 
 	/**
-	 * Command retries. There can be multiple retries for one command. Counts from
-	 * the same counter as `as_cluster_stats.retry_count`, which does not restart.
+	 * Retries of sampled commands. There can be multiple retries for one command.
+	 * Increments only while operational metrics are enabled. Counts from the same
+	 * counter as `as_cluster_stats.retry_count`, which does not restart.
 	 */
 	uint64_t retry_count;
 

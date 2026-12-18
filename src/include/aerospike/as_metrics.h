@@ -1070,8 +1070,9 @@ as_metrics_departed_destroy(struct as_cluster_s* cluster);
 
 /**
  * @private
- * Move a rejoined node's nodes_departed entry to as_node.metrics_prior. Does nothing if the
- * node has no entry.
+ * Move a rejoined node's nodes_departed entry to as_node.metrics_prior. An entry from
+ * before metrics were last turned on is freed instead. Does nothing if the node has no
+ * entry.
  * Caller holds as_cluster.metrics_lock.
  */
 AS_EXTERN void

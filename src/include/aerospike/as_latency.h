@@ -44,6 +44,13 @@ typedef uint8_t as_latency_type;
 #define AS_LATENCY_TYPE_MAX 5
 
 /**
+ * @private
+ * Start time of a latency sample that is not taken. Start times come from
+ * cf_getns(), which never returns 0.
+ */
+#define AS_LATENCY_NOT_STARTED 0
+
+/**
  * Histogram bucket unit. Default is milliseconds, matching learn-metrics.
  */
 typedef enum as_metrics_latency_unit_e {

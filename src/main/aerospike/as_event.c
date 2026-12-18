@@ -380,7 +380,7 @@ as_event_command_execute(as_event_command* cmd, as_error* err)
 {
 	cmd->total_deadline = (cmd->total_timeout > 0)? cf_getms() + cmd->total_timeout : 0;
 	cmd->command_sent_counter = 0;
-	cmd->command_begin = 0;
+	cmd->command_begin = AS_LATENCY_NOT_STARTED;
 
 	// Command latency runs from API entry, so it includes time waiting for the event loop
 	// and in the delay queue. A sub-command of a batch, scan or query starts its clock in
@@ -444,9 +444,9 @@ as_event_command_execute_in_loop(as_event_loop* event_loop, as_event_command* cm
 {
 	// A whole user call keeps the clock as_event_command_execute() started.
 	if (!cmd->metrics_whole_call) {
-		cmd->command_begin = 0;
+		cmd->command_begin = AS_LATENCY_NOT_STARTED;
 	}
-	cmd->rpc_begin = 0;
+	cmd->rpc_begin = AS_LATENCY_NOT_STARTED;
 	cmd->metrics_pool_refused = false;
 
 	// Initialize read buffer (buf) to be located after write buffer.
@@ -640,7 +640,7 @@ as_event_add_attempt_error(as_event_command* cmd, as_error* err)
 static inline void
 as_event_add_success_latency(as_event_command* cmd)
 {
-	if (cmd->latency_type == AS_LATENCY_TYPE_NONE || cmd->command_begin == 0) {
+	if (cmd->latency_type == AS_LATENCY_TYPE_NONE || cmd->command_begin == AS_LATENCY_NOT_STARTED) {
 		return;
 	}
 
@@ -675,12 +675,12 @@ as_event_add_success_latency(as_event_command* cmd)
 static void
 as_event_add_conn_latency(as_event_command* cmd)
 {
-	if (cmd->conn_begin == 0) {
+	if (cmd->conn_begin == AS_LATENCY_NOT_STARTED) {
 		return;
 	}
 
 	uint64_t elapsed = cf_getns() - cmd->conn_begin;
-	cmd->conn_begin = 0;
+	cmd->conn_begin = AS_LATENCY_NOT_STARTED;
 
 	// Same histogram and gate as as_node_create_connection().
 	if (as_cluster_operational_recording(cmd->cluster)) {
@@ -756,7 +756,7 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 
 	// A sub-command's latency starts on its first attempt and includes retries. A whole
 	// user call started its clock in as_event_command_execute().
-	if (cmd->metrics_sample_decision && cmd->command_begin == 0 &&
+	if (cmd->metrics_sample_decision && cmd->command_begin == AS_LATENCY_NOT_STARTED &&
 			cmd->latency_type != AS_LATENCY_TYPE_NONE) {
 		cmd->command_begin = cf_getns();
 	}
@@ -765,7 +765,7 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 		cmd->metrics = as_node_prepare_metrics(cmd->node, cmd->ns);
 
 		// See as_node_add_rpc_latency().
-		if (cmd->rpc_begin == 0 || cmd->node != prev_node) {
+		if (cmd->rpc_begin == AS_LATENCY_NOT_STARTED || cmd->node != prev_node) {
 			cmd->rpc_begin = cf_getns();
 		}
 	}
@@ -2609,7 +2609,7 @@ as_event_recover_connection(as_event_command* cmd)
 	// Draining the socket is not a successful command. Leave the clock unset
 	// so recovery does not record command or namespace latency.
 	// See as_event_add_success_latency().
-	recover->command_begin = 0;
+	recover->command_begin = AS_LATENCY_NOT_STARTED;
 	recover->flags = cmd->flags & AS_ASYNC_FLAGS_READ;
 	recover->txn = NULL;
 	recover->ubuf = NULL;

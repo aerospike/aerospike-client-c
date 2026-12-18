@@ -260,8 +260,6 @@ typedef struct as_command_s {
 	// Elapsed time is cf_getns() minus this value and includes retries.
 	// A successful command records that elapsed time as v3 command latency
 	// when metrics_whole_call is true.
-	// Namespace latency starts here only for a batch sub-batch.
-	// See as_node_rpc_latency_begin().
 	uint64_t command_begin;
 	uint64_t deadline_ms;
 	uint32_t socket_timeout;

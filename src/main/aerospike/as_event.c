@@ -61,7 +61,7 @@ static pthread_mutex_t as_event_lock = PTHREAD_MUTEX_INITIALIZER;
 as_status aerospike_library_init(as_error* err);
 int as_batch_retry_async(as_event_command* cmd, bool timeout);
 bool as_batch_async_add_ns_bytes(as_event_command* cmd);
-void as_batch_async_ns_bytes_begin_attempt(as_event_command* cmd);
+bool as_batch_async_add_ns_latency(as_event_command* cmd, uint64_t elapsed_nanos);
 void aerospike_destroy_internal(aerospike* as);
 static void as_event_recover_abort(as_event_command* cmd);
 static bool as_event_recover_connection(as_event_command* cmd);
@@ -445,6 +445,7 @@ as_event_command_execute_in_loop(as_event_loop* event_loop, as_event_command* cm
 	if (!cmd->metrics_whole_call) {
 		cmd->command_begin = 0;
 	}
+	cmd->rpc_begin = 0;
 
 	// Initialize read buffer (buf) to be located after write buffer.
 	cmd->write_offset = (uint32_t)(cmd->buf - (uint8_t*)cmd);
@@ -606,7 +607,7 @@ as_event_add_bytes(as_event_command* cmd)
 		return;
 	}
 
-	// A batch whose keys are in more than one namespace splits its bytes between them.
+	// A batch whose keys are in more than one namespace adds its bytes to each of them.
 	if (cmd->type == AS_ASYNC_TYPE_BATCH && as_batch_async_add_ns_bytes(cmd)) {
 		return;
 	}
@@ -653,15 +654,20 @@ as_event_add_success_latency(as_event_command* cmd)
 		return;
 	}
 
+	uint64_t rpc_elapsed = now - cmd->rpc_begin;
+
+	// See as_command_add_latencies().
+	if (cmd->type == AS_ASYNC_TYPE_BATCH && as_batch_async_add_ns_latency(cmd, rpc_elapsed)) {
+		return;
+	}
+
 	as_ns_metrics* metrics = cmd->metrics;
 
 	if (!metrics) {
 		metrics = as_node_prepare_metrics(cmd->node, cmd->ns);
 	}
 
-	uint64_t rpc_begin = as_node_rpc_latency_begin(cmd->latency_type, cmd->command_begin,
-		cmd->attempt_begin);
-	as_node_add_attempt_latency(metrics, cmd->latency_type, now - rpc_begin);
+	as_node_add_attempt_latency(metrics, cmd->latency_type, rpc_elapsed);
 }
 
 static void
@@ -715,7 +721,9 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 	cmd->metrics = NULL;
 	cmd->bytes_in = 0;
 	cmd->bytes_out = 0;
-	as_batch_async_ns_bytes_begin_attempt(cmd);
+
+	// Only compared. See as_partition_get_node() below.
+	as_node* prev_node = cmd->node;
 
 	if (cmd->partition) {
 		// If in retry, need to release node from prior attempt.
@@ -752,8 +760,11 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 
 	if (cmd->metrics_sample_decision) {
 		cmd->metrics = as_node_prepare_metrics(cmd->node, cmd->ns);
-		// See as_node_rpc_latency_begin().
-		cmd->attempt_begin = cf_getns();
+
+		// See as_node_add_attempt_latency().
+		if (cmd->rpc_begin == 0 || cmd->node != prev_node) {
+			cmd->rpc_begin = cf_getns();
+		}
 	}
 
 	if (! as_node_valid_error_rate(cmd->node)) {
@@ -1945,7 +1956,7 @@ as_event_command_free(as_event_command* cmd)
 		as_node_release(cmd->node);
 	}
 
-	as_batch_async_ns_bytes_destroy(cmd);
+	as_batch_async_ns_list_destroy(cmd);
 
 	if (cmd->flags & AS_ASYNC_FLAGS_FREE_BUF) {
 		cf_free(cmd->buf);

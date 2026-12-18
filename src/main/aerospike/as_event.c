@@ -447,6 +447,7 @@ as_event_command_execute_in_loop(as_event_loop* event_loop, as_event_command* cm
 		cmd->command_begin = 0;
 	}
 	cmd->rpc_begin = 0;
+	cmd->metrics_pool_refused = false;
 
 	// Initialize read buffer (buf) to be located after write buffer.
 	cmd->write_offset = (uint32_t)(cmd->buf - (uint8_t*)cmd);
@@ -829,6 +830,7 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 	}
 
 	event_loop->errors++;
+	as_event_add_pool_refusal(cmd);
 
 	// AEROSPIKE_ERR_NO_MORE_CONNECTIONS should be handled as timeout (true) because
 	// it's not an indicator of impending data migration.  This retry is recursive.

@@ -1921,6 +1921,16 @@ as_node_add_attempt_failure(as_ns_metrics* metrics, as_status status, bool serve
 }
 
 void
+as_node_add_pool_refusal(as_ns_metrics* metrics)
+{
+	if (!metrics) {
+		return;
+	}
+
+	as_incr_uint64(&metrics->snapshot_error_count);
+}
+
+void
 as_node_add_timeout(as_node* node, const char* ns, as_ns_metrics* metrics)
 {
 	// Timeout counts are always on. If metrics not enabled, still increment count.

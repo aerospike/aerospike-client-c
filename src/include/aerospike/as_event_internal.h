@@ -179,6 +179,8 @@ typedef struct as_event_command {
 	bool metrics_sample_decision;
 	// See as_command.metrics_whole_call.
 	bool metrics_whole_call;
+	// Whether a full connection pool was counted. See as_node_add_pool_refusal().
+	bool metrics_pool_refused;
 } as_event_command;
 
 typedef struct {
@@ -288,6 +290,22 @@ as_event_add_attempt_failure(as_event_command* cmd, as_status status, bool serve
 	as_ns_metrics* metrics = cmd->metrics;
 	cmd->metrics = NULL;
 	as_node_add_attempt_failure(metrics, status, server_timeout);
+}
+
+/**
+ * @private
+ * Record that a full connection pool refused this command, once per command.
+ * See as_node_add_pool_refusal().
+ */
+static inline void
+as_event_add_pool_refusal(as_event_command* cmd)
+{
+	if (cmd->metrics_pool_refused) {
+		return;
+	}
+
+	cmd->metrics_pool_refused = true;
+	as_node_add_pool_refusal(cmd->metrics);
 }
 
 //---------------------------------

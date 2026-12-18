@@ -217,9 +217,10 @@ typedef struct as_metrics_namespace_snapshot_s {
 	 * Bytes received from the server for this namespace by sampled commands.
 	 * Added only when the RPC or batch sub-batch succeeds. A failed attempt adds
 	 * no bytes. A query or scan adds its bytes once when that node RPC completes.
-	 * A batch sub-batch with keys from several namespaces adds all of its bytes
-	 * to each of them, so the namespaces of a node can add up to more than the
-	 * bytes sent and received.
+	 * A batch sub-batch with keys from several namespaces splits its bytes between
+	 * them in proportion to the bytes of their rows, so the namespaces add up to the
+	 * bytes sent and received. Bytes that belong to no row, such as framing, go to
+	 * the empty namespace.
 	 * Same counter as `as_ns_metrics.bytes_in`.
 	 */
 	uint64_t bytes_in;

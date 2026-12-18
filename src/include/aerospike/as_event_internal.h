@@ -412,10 +412,10 @@ as_event_command_parse_info(as_event_command* cmd);
 void
 as_event_command_free(as_event_command* cmd);
 
-// Free the namespace list of cmd if cmd is an async batch node command.
+// Free the row bytes by namespace of cmd if cmd is an async batch node command.
 // Defined in aerospike_batch.c.
 void
-as_batch_async_ns_list_destroy(as_event_command* cmd);
+as_batch_async_ns_bytes_destroy(as_event_command* cmd);
 
 void
 as_event_connector_success(as_event_command* cmd);
@@ -1014,7 +1014,7 @@ as_event_command_destroy(as_event_command* cmd)
 		as_node_release(cmd->node);
 	}
 
-	as_batch_async_ns_list_destroy(cmd);
+	as_batch_async_ns_bytes_destroy(cmd);
 
 	if (cmd->ubuf) {
 		cf_free(cmd->ubuf);

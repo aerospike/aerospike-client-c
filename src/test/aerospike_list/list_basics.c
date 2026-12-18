@@ -926,6 +926,74 @@ TEST(list_sort, "List Sort")
 	as_record_destroy(rec);
 }
 
+TEST(list_sort_descending, "List Sort Descending")
+{
+	as_key rkey;
+	as_key_init_int64(&rkey, NAMESPACE, SET, 101);
+
+	as_error err;
+	as_status status = aerospike_key_remove(as, &err, NULL, &rkey);
+	assert_true(status == AEROSPIKE_OK || status == AEROSPIKE_ERR_RECORD_NOT_FOUND);
+
+	as_arraylist item_list;
+	as_arraylist_init(&item_list, 5, 0);
+	as_arraylist_append_int64(&item_list, -44);
+	as_arraylist_append_int64(&item_list, 33);
+	as_arraylist_append_int64(&item_list, -1);
+	as_arraylist_append_int64(&item_list, 33);
+	as_arraylist_append_int64(&item_list, -2);
+
+	as_operations ops;
+	as_operations_inita(&ops, 3);
+	as_operations_add_list_append_items(&ops, BIN_NAME, (as_list*)&item_list);
+	as_operations_add_list_sort(&ops, BIN_NAME, AS_LIST_SORT_DESCENDING);
+	as_operations_add_read(&ops, BIN_NAME);
+
+	as_record* rec = NULL;
+	status = aerospike_key_operate(as, &err, NULL, &rkey, &ops, &rec);
+	assert_int_eq(status, AEROSPIKE_OK);
+	as_operations_destroy(&ops);
+
+	// Results for the same bin are returned per op: append count, then the read
+	// list. Sort returns no result.
+	assert_int_eq(rec->bins.size, 2);
+	as_list* list = as_list_fromval((as_val*)rec->bins.entries[1].valuep);
+	assert_not_null(list);
+	assert_int_eq(as_list_size(list), 5);
+	assert_int_eq(as_list_get_int64(list, 0), 33);
+	assert_int_eq(as_list_get_int64(list, 1), 33);
+	assert_int_eq(as_list_get_int64(list, 2), -1);
+	assert_int_eq(as_list_get_int64(list, 3), -2);
+	assert_int_eq(as_list_get_int64(list, 4), -44);
+	as_record_destroy(rec);
+	rec = NULL;
+
+	// Expression sort descending.
+	as_exp_build(read_exp,
+		as_exp_list_sort(NULL, AS_LIST_SORT_DESCENDING, as_exp_bin_list(BIN_NAME)));
+	assert_not_null(read_exp);
+
+	// Sort the stored list ascending first, then verify the expression reverses it.
+	as_operations_inita(&ops, 2);
+	as_operations_add_list_sort(&ops, BIN_NAME, AS_LIST_SORT_DEFAULT);
+	as_operations_exp_read(&ops, "res", read_exp, AS_EXP_READ_DEFAULT);
+
+	status = aerospike_key_operate(as, &err, NULL, &rkey, &ops, &rec);
+	assert_int_eq(status, AEROSPIKE_OK);
+	as_operations_destroy(&ops);
+	as_exp_destroy(read_exp);
+
+	list = as_record_get_list(rec, "res");
+	assert_not_null(list);
+	assert_int_eq(as_list_size(list), 5);
+	assert_int_eq(as_list_get_int64(list, 0), 33);
+	assert_int_eq(as_list_get_int64(list, 1), 33);
+	assert_int_eq(as_list_get_int64(list, 2), -1);
+	assert_int_eq(as_list_get_int64(list, 3), -2);
+	assert_int_eq(as_list_get_int64(list, 4), -44);
+	as_record_destroy(rec);
+}
+
 TEST(list_remove, "List Remove")
 {
 	as_key rkey;
@@ -4227,6 +4295,7 @@ SUITE(list_basics, "aerospike list basic tests")
 	suite_add(cdt_incr);
 	suite_add(list_switch_sort);
 	suite_add(list_sort);
+	suite_add(list_sort_descending);
 	suite_add(list_remove);
 	suite_add(list_inverted);
 	suite_add(list_insert);

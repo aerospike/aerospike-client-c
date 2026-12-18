@@ -12,6 +12,15 @@ on:
     branches:
       - stage
   workflow_dispatch:
+    inputs:
+      release-candidate:
+        description: >
+          Build the committed version (version.c) as a release even though the latest
+          commit did not change it. Use to rebuild a release after another commit landed
+          on stage. Stage only; refused if the version is already tagged.
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build-stage:
@@ -23,4 +32,5 @@ jobs:
       event-lib:                libev
       run-mac:                  ${{ fromJSON(vars.PR_EXTRA_PLATFORMS || '{}').mac == true }}
       run-windows:              ${{ fromJSON(vars.PR_EXTRA_PLATFORMS || '{}').win == true }}
+      release-candidate:            ${{ github.event_name == 'workflow_dispatch' && inputs.release-candidate == true }}
     secrets: inherit

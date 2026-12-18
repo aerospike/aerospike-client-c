@@ -105,7 +105,16 @@ typedef enum as_list_sort_flags_e {
 	AS_LIST_SORT_DEFAULT = 0,
 
 	/**
+	 * Sort list in descending order. Duplicate values are preserved.
+	 * The server does not support combining this flag with
+	 * AS_LIST_SORT_DROP_DUPLICATES.
+	 */
+	AS_LIST_SORT_DESCENDING = 1,
+
+	/**
 	 * Drop duplicate values when sorting list.
+	 * The server does not support combining this flag with
+	 * AS_LIST_SORT_DESCENDING.
 	 */
 	AS_LIST_SORT_DROP_DUPLICATES = 2,
 } as_list_sort_flags;

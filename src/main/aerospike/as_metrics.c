@@ -864,8 +864,7 @@ as_metrics_conn_counts_set(as_node_conn_counts* dst, const as_conn_stats* src)
 	dst->aborted = src->aborted;
 }
 
-// Counts since metrics were turned on. Unsigned subtraction also handles a counter
-// that wrapped. See as_node.metrics_sync_base.
+// Counts since metrics were turned on. See as_node.metrics_sync_base.
 static void
 as_metrics_conn_since_enable(as_metrics_conn_snapshot* dst, const as_conn_stats* src,
 	const as_node_conn_counts* base)

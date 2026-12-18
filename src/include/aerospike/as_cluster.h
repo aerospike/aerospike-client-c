@@ -1166,13 +1166,14 @@ as_cluster_sample_operational(as_cluster* cluster);
  * Draw the sampler once for this batch, scan, or query user call and increment
  * command count when it is sampled. Returns the sampler decision, so node
  * commands and retries of that same call can reuse it. call_begin is set to the
- * start of the call's cluster latency sample, or 0 when the call is not sampled.
+ * start of the call's cluster latency sample, or AS_LATENCY_NOT_STARTED when the
+ * call is not sampled.
  * See as_cluster_sample_operational() and as_cluster_add_call_latency().
  */
 static inline bool
 as_cluster_sample_command(as_cluster* cluster, uint64_t* call_begin)
 {
-	*call_begin = 0;
+	*call_begin = AS_LATENCY_NOT_STARTED;
 
 	if (!as_cluster_sample_operational(cluster)) {
 		return false;
@@ -1193,7 +1194,7 @@ as_cluster_sample_command(as_cluster* cluster, uint64_t* call_begin)
 static inline void
 as_cluster_add_call_latency(as_cluster* cluster, as_latency_type latency_type, uint64_t call_begin)
 {
-	if (call_begin == 0) {
+	if (call_begin == AS_LATENCY_NOT_STARTED) {
 		return;
 	}
 

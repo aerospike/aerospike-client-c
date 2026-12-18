@@ -1467,6 +1467,61 @@ TEST(metrics_rejoin_leaves_nodes_departed, "a node that rejoins before export le
 	assert_true(rejoined_found);
 }
 
+TEST(metrics_rejoin_after_enable_drops_old_counts, "a node that departed before metrics were turned on again rejoins without its old counters")
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	// Write enough keys to reach every node.
+	for (int i = 0; i < 32; i++) {
+		char key_name[32];
+		snprintf(key_name, sizeof(key_name), "metrics-rejoin-%d", i);
+		assert_int_eq(metrics_put(&err, key_name), AEROSPIKE_OK);
+	}
+
+	as_cluster* cluster = as->cluster;
+	as_node* node = as_node_get_random(cluster);
+	assert_not_null(node);
+
+	// See metrics_rejoin_leaves_nodes_departed. The asserts run after the cleanup below.
+	pthread_mutex_lock(&cluster->metrics_lock);
+	as_status close_status = as_metrics_runtime_node_close(&err, cluster, node);
+	pthread_mutex_unlock(&cluster->metrics_lock);
+
+	// Turning metrics on again restarts the counters.
+	as_status enable_status = metrics_enable(&policy, &err);
+
+	pthread_mutex_lock(&cluster->metrics_lock);
+	as_metrics_departed_move_to_prior(cluster, node);
+	bool prior_kept = node->metrics_prior != NULL;
+	as_metrics_node_snapshot_destroy(node->metrics_prior);
+	node->metrics_prior = NULL;
+	pthread_mutex_unlock(&cluster->metrics_lock);
+	as_node_release(node);
+
+	as_metrics_snapshot* metrics_snapshot = NULL;
+	as_status snapshot_status = aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot);
+	uint32_t departed_count = UINT32_MAX;
+
+	if (snapshot_status == AEROSPIKE_OK) {
+		departed_count = metrics_snapshot->nodes_departed_count;
+		as_metrics_snapshot_destroy(metrics_snapshot);
+	}
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+
+	assert_int_eq(close_status, AEROSPIKE_OK);
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_false(prior_kept);
+	assert_int_eq(snapshot_status, AEROSPIKE_OK);
+	assert_int_eq(departed_count, 0);
+}
+
 // Wait up to 5 seconds for counter to reach min.
 static bool
 metrics_wait_count(uint32_t* counter, uint32_t min)
@@ -4495,6 +4550,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_failed_seed_invalid_node);
 	suite_add(metrics_enable_restarts_counters);
 	suite_add(metrics_rejoin_leaves_nodes_departed);
+	suite_add(metrics_rejoin_after_enable_drops_old_counts);
 	suite_add(metrics_departed_per_exporter);
 	suite_add(metrics_disable_skips_added_exporters);
 	suite_add(metrics_async_conn_latency);

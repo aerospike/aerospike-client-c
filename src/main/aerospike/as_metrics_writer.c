@@ -38,6 +38,9 @@
 
 #define MIN_FILE_SIZE 1000000
 
+// Largest sequence suffix tried for a metrics log name. See as_metrics_open_writer().
+#define AS_METRICS_FILE_SEQ_MAX 1000
+
 #ifdef _MSC_VER
 static char as_dir_sep = '\\';
 #else
@@ -244,11 +247,29 @@ as_metrics_open_writer(as_metrics_file_exporter* mw, as_error* err)
 	}
 	as_string_builder_append(&file_name, "metrics-");
 	as_string_builder_append(&file_name, now_file_str);
-	as_string_builder_append(&file_name, ".log");
-	mw->file = fopen(file_name.data, "w");
+
+	// The name has one-second resolution. Add a sequence suffix while the name is taken, so
+	// a file opened in the same second as the previous one does not replace it. Append mode
+	// keeps an existing file's lines if another process takes the name first.
+	char path[512];
+	struct stat st;
+
+	for (uint32_t seq = 0; ; seq++) {
+		if (seq == 0) {
+			snprintf(path, sizeof(path), "%s.log", file_name.data);
+		}
+		else {
+			snprintf(path, sizeof(path), "%s-%u.log", file_name.data, seq);
+		}
+
+		if (stat(path, &st) != 0 || seq == AS_METRICS_FILE_SEQ_MAX) {
+			break;
+		}
+	}
+	mw->file = fopen(path, "a");
 
 	if (!mw->file) {
-		return as_error_update(err, AEROSPIKE_ERR_CLIENT, "Failed to open file: %s", file_name.data);
+		return as_error_update(err, AEROSPIKE_ERR_CLIENT, "Failed to open file: %s", path);
 	}
 
 	mw->size = 0;
@@ -269,7 +290,7 @@ as_metrics_open_writer(as_metrics_file_exporter* mw, as_error* err)
 		fclose(mw->file);
 		mw->file = NULL;
 		return as_error_update(err, AEROSPIKE_ERR_CLIENT,
-			"Failed to write metrics header: %d,%s", rv, file_name.data);
+			"Failed to write metrics header: %d,%s", rv, path);
 	}
 
 	status = as_metrics_write_line(mw, data, err);

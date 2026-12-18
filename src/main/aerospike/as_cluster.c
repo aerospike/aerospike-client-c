@@ -953,15 +953,17 @@ as_cluster_sample_operational(as_cluster* cluster)
 }
 
 as_status
-as_cluster_enable_metrics(as_error* err, as_cluster* cluster, const as_metrics_policy* policy)
+as_cluster_enable_metrics(
+	as_error* err, as_cluster* cluster, const as_metrics_policy* policy, bool final_export
+	)
 {
-	return as_metrics_runtime_enable(err, cluster, policy);
+	return as_metrics_runtime_enable(err, cluster, policy, final_export);
 }
 
 as_status
-as_cluster_disable_metrics(as_error* err, as_cluster* cluster)
+as_cluster_disable_metrics(as_error* err, as_cluster* cluster, bool final_export)
 {
-	return as_metrics_runtime_disable(err, cluster);
+	return as_metrics_runtime_disable(err, cluster, final_export);
 }
 
 void
@@ -2131,7 +2133,7 @@ as_cluster_create(aerospike* as, as_error* err)
 		// Call as_cluster_enable_metrics() instead of aerospike_enable_metrics() to avoid
 		// the unnecessary policy merge with the default metrics policy.
 		pthread_mutex_lock(&cluster->metrics_lock);
-		as_status status = as_cluster_enable_metrics(err, cluster, &config->policies.metrics);
+		as_status status = as_cluster_enable_metrics(err, cluster, &config->policies.metrics, true);
 		pthread_mutex_unlock(&cluster->metrics_lock);
 
 		if (status != AEROSPIKE_OK) {
@@ -2241,11 +2243,13 @@ as_cluster_destroy(as_cluster* cluster)
 	if (cluster->metrics_runtime || cluster->metrics_enabled) {
 		as_error metrics_err;
 		pthread_mutex_lock(&cluster->metrics_lock);
-		as_metrics_runtime_disable(&metrics_err, cluster);
+		as_metrics_runtime_disable(&metrics_err, cluster, true);
 		pthread_mutex_unlock(&cluster->metrics_lock);
 	}
 	as_cluster_disable_command_latency(cluster);
 	as_metrics_departed_destroy(cluster);
+	as_metrics_app_policy_clear(cluster);
+	as_metrics_labels_destroy(cluster->metrics_labels);
 
 	// Shutdown thread pool.
 	int rc = as_thread_pool_destroy(&cluster->thread_pool);

@@ -807,7 +807,7 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 
 	// Start of the namespace latency sample. See as_node_add_rpc_latency().
 	uint64_t rpc_begin = 0;
-	// Whether a full connection pool was counted. See as_node_add_pool_refusal().
+	// Whether a full connection pool was counted. See as_node_add_attempt_failure().
 	bool pool_refused = false;
 
 	// Execute command until successful, timed out or maximum iterations have been reached.
@@ -862,15 +862,13 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 		status = as_node_get_connection(err, node, cmd, cmd->deadline_ms, &socket, &ctx);
 
 		if (status != AEROSPIKE_OK) {
-			if (status == AEROSPIKE_ERR_NO_MORE_CONNECTIONS) {
-				if (!pool_refused) {
-					as_node_add_pool_refusal(metrics);
-					pool_refused = true;
-				}
-			}
-			else {
-				// A connection timeout is a client timeout.
+			// A full pool counts once per call. A connection timeout is a client timeout.
+			if (status != AEROSPIKE_ERR_NO_MORE_CONNECTIONS || !pool_refused) {
 				as_node_add_attempt_failure(metrics, status, false);
+			}
+
+			if (status == AEROSPIKE_ERR_NO_MORE_CONNECTIONS) {
+				pool_refused = true;
 			}
 
 			// Timeouts retry. A positive status such as invalid user/password does not.

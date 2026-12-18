@@ -153,7 +153,9 @@ typedef struct as_metrics_latency_snapshot_s {
 
 /**
  * Per-namespace counters and histograms copied into a metrics snapshot.
- * Present only when operational metrics are enabled.
+ * Present only when operational metrics are enabled, and only for a namespace
+ * that recorded a sample, bytes or a failed attempt on the node since metrics
+ * were turned on. Fields with nothing recorded are zero.
  * Each failed attempt of a sampled command increments one of errors,
  * client_timeouts, server_timeouts, key_busy, record_too_big, or
  * device_overload, including an attempt that a later retry recovers. These are
@@ -215,6 +217,9 @@ typedef struct as_metrics_namespace_snapshot_s {
 	 * Bytes received from the server for this namespace by sampled commands.
 	 * Added only when the RPC or batch sub-batch succeeds. A failed attempt adds
 	 * no bytes. A query or scan adds its bytes once when that node RPC completes.
+	 * A batch sub-batch with keys from several namespaces adds all of its bytes
+	 * to each of them, so the namespaces of a node can add up to more than the
+	 * bytes sent and received.
 	 * Same counter as `as_ns_metrics.bytes_in`.
 	 */
 	uint64_t bytes_in;
@@ -229,9 +234,11 @@ typedef struct as_metrics_namespace_snapshot_s {
 	 * Namespace latency histograms, one entry per `AS_LATENCY_TYPE_*`.
 	 * Read, write, batch, and query buckets record one sample per successful
 	 * RPC, only when operational metrics are on and the command was sampled.
-	 * A retry is a new RPC, so the sample starts at the attempt that succeeded.
-	 * A batch sub-batch re-sent to its node is one RPC that includes the
-	 * re-sends. latencies[AS_LATENCY_TYPE_CONN] is deprecated and not recorded.
+	 * The sample starts at the first attempt on the node that succeeded, so it
+	 * includes retries on that node. A retry on another node starts a new sample.
+	 * A batch sub-batch with keys from several namespaces records one sample,
+	 * with the same duration, in each of them.
+	 * latencies[AS_LATENCY_TYPE_CONN] is deprecated and not recorded.
 	 * See AS_LATENCY_TYPE_CONN. Connection-open latency is per node in
 	 * as_metrics_node_snapshot.conn_latency.
 	 * Same rules as as_ns_metrics.latency.

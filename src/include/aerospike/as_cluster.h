@@ -446,7 +446,7 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
-	 * Count of add node failures in the most recent cluster tend iteration.
+	 * Seed and peer validation failures. See as_metrics_snapshot.invalid_node_count.
 	 */
 	uint32_t invalid_node_count;
 

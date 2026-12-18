@@ -2251,6 +2251,10 @@ as_cluster_destroy(as_cluster* cluster)
 	as_metrics_app_policy_clear(cluster);
 	as_metrics_labels_destroy(cluster->metrics_labels);
 
+	if (cluster->metrics_exporters) {
+		as_vector_destroy(cluster->metrics_exporters);
+	}
+
 	// Shutdown thread pool.
 	int rc = as_thread_pool_destroy(&cluster->thread_pool);
 	

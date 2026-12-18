@@ -88,6 +88,8 @@ static uint64_t metrics_write_latency_total(const as_metrics_snapshot* metrics_s
 static as_status metrics_test_export(
 	as_metrics_exporter* exporter, as_error* err, const as_metrics_snapshot* metrics_snapshot);
 
+static uint32_t metrics_wait_for_calls(metrics_test_exporter* exporter, uint32_t calls);
+
 typedef struct metrics_listener_counts_s {
 	int enable;
 	int disable;
@@ -470,24 +472,26 @@ metrics_read_cluster_line(const char* dir, char* line, size_t line_size)
 #endif
 }
 
-// Return true when the first "<type>[" entry on the line has a nonzero bucket.
+// Return true when any "<type>[" entry on the line has a nonzero bucket.
+// Each namespace has its own entry, and the empty namespace used by info and
+// admin commands can be written before the namespace under test.
 static bool
 metrics_file_line_has_latency(const char* line, const char* type)
 {
 	char token[16];
 	snprintf(token, sizeof(token), "%s[", type);
+	size_t token_len = strlen(token);
 	const char* p = strstr(line, token);
 
-	if (!p) {
-		return false;
-	}
+	while (p) {
+		p += token_len;
 
-	p += strlen(token);
-
-	for (; *p && *p != ']'; p++) {
-		if (*p >= '1' && *p <= '9') {
-			return true;
+		for (; *p && *p != ']'; p++) {
+			if (*p >= '1' && *p <= '9') {
+				return true;
+			}
 		}
+		p = strstr(p, token);
 	}
 	return false;
 }
@@ -615,11 +619,11 @@ metrics_identity_ok(const as_metrics_snapshot* metrics_snapshot)
 	return metrics_snapshot->nodes_departed_count == 0 && metrics_snapshot->nodes_departed == NULL;
 }
 
-// The sum is zero without samples. Elapsed time truncates to the unit, so callers
-// record in microseconds, where every RPC takes at least one unit. Then the sum is at
-// least the number of samples.
+// count matches the bucket totals, and the sum lies between count * min and
+// count * max. Elapsed time truncates to the unit, so callers record in
+// microseconds, where every RPC takes at least one unit and min is at least 1.
 static bool
-metrics_latency_sum_ok(const as_metrics_latency_snapshot* latency_snapshot)
+metrics_latency_summary_ok(const as_metrics_latency_snapshot* latency_snapshot)
 {
 	uint64_t total = 0;
 
@@ -627,10 +631,16 @@ metrics_latency_sum_ok(const as_metrics_latency_snapshot* latency_snapshot)
 		total += latency_snapshot->buckets[k];
 	}
 
-	if (total == 0) {
-		return latency_snapshot->sum == 0;
+	if (total != latency_snapshot->count) {
+		return false;
 	}
-	return latency_snapshot->sum >= total;
+
+	if (latency_snapshot->count == 0) {
+		return latency_snapshot->sum == 0 && latency_snapshot->min == 0 && latency_snapshot->max == 0;
+	}
+	return latency_snapshot->min >= 1 && latency_snapshot->min <= latency_snapshot->max &&
+		latency_snapshot->sum >= latency_snapshot->count * latency_snapshot->min &&
+		latency_snapshot->sum <= latency_snapshot->count * latency_snapshot->max;
 }
 
 static const as_metrics_node_snapshot*
@@ -903,13 +913,19 @@ metrics_suite_cleanup(atf_suite* suite)
  * TEST CASES
  *****************************************************************************/
 
-TEST(metrics_policy_defaults, "metrics policy defaults leave operational and usage off")
+TEST(metrics_policy_defaults, "metrics policy defaults turn operational on and leave usage off")
 {
 	as_metrics_policy policy;
 	as_metrics_policy_init(&policy);
 
-	assert_false(policy.operational_enabled);
+	assert_true(policy.operational_enabled);
 	assert_false(policy.usage_enabled);
+
+	// The dynamic configuration base policy leaves operational off.
+	as_config config;
+	as_config_init(&config);
+	assert_false(config.policies.metrics.operational_enabled);
+	as_config_destroy(&config);
 	assert_int_eq(policy.sampler_range, 1);
 	assert_int_eq(policy.sampler_threshold, 1);
 	assert_false(policy.enable);
@@ -1041,10 +1057,36 @@ TEST(metrics_snapshot_before_enable, "on-demand snapshot works while periodic ex
 	as_metrics_snapshot_destroy(metrics_snapshot);
 }
 
-TEST(metrics_enable_leaves_operational_off, "aerospike_enable_metrics leaves operational and usage off by default")
+TEST(metrics_enable_turns_operational_on, "aerospike_enable_metrics turns operational on by default for added exporters")
+{
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	as_metrics_policy_add_exporter(&policy, &exporter->base);
+
+	as_error err;
+	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
+
+	as_metrics_snapshot* metrics_snapshot = NULL;
+	assert_int_eq(aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot), AEROSPIKE_OK);
+	bool operational = metrics_snapshot->operational_metrics_enabled;
+	bool usage = metrics_snapshot->usage_metrics_enabled;
+	as_metrics_snapshot_destroy(metrics_snapshot);
+
+	metrics_disable();
+	as_metrics_policy_destroy(&policy);
+	cf_free(exporter);
+
+	assert_true(operational);
+	assert_false(usage);
+}
+
+TEST(metrics_enable_operational_off, "operational_enabled false leaves operational and usage off")
 {
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = false;
 
 	as_error err;
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
@@ -1127,18 +1169,18 @@ TEST(metrics_operational_namespace_latency, "operational metrics copy namespace 
 	as_metrics_policy_destroy(&policy);
 }
 
-TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
+TEST(metrics_latency_summary, "latency histograms carry sum, count, min, and max")
 {
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
 	policy.operational_enabled = true;
-	// See metrics_latency_sum_ok().
+	// See metrics_latency_summary_ok().
 	policy.latency_unit = AS_METRICS_LATENCY_MICROSECONDS;
 
 	as_error err;
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
-	assert_int_eq(metrics_put(&err, "metrics-sum-1"), AEROSPIKE_OK);
-	assert_int_eq(metrics_put(&err, "metrics-sum-2"), AEROSPIKE_OK);
+	assert_int_eq(metrics_put(&err, "metrics-summary-1"), AEROSPIKE_OK);
+	assert_int_eq(metrics_put(&err, "metrics-summary-2"), AEROSPIKE_OK);
 
 	as_metrics_snapshot* metrics_snapshot = NULL;
 	assert_int_eq(aerospike_get_metrics_snapshot(as, &err, &metrics_snapshot), AEROSPIKE_OK);
@@ -1146,9 +1188,9 @@ TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
 
 	const as_metrics_latency_snapshot* command_write =
 		&metrics_snapshot->command_latencies[AS_LATENCY_TYPE_WRITE];
-	bool command_ok = metrics_latency_sum_ok(command_write) && command_write->sum >= 2;
+	bool command_ok = metrics_latency_summary_ok(command_write) && command_write->count == 2;
 	bool namespace_ok = true;
-	uint64_t namespace_write_sum = 0;
+	uint64_t namespace_write_count = 0;
 
 	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
 		const as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
@@ -1157,9 +1199,9 @@ TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
 			const as_metrics_namespace_snapshot* ns = &node_snapshot->namespaces[j];
 
 			for (uint8_t k = 0; k < AS_LATENCY_TYPE_MAX; k++) {
-				namespace_ok = namespace_ok && metrics_latency_sum_ok(&ns->latencies[k]);
+				namespace_ok = namespace_ok && metrics_latency_summary_ok(&ns->latencies[k]);
 			}
-			namespace_write_sum += ns->latencies[AS_LATENCY_TYPE_WRITE].sum;
+			namespace_write_count += ns->latencies[AS_LATENCY_TYPE_WRITE].count;
 		}
 	}
 	as_metrics_snapshot_destroy(metrics_snapshot);
@@ -1167,7 +1209,7 @@ TEST(metrics_latency_sum, "latency histograms carry the sum of their samples")
 
 	assert_true(command_ok);
 	assert_true(namespace_ok);
-	assert_true(namespace_write_sum >= 2);
+	assert_int_eq(namespace_write_count, 2);
 }
 
 TEST(metrics_latency_truncates, "elapsed time truncates to the histogram unit")
@@ -1817,6 +1859,8 @@ metrics_dynamic_enable_operational(const char* yaml_body, bool file_exporter, bo
 
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
+	// Off, so a true result comes from dynamic configuration or the file exporter rule.
+	policy.operational_enabled = false;
 	policy.interval = 3600;
 
 	if (file_exporter) {
@@ -2315,6 +2359,146 @@ TEST(metrics_exporter_suppresses_file, "a registered exporter receives the snaps
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_true(calls >= 1);
 	assert_int_eq(logs, 0);
+}
+
+static void
+metrics_policy_init_fast_export(as_metrics_policy* policy)
+{
+	metrics_policy_init_without_default_file_exporter(policy);
+	strcpy(policy->export_interval, "50ms");
+}
+
+TEST(metrics_add_exporter_survives_disable, "a client-registered exporter stays registered across disable and re-enable")
+{
+	as_config config;
+	as_config_init(&config);
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+	as_error err;
+	as_status add_status = aerospike_add_metrics_exporter(client, &err, &exporter->base);
+
+	// The enabling policy has no exporters of its own.
+	as_metrics_policy policy;
+	metrics_policy_init_fast_export(&policy);
+
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	uint32_t first_calls = metrics_wait_for_calls(exporter, 0);
+	as_status disable_status = aerospike_disable_metrics(client, &err);
+	uint32_t disabled_calls = as_load_uint32(&exporter->calls);
+
+	as_sleep(200);
+	uint32_t calls_while_off = as_load_uint32(&exporter->calls);
+
+	as_status reenable_status = aerospike_enable_metrics(client, &err, &policy);
+	uint32_t reenabled_calls = metrics_wait_for_calls(exporter, calls_while_off);
+
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	as_metrics_policy_destroy(&policy);
+	cf_free(exporter);
+
+	assert_int_eq(add_status, AEROSPIKE_OK);
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_int_eq(disable_status, AEROSPIKE_OK);
+	assert_int_eq(reenable_status, AEROSPIKE_OK);
+	assert_true(first_calls >= 1);
+	assert_int_eq(calls_while_off, disabled_calls);
+	assert_true(reenabled_calls > calls_while_off);
+}
+
+TEST(metrics_add_exporter_while_enabled, "an exporter registered while metrics are on is called without re-enabling")
+{
+	as_config config;
+	as_config_init(&config);
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	as_metrics_policy policy;
+	metrics_policy_init_fast_export(&policy);
+
+	as_error err;
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	assert_int_eq(metrics_put(&err, "metrics-add-exporter-enabled"), AEROSPIKE_OK);
+
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+	as_status add_status = aerospike_add_metrics_exporter(client, &err, &exporter->base);
+	uint32_t calls = metrics_wait_for_calls(exporter, 0);
+	bool enabled = client->cluster->metrics_enabled;
+
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	as_metrics_policy_destroy(&policy);
+	cf_free(exporter);
+
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_int_eq(add_status, AEROSPIKE_OK);
+	assert_true(enabled);
+	assert_true(calls >= 1);
+}
+
+TEST(metrics_add_exporter_joins_policy_exporters, "an exporter both registered and in the policy is called once per export")
+{
+	as_config config;
+	as_config_init(&config);
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	metrics_test_exporter* both = metrics_exporter_new(false);
+	metrics_test_exporter* policy_only = metrics_exporter_new(false);
+
+	as_error err;
+	as_status add_status = aerospike_add_metrics_exporter(client, &err, &both->base);
+
+	as_metrics_policy policy;
+	metrics_policy_init_fast_export(&policy);
+	as_metrics_policy_add_exporter(&policy, &both->base);
+	as_metrics_policy_add_exporter(&policy, &policy_only->base);
+
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	metrics_wait_for_calls(policy_only, 2);
+	as_status disable_status = aerospike_disable_metrics(client, &err);
+
+	// Every export calls both exporters, and disable joins the metrics thread first.
+	uint32_t both_calls = as_load_uint32(&both->calls);
+	uint32_t policy_only_calls = as_load_uint32(&policy_only->calls);
+
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	as_metrics_policy_destroy(&policy);
+	cf_free(both);
+	cf_free(policy_only);
+
+	assert_int_eq(add_status, AEROSPIKE_OK);
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_int_eq(disable_status, AEROSPIKE_OK);
+	assert_true(policy_only_calls >= 3);
+	assert_int_eq(both_calls, policy_only_calls);
+}
+
+TEST(metrics_add_exporter_rejects_invalid, "add_metrics_exporter rejects a missing exporter and a client that is not connected")
+{
+	as_error err;
+	as_status null_status = aerospike_add_metrics_exporter(as, &err, NULL);
+
+	as_metrics_exporter no_export_fn = { .export_fn = NULL };
+	as_status no_fn_status = aerospike_add_metrics_exporter(as, &err, &no_export_fn);
+
+	as_config config;
+	as_config_init(&config);
+	as_config_add_hosts(&config, g_host, (uint16_t)g_port);
+	aerospike client;
+	aerospike_init(&client, &config);
+
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+	as_status unconnected_status = aerospike_add_metrics_exporter(&client, &err, &exporter->base);
+	aerospike_destroy(&client);
+	cf_free(exporter);
+
+	assert_int_eq(null_status, AEROSPIKE_ERR_PARAM);
+	assert_int_eq(no_fn_status, AEROSPIKE_ERR_PARAM);
+	assert_int_eq(unconnected_status, AEROSPIKE_ERR_CLIENT);
 }
 
 TEST(metrics_exporter_none_or_file_skips_added_exporters, "setting the metrics.exporter bitmap bit makes none and file ignore added exporters")
@@ -4405,6 +4589,57 @@ TEST(metrics_dynamic_restart_keeps_exporters, "a dynamic config restart keeps ad
 	assert_int_eq(logs, 0);
 }
 
+TEST(metrics_add_exporter_dynamic_enable, "a client-registered exporter is called when dynamic config owns enable, across a restart")
+{
+	char dir[256];
+	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
+
+	char path[512];
+	snprintf(path, sizeof(path), "%s/aerospike-metrics.yml", dir);
+	assert_true(metrics_write_file(path,
+		"version: 1.2.0\n"
+		"dynamic:\n"
+		"  metrics:\n"
+		"    enabled: true\n"
+		"    export_interval: 50ms\n"));
+
+	as_config config;
+	as_config_init(&config);
+	as_metrics_policy_set_report_dir(&config.policies.metrics, dir);
+	as_config_provider_set(&config, path, 250);
+	config.tender_interval = 250;
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	// The application never calls aerospike_enable_metrics().
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+	as_error err;
+	as_status add_status = aerospike_add_metrics_exporter(client, &err, &exporter->base);
+	uint32_t before_restart = metrics_wait_for_calls(exporter, 0);
+
+	// A new export interval restarts metrics.
+	bool written = metrics_write_file(path,
+		"version: 1.2.0\n"
+		"dynamic:\n"
+		"  metrics:\n"
+		"    enabled: true\n"
+		"    export_interval: 60ms\n");
+	bool restarted = metrics_wait_for_interval(client, 60);
+	uint32_t at_restart = as_load_uint32(&exporter->calls);
+	uint32_t after_restart = metrics_wait_for_calls(exporter, at_restart);
+
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	cf_free(exporter);
+	metrics_remove_dir(dir);
+
+	assert_int_eq(add_status, AEROSPIKE_OK);
+	assert_true(before_restart > 0);
+	assert_true(written);
+	assert_true(restarted);
+	assert_true(after_restart > at_restart);
+}
+
 TEST(metrics_dynamic_config_export, "dynamic config sets export interval, exporter, and report file")
 {
 	as_metrics_policy policy;
@@ -4646,9 +4881,10 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_snapshot_without_cluster);
 	suite_add(metrics_snapshot_before_enable);
 	suite_add(metrics_export_interval);
-	suite_add(metrics_enable_leaves_operational_off);
+	suite_add(metrics_enable_turns_operational_on);
+	suite_add(metrics_enable_operational_off);
 	suite_add(metrics_operational_namespace_latency);
-	suite_add(metrics_latency_sum);
+	suite_add(metrics_latency_summary);
 	suite_add(metrics_latency_truncates);
 	suite_add(metrics_latency_layout_rejected);
 	suite_add(metrics_tend_adds_no_bytes);
@@ -4673,6 +4909,10 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_file_omits_usage_columns);
 	suite_add(metrics_empty_report_dir);
 	suite_add(metrics_exporter_suppresses_file);
+	suite_add(metrics_add_exporter_survives_disable);
+	suite_add(metrics_add_exporter_while_enabled);
+	suite_add(metrics_add_exporter_joins_policy_exporters);
+	suite_add(metrics_add_exporter_rejects_invalid);
 	suite_add(metrics_exporter_none_or_file_skips_added_exporters);
 	suite_add(metrics_exporter_isolation);
 	suite_add(metrics_exporter_suspend);
@@ -4717,6 +4957,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_dynamic_config_sampler);
 	suite_add(metrics_dynamic_config_usage);
 	suite_add(metrics_dynamic_restart_keeps_exporters);
+	suite_add(metrics_add_exporter_dynamic_enable);
 	suite_add(metrics_dynamic_config_legacy_enable);
 	suite_add(metrics_dynamic_config_enabled_leaves_operational);
 }

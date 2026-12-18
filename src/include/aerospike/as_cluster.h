@@ -624,6 +624,15 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
+	 * Exporters added with aerospike_add_metrics_exporter(), as as_metrics_exporter*.
+	 * They stay registered across enable, disable and dynamic configuration changes
+	 * until the cluster is destroyed. The application owns the exporters. Guarded by
+	 * metrics_lock. NULL until an exporter is added.
+	 */
+	as_vector* metrics_exporters;
+
+	/**
+	 * @private
 	 * Labels of the last enable, kept after disable for on-demand snapshots. Valid when
 	 * metrics_labels_set is true. NULL is a valid list with no labels.
 	 */

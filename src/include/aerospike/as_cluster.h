@@ -631,6 +631,13 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
+	 * metrics_departed_seq when metrics were last turned on. A nodes_departed entry
+	 * at or below it holds counts from before that. See as_metrics_departed_move_to_prior().
+	 */
+	uint64_t metrics_departed_seq_base;
+
+	/**
+	 * @private
 	 * Command retry count. There can be multiple retries for a single command.
 	 * The value is cumulative and not reset per metrics interval.
 	 */

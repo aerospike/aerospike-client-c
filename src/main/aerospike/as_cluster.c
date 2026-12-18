@@ -2091,6 +2091,7 @@ as_cluster_create(aerospike* as, as_error* err)
 	cluster->metrics_file_writer = false;
 	cluster->metrics_nodes_departed = NULL;
 	cluster->metrics_departed_seq = 0;
+	cluster->metrics_departed_seq_base = 0;
 
 	for (uint8_t i = 0; i < AS_LATENCY_TYPE_MAX; i++) {
 		cluster->command_latency[i] = NULL;

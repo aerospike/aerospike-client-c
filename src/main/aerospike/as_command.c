@@ -742,7 +742,7 @@ as_command_add_latencies(as_command* cmd, as_node* node, as_ns_metrics* metrics,
 		metrics = as_node_prepare_metrics(node, cmd->ns);
 	}
 
-	as_node_add_attempt_latency(metrics, cmd->latency_type, rpc_elapsed);
+	as_node_add_rpc_latency(metrics, cmd->latency_type, rpc_elapsed);
 }
 
 as_status
@@ -805,7 +805,7 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 		cmd->command_begin = cf_getns();
 	}
 
-	// Start of the namespace latency sample. See as_node_add_attempt_latency().
+	// Start of the namespace latency sample. See as_node_add_rpc_latency().
 	uint64_t rpc_begin = 0;
 	// Whether a full connection pool was counted. See as_node_add_pool_refusal().
 	bool pool_refused = false;

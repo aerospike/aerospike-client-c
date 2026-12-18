@@ -459,7 +459,7 @@ as_batch_ns_bytes_add_latency(
 		// Must use global namespace due to reference equality logic in as_node_find_namespace().
 		const char* ns = as_partition_tables_get_ns(cluster, entry->ns);
 		as_ns_metrics* ns_metrics = as_node_prepare_metrics(node, ns);
-		as_node_add_attempt_latency(ns_metrics, latency_type, elapsed_nanos);
+		as_node_add_rpc_latency(ns_metrics, latency_type, elapsed_nanos);
 	}
 }
 

@@ -146,9 +146,9 @@ typedef struct as_event_command {
 	uint8_t* buf;
 	// See as_command.command_begin.
 	uint64_t command_begin;
-	// Monotonic nanoseconds at the start of this attempt. Set only when this
-	// command records namespace metrics. See as_node_rpc_latency_begin().
-	uint64_t attempt_begin;
+	// Monotonic nanoseconds at the start of the namespace latency sample. Set only
+	// when this command records namespace metrics. See as_node_add_attempt_latency().
+	uint64_t rpc_begin;
 	// Monotonic nanoseconds when this command started opening a new connection.
 	// 0 when no connection-open latency is recorded. See as_event_conn_begin().
 	uint64_t conn_begin;
@@ -412,10 +412,10 @@ as_event_command_parse_info(as_event_command* cmd);
 void
 as_event_command_free(as_event_command* cmd);
 
-// Free the row bytes by namespace of cmd if cmd is an async batch node command.
+// Free the namespace list of cmd if cmd is an async batch node command.
 // Defined in aerospike_batch.c.
 void
-as_batch_async_ns_bytes_destroy(as_event_command* cmd);
+as_batch_async_ns_list_destroy(as_event_command* cmd);
 
 void
 as_event_connector_success(as_event_command* cmd);
@@ -1014,7 +1014,7 @@ as_event_command_destroy(as_event_command* cmd)
 		as_node_release(cmd->node);
 	}
 
-	as_batch_async_ns_bytes_destroy(cmd);
+	as_batch_async_ns_list_destroy(cmd);
 
 	if (cmd->ubuf) {
 		cf_free(cmd->ubuf);

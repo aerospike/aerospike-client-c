@@ -179,7 +179,7 @@ typedef struct as_event_command {
 	bool metrics_sample_decision;
 	// See as_command.metrics_whole_call.
 	bool metrics_whole_call;
-	// Whether a full connection pool was counted. See as_node_add_pool_refusal().
+	// Whether a full connection pool was counted. See as_event_add_pool_refusal().
 	bool metrics_pool_refused;
 } as_event_command;
 
@@ -295,17 +295,20 @@ as_event_add_attempt_failure(as_event_command* cmd, as_status status, bool serve
 /**
  * @private
  * Record that a full connection pool refused this command, once per command.
- * See as_node_add_pool_refusal().
+ * A refusal that is not counted still clears cmd->metrics, so the error callback
+ * of a command that runs out of retries does not count it either.
+ * See as_node_add_attempt_failure().
  */
 static inline void
 as_event_add_pool_refusal(as_event_command* cmd)
 {
 	if (cmd->metrics_pool_refused) {
+		cmd->metrics = NULL;
 		return;
 	}
 
 	cmd->metrics_pool_refused = true;
-	as_node_add_pool_refusal(cmd->metrics);
+	as_event_add_attempt_failure(cmd, AEROSPIKE_ERR_NO_MORE_CONNECTIONS, false);
 }
 
 //---------------------------------

@@ -1888,7 +1888,6 @@ as_node_add_attempt_failure(as_ns_metrics* metrics, as_status status, bool serve
 	switch (status) {
 	case AEROSPIKE_OK:
 	case AEROSPIKE_ERR_RECORD_NOT_FOUND:
-	case AEROSPIKE_ERR_NO_MORE_CONNECTIONS:
 	case AEROSPIKE_MAX_ERROR_RATE:
 	case AEROSPIKE_ERR_INVALID_NODE:
 		break;
@@ -1918,16 +1917,6 @@ as_node_add_attempt_failure(as_ns_metrics* metrics, as_status status, bool serve
 		as_incr_uint64(&metrics->snapshot_error_count);
 		break;
 	}
-}
-
-void
-as_node_add_pool_refusal(as_ns_metrics* metrics)
-{
-	if (!metrics) {
-		return;
-	}
-
-	as_incr_uint64(&metrics->snapshot_error_count);
 }
 
 void

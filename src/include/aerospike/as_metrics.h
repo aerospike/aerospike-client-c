@@ -334,7 +334,9 @@ typedef struct as_metrics_event_loop_snapshot_s {
  * Valid only for the duration of the export call. Copy fields that must be retained.
  * Counters and histogram buckets are cumulative since metrics were last turned on: each
  * off-to-on edge restarts them from zero. A policy change while metrics are on, an
- * export, and an on-demand read do not. Gauges are the values at build time.
+ * export, and an on-demand read do not. Gauges, such as connections in use, queue
+ * sizes, CPU and memory, are read when the snapshot is created, so they show the value
+ * at that moment rather than a total.
  *
  * Enabling metrics does not turn on usage metrics. Set `as_metrics_policy.usage_enabled`
  * for that block. See `as_metrics_policy.operational_enabled` for when operational

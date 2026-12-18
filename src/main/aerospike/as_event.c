@@ -669,7 +669,7 @@ as_event_add_success_latency(as_event_command* cmd)
 		metrics = as_node_prepare_metrics(cmd->node, cmd->ns);
 	}
 
-	as_node_add_attempt_latency(metrics, cmd->latency_type, rpc_elapsed);
+	as_node_add_rpc_latency(metrics, cmd->latency_type, rpc_elapsed);
 }
 
 static void
@@ -764,7 +764,7 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 	if (cmd->metrics_sample_decision) {
 		cmd->metrics = as_node_prepare_metrics(cmd->node, cmd->ns);
 
-		// See as_node_add_attempt_latency().
+		// See as_node_add_rpc_latency().
 		if (cmd->rpc_begin == 0 || cmd->node != prev_node) {
 			cmd->rpc_begin = cf_getns();
 		}

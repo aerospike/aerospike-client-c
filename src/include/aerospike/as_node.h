@@ -988,7 +988,7 @@ as_node_prepare_metrics(as_node* node, const char* ns);
  * See as_metrics_namespace_snapshot.latencies.
  */
 void
-as_node_add_attempt_latency(as_ns_metrics* metrics, as_latency_type latency_type, uint64_t elapsed_nanos);
+as_node_add_rpc_latency(as_ns_metrics* metrics, as_latency_type latency_type, uint64_t elapsed_nanos);
 
 /**
  * @private

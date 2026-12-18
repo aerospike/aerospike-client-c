@@ -88,6 +88,8 @@ static uint64_t metrics_write_latency_total(const as_metrics_snapshot* metrics_s
 static as_status metrics_test_export(
 	as_metrics_exporter* exporter, as_error* err, const as_metrics_snapshot* metrics_snapshot);
 
+static uint32_t metrics_wait_for_calls(metrics_test_exporter* exporter, uint32_t calls);
+
 typedef struct metrics_listener_counts_s {
 	int enable;
 	int disable;
@@ -2258,6 +2260,146 @@ TEST(metrics_exporter_suppresses_file, "a registered exporter receives the snaps
 	assert_int_eq(logs, 0);
 }
 
+static void
+metrics_policy_init_fast_export(as_metrics_policy* policy)
+{
+	metrics_policy_init_without_default_file_exporter(policy);
+	strcpy(policy->export_interval, "50ms");
+}
+
+TEST(metrics_add_exporter_survives_disable, "a client-registered exporter stays registered across disable and re-enable")
+{
+	as_config config;
+	as_config_init(&config);
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+	as_error err;
+	as_status add_status = aerospike_add_metrics_exporter(client, &err, &exporter->base);
+
+	// The enabling policy has no exporters of its own.
+	as_metrics_policy policy;
+	metrics_policy_init_fast_export(&policy);
+
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	uint32_t first_calls = metrics_wait_for_calls(exporter, 0);
+	as_status disable_status = aerospike_disable_metrics(client, &err);
+	uint32_t disabled_calls = as_load_uint32(&exporter->calls);
+
+	as_sleep(200);
+	uint32_t calls_while_off = as_load_uint32(&exporter->calls);
+
+	as_status reenable_status = aerospike_enable_metrics(client, &err, &policy);
+	uint32_t reenabled_calls = metrics_wait_for_calls(exporter, calls_while_off);
+
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	as_metrics_policy_destroy(&policy);
+	cf_free(exporter);
+
+	assert_int_eq(add_status, AEROSPIKE_OK);
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_int_eq(disable_status, AEROSPIKE_OK);
+	assert_int_eq(reenable_status, AEROSPIKE_OK);
+	assert_true(first_calls >= 1);
+	assert_int_eq(calls_while_off, disabled_calls);
+	assert_true(reenabled_calls > calls_while_off);
+}
+
+TEST(metrics_add_exporter_while_enabled, "an exporter registered while metrics are on is called without re-enabling")
+{
+	as_config config;
+	as_config_init(&config);
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	as_metrics_policy policy;
+	metrics_policy_init_fast_export(&policy);
+
+	as_error err;
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	assert_int_eq(metrics_put(&err, "metrics-add-exporter-enabled"), AEROSPIKE_OK);
+
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+	as_status add_status = aerospike_add_metrics_exporter(client, &err, &exporter->base);
+	uint32_t calls = metrics_wait_for_calls(exporter, 0);
+	bool enabled = client->cluster->metrics_enabled;
+
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	as_metrics_policy_destroy(&policy);
+	cf_free(exporter);
+
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_int_eq(add_status, AEROSPIKE_OK);
+	assert_true(enabled);
+	assert_true(calls >= 1);
+}
+
+TEST(metrics_add_exporter_joins_policy_exporters, "an exporter both registered and in the policy is called once per export")
+{
+	as_config config;
+	as_config_init(&config);
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	metrics_test_exporter* both = metrics_exporter_new(false);
+	metrics_test_exporter* policy_only = metrics_exporter_new(false);
+
+	as_error err;
+	as_status add_status = aerospike_add_metrics_exporter(client, &err, &both->base);
+
+	as_metrics_policy policy;
+	metrics_policy_init_fast_export(&policy);
+	as_metrics_policy_add_exporter(&policy, &both->base);
+	as_metrics_policy_add_exporter(&policy, &policy_only->base);
+
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	metrics_wait_for_calls(policy_only, 2);
+	as_status disable_status = aerospike_disable_metrics(client, &err);
+
+	// Every export calls both exporters, and disable joins the metrics thread first.
+	uint32_t both_calls = as_load_uint32(&both->calls);
+	uint32_t policy_only_calls = as_load_uint32(&policy_only->calls);
+
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	as_metrics_policy_destroy(&policy);
+	cf_free(both);
+	cf_free(policy_only);
+
+	assert_int_eq(add_status, AEROSPIKE_OK);
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_int_eq(disable_status, AEROSPIKE_OK);
+	assert_true(policy_only_calls >= 3);
+	assert_int_eq(both_calls, policy_only_calls);
+}
+
+TEST(metrics_add_exporter_rejects_invalid, "add_metrics_exporter rejects a missing exporter and a client that is not connected")
+{
+	as_error err;
+	as_status null_status = aerospike_add_metrics_exporter(as, &err, NULL);
+
+	as_metrics_exporter no_export_fn = { .export_fn = NULL };
+	as_status no_fn_status = aerospike_add_metrics_exporter(as, &err, &no_export_fn);
+
+	as_config config;
+	as_config_init(&config);
+	as_config_add_hosts(&config, g_host, (uint16_t)g_port);
+	aerospike client;
+	aerospike_init(&client, &config);
+
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+	as_status unconnected_status = aerospike_add_metrics_exporter(&client, &err, &exporter->base);
+	aerospike_destroy(&client);
+	cf_free(exporter);
+
+	assert_int_eq(null_status, AEROSPIKE_ERR_PARAM);
+	assert_int_eq(no_fn_status, AEROSPIKE_ERR_PARAM);
+	assert_int_eq(unconnected_status, AEROSPIKE_ERR_CLIENT);
+}
+
 TEST(metrics_exporter_none_or_file_skips_added_exporters, "setting the metrics.exporter bitmap bit makes none and file ignore added exporters")
 {
 	// This does not read a dynamic configuration file. Each pass plants the
@@ -4041,6 +4183,57 @@ TEST(metrics_dynamic_restart_keeps_exporters, "a dynamic config restart keeps ad
 	assert_int_eq(logs, 0);
 }
 
+TEST(metrics_add_exporter_dynamic_enable, "a client-registered exporter is called when dynamic config owns enable, across a restart")
+{
+	char dir[256];
+	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
+
+	char path[512];
+	snprintf(path, sizeof(path), "%s/aerospike-metrics.yml", dir);
+	assert_true(metrics_write_file(path,
+		"version: 1.2.0\n"
+		"dynamic:\n"
+		"  metrics:\n"
+		"    enabled: true\n"
+		"    export_interval: 50ms\n"));
+
+	as_config config;
+	as_config_init(&config);
+	as_metrics_policy_set_report_dir(&config.policies.metrics, dir);
+	as_config_provider_set(&config, path, 250);
+	config.tender_interval = 250;
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	// The application never calls aerospike_enable_metrics().
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+	as_error err;
+	as_status add_status = aerospike_add_metrics_exporter(client, &err, &exporter->base);
+	uint32_t before_restart = metrics_wait_for_calls(exporter, 0);
+
+	// A new export interval restarts metrics.
+	bool written = metrics_write_file(path,
+		"version: 1.2.0\n"
+		"dynamic:\n"
+		"  metrics:\n"
+		"    enabled: true\n"
+		"    export_interval: 60ms\n");
+	bool restarted = metrics_wait_for_interval(client, 60);
+	uint32_t at_restart = as_load_uint32(&exporter->calls);
+	uint32_t after_restart = metrics_wait_for_calls(exporter, at_restart);
+
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	cf_free(exporter);
+	metrics_remove_dir(dir);
+
+	assert_int_eq(add_status, AEROSPIKE_OK);
+	assert_true(before_restart > 0);
+	assert_true(written);
+	assert_true(restarted);
+	assert_true(after_restart > at_restart);
+}
+
 TEST(metrics_dynamic_config_export, "dynamic config sets export interval, exporter, and report file")
 {
 	as_metrics_policy policy;
@@ -4308,6 +4501,10 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_file_omits_usage_columns);
 	suite_add(metrics_empty_report_dir);
 	suite_add(metrics_exporter_suppresses_file);
+	suite_add(metrics_add_exporter_survives_disable);
+	suite_add(metrics_add_exporter_while_enabled);
+	suite_add(metrics_add_exporter_joins_policy_exporters);
+	suite_add(metrics_add_exporter_rejects_invalid);
 	suite_add(metrics_exporter_none_or_file_skips_added_exporters);
 	suite_add(metrics_exporter_isolation);
 	suite_add(metrics_exporter_suspend);
@@ -4349,6 +4546,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_dynamic_config_sampler);
 	suite_add(metrics_dynamic_config_usage);
 	suite_add(metrics_dynamic_restart_keeps_exporters);
+	suite_add(metrics_add_exporter_dynamic_enable);
 	suite_add(metrics_dynamic_config_legacy_enable);
 	suite_add(metrics_dynamic_config_enabled_leaves_operational);
 }

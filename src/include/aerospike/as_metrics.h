@@ -684,9 +684,10 @@ typedef struct as_metrics_policy_s {
 	char export_interval[32];
 
 	/**
-	 * Number of elapsed time range buckets in latency histograms. Must be at least 1, and
-	 * (latency_columns - 2) * latency_shift must be at most 63, or enable fails with
-	 * AEROSPIKE_ERR_PARAM.
+	 * Number of elapsed time range buckets in latency histograms. Must be at least 1
+	 * and at most 2 + 63 / latency_shift, rounded down, so the last bucket limit fits
+	 * in 64 bits. For example, latency_shift 1 allows 65 columns and latency_shift 3
+	 * allows 23. Otherwise enable fails with AEROSPIKE_ERR_PARAM.
 	 *
 	 * Default: 7
 	 */

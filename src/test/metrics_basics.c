@@ -3645,6 +3645,81 @@ TEST(metrics_pool_refusal_once, "a full connection pool counts one namespace err
 	assert_int_eq(after - before, 1);
 }
 
+
+typedef struct metrics_async_status_s {
+	as_monitor* monitor;
+	as_status status;
+} metrics_async_status;
+
+static void
+metrics_async_pool_refusal_listener(
+	as_error* err, as_record* record, void* udata, as_event_loop* event_loop
+	)
+{
+	metrics_async_status* result = udata;
+	result->status = err ? err->code : AEROSPIKE_OK;
+	as_monitor_notify(result->monitor);
+}
+
+TEST(metrics_async_pool_refusal_once, "an async call refused by a full connection pool counts one namespace error")
+{
+	if (as_event_loop_size == 0) {
+		info("Skip because no event loops are running");
+		return;
+	}
+
+	as_config config;
+	as_config_init(&config);
+	// No async connections, so every async attempt is refused.
+	config.async_max_conns_per_node = 0;
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+	as_error err;
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	as_metrics_policy_destroy(&policy);
+
+	uint64_t before = 0;
+	bool before_ok = metrics_read_test_errors(client, &before);
+
+	as_policy_read read_policy;
+	as_policy_read_init(&read_policy);
+	// Each retry is refused too, and the last refusal reaches the error listener.
+	read_policy.base.max_retries = 2;
+	read_policy.base.sleep_between_retries = 0;
+
+	as_key key;
+	as_key_init_str(&key, "test", "metrics", "metrics-pool-refusal");
+
+	as_monitor monitor;
+	as_monitor_init(&monitor);
+
+	metrics_async_status result = {.monitor = &monitor, .status = AEROSPIKE_OK};
+	as_monitor_begin(&monitor);
+	as_status get_status = aerospike_key_get_async(client, &err, &read_policy, &key,
+		metrics_async_pool_refusal_listener, &result, NULL, NULL);
+
+	if (get_status == AEROSPIKE_OK) {
+		as_monitor_wait(&monitor);
+	}
+	as_monitor_destroy(&monitor);
+	as_key_destroy(&key);
+
+	uint64_t after = 0;
+	bool after_ok = metrics_read_test_errors(client, &after);
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_int_eq(get_status, AEROSPIKE_OK);
+	assert_int_eq(result.status, AEROSPIKE_ERR_NO_MORE_CONNECTIONS);
+	assert_true(before_ok && after_ok);
+	assert_int_eq(after - before, 1);
+}
+
 TEST(metrics_scan_query_sample_once, "scan and query node commands reuse the user-call sampler decision")
 {
 	as_metrics_policy policy;
@@ -3795,11 +3870,12 @@ TEST(metrics_attempt_failure_split, "each failed attempt increments one namespac
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_DEVICE_OVERLOAD, false);
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_RECORD_GENERATION, false);
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_ASYNC_CONNECTION, false);
+	// The caller passes a full pool once per command.
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_NO_MORE_CONNECTIONS, false);
 
 	// Not failures on the node.
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_OK, false);
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_RECORD_NOT_FOUND, false);
-	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_NO_MORE_CONNECTIONS, false);
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_MAX_ERROR_RATE, false);
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_INVALID_NODE, false);
 
@@ -3811,7 +3887,7 @@ TEST(metrics_attempt_failure_split, "each failed attempt increments one namespac
 	assert_int_eq(metrics.snapshot_key_busy_count, 1);
 	assert_int_eq(metrics.record_too_big_count, 1);
 	assert_int_eq(metrics.device_overload_count, 1);
-	assert_int_eq(metrics.snapshot_error_count, 2);
+	assert_int_eq(metrics.snapshot_error_count, 3);
 
 	// as_node_stats counters are recorded separately.
 	assert_int_eq(metrics.error_count, 0);
@@ -4462,6 +4538,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_batch_keys_mixed_namespace_bytes);
 	suite_add(metrics_enable_clears_namespaces);
 	suite_add(metrics_pool_refusal_once);
+	suite_add(metrics_async_pool_refusal_once);
 	suite_add(metrics_scan_query_sample_once);
 	suite_add(metrics_async_scan_query_sample_once);
 	suite_add(metrics_attempt_failure_split);

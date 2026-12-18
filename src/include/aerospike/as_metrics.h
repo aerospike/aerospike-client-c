@@ -1080,7 +1080,8 @@ aerospike_disable_metrics(struct aerospike_s* as, as_error* err);
  * restarting the counters.
  *
  * The application owns `exporter` and destroys it only after aerospike_close().
- * Call after aerospike_connect().
+ * Call after aerospike_connect(). On error the exporter is not registered. If the
+ * restart failed, metrics are off, as after a failed aerospike_enable_metrics().
  */
 AS_EXTERN as_status
 aerospike_add_metrics_exporter(struct aerospike_s* as, as_error* err, as_metrics_exporter* exporter);

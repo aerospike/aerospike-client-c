@@ -446,7 +446,7 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
-	 * Count of peers that failed node validation. Cumulative since the cluster was created.
+	 * Seed and peer validation failures. See as_metrics_snapshot.invalid_node_count.
 	 */
 	uint32_t invalid_node_count;
 

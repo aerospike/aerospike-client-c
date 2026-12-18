@@ -96,7 +96,7 @@ typedef struct as_query_task_s {
 
 	uint8_t* cmd;
 	size_t cmd_size;
-	// Start of this user query's cluster latency sample. 0 when not sampled.
+	// Start of this user query's cluster latency sample. AS_LATENCY_NOT_STARTED when not sampled.
 	// See as_cluster_add_call_latency().
 	uint64_t metrics_call_begin;
 	uint8_t query_type;
@@ -2587,7 +2587,7 @@ aerospike_query_foreach_internal(
 		.cluster_key = 0,
 		.cmd = NULL,
 		.cmd_size = 0,
-		.metrics_call_begin = 0,
+		.metrics_call_begin = AS_LATENCY_NOT_STARTED,
 		.query_type = QUERY_FOREGROUND,
 		.first = true,
 		.metrics_sampled = false
@@ -3063,7 +3063,7 @@ aerospike_query_background(
 		.cluster_key = 0,
 		.cmd = NULL,
 		.cmd_size = 0,
-		.metrics_call_begin = 0,
+		.metrics_call_begin = AS_LATENCY_NOT_STARTED,
 		.query_type = QUERY_BACKGROUND,
 		.first = true,
 		.metrics_sampled = false

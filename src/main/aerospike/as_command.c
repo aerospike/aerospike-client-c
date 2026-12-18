@@ -714,7 +714,7 @@ as_command_add_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, uin
 static void
 as_command_add_latencies(as_command* cmd, as_node* node, as_ns_metrics* metrics, uint64_t rpc_begin)
 {
-	if (cmd->latency_type == AS_LATENCY_TYPE_NONE || cmd->command_begin == 0) {
+	if (cmd->latency_type == AS_LATENCY_TYPE_NONE || cmd->command_begin == AS_LATENCY_NOT_STARTED) {
 		return;
 	}
 
@@ -793,7 +793,7 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 	cmd->metrics_sample_decision = sampled;
 	cmd->metrics_whole_call = count_command;
 	// Command latency starts once and includes retries.
-	cmd->command_begin = 0;
+	cmd->command_begin = AS_LATENCY_NOT_STARTED;
 
 	// A null node is a single-record command. Batch, scan, and query set node
 	// on each node command and already counted the user call.
@@ -806,7 +806,7 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 	}
 
 	// Start of the namespace latency sample. See as_node_add_rpc_latency().
-	uint64_t rpc_begin = 0;
+	uint64_t rpc_begin = AS_LATENCY_NOT_STARTED;
 	// Whether a full connection pool was counted. See as_node_add_attempt_failure().
 	bool pool_refused = false;
 
@@ -847,7 +847,7 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 			metrics = as_node_prepare_metrics(node, cmd->ns);
 
 			// prev_node is only compared. See as_partition_get_node() above.
-			if (rpc_begin == 0 || node != prev_node) {
+			if (rpc_begin == AS_LATENCY_NOT_STARTED || node != prev_node) {
 				rpc_begin = cf_getns();
 			}
 		}

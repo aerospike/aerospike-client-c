@@ -260,6 +260,8 @@ typedef struct as_command_s {
 	// Elapsed time is cf_getns() minus this value and includes retries.
 	// A successful command records that elapsed time as v3 command latency
 	// when metrics_whole_call is true.
+	// Namespace latency starts here only for a batch sub-batch.
+	// See as_node_rpc_latency_begin().
 	uint64_t command_begin;
 	uint64_t deadline_ms;
 	uint32_t socket_timeout;
@@ -877,6 +879,17 @@ as_command_ignore_bins(uint8_t* p, uint32_t n_bins);
  */
 uint8_t*
 as_command_parse_key(uint8_t* p, uint32_t n_fields, as_key* key, uint64_t* bval);
+
+/**
+ * @private
+ * Return actual_bytes * row_bytes_through / row_bytes_total, rounded down, without overflow.
+ * See as_batch_ns_bytes_record() in aerospike_batch.c for what it is used for. Exported for the
+ * Windows test link.
+ */
+AS_EXTERN uint64_t
+as_batch_ns_bytes_prorate(
+	uint64_t actual_bytes, uint64_t row_bytes_through, uint64_t row_bytes_total
+	);
 
 /**
  * @private

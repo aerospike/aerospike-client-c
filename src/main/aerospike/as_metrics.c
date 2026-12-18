@@ -915,6 +915,7 @@ as_metrics_counters_reset(as_cluster* cluster)
 	cluster->metrics_retry_count_base = as_load_uint64(&cluster->retry_count);
 	cluster->metrics_delay_queue_timeout_base = as_load_uint64(&cluster->delay_queue_timeout_count);
 	cluster->invalid_node_count = 0;
+	cluster->metrics_departed_seq_base = cluster->metrics_departed_seq;
 	as_store_uint64(&cluster->metrics_api_blocking, 0);
 	as_store_uint64(&cluster->metrics_api_deferred, 0);
 	as_store_uint64(&cluster->metrics_api_background, 0);
@@ -1460,7 +1461,15 @@ as_metrics_departed_move_to_prior(as_cluster* cluster, as_node* node)
 	}
 
 	as_metrics_departed* entry = as_vector_get(departed, (uint32_t)idx);
-	node->metrics_prior = entry->snap;
+
+	// Counts from before metrics were last turned on do not carry over. The node is back,
+	// so its entry is not exported as a final either.
+	if (entry->seq <= cluster->metrics_departed_seq_base) {
+		as_metrics_node_snapshot_destroy(entry->snap);
+	}
+	else {
+		node->metrics_prior = entry->snap;
+	}
 	as_vector_remove(departed, (uint32_t)idx);
 }
 

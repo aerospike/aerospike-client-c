@@ -303,6 +303,11 @@ aerospike_add_metrics_exporter(aerospike* as, as_error* err, as_metrics_exporter
 		as_metrics_config_policy(as, &policy);
 		status = as_cluster_enable_metrics(err, cluster, &policy, false);
 	}
+
+	// On error the exporter is not registered, so the application still owns it outright.
+	if (status != AEROSPIKE_OK) {
+		cluster->metrics_exporters->size--;
+	}
 	pthread_mutex_unlock(&cluster->metrics_lock);
 	return status;
 }

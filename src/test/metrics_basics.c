@@ -2992,6 +2992,28 @@ TEST(metrics_async_batch_cluster_latency, "an async batch records one cluster la
 	assert_true(after.namespace_batch_latency > before.namespace_batch_latency);
 }
 
+TEST(metrics_batch_ns_bytes_prorate, "the prorated bytes of a mixed namespace batch add up to the total without overflow")
+{
+	// A 3 to 7 split of 1000 bytes.
+	assert_true(as_batch_ns_bytes_prorate(1000, 3, 10) == 300);
+	assert_true(as_batch_ns_bytes_prorate(1000, 10, 10) == 1000);
+
+	// Three equal rows share 10 bytes as 3, 3, and 4.
+	assert_true(as_batch_ns_bytes_prorate(10, 1, 3) == 3);
+	assert_true(as_batch_ns_bytes_prorate(10, 2, 3) == 6);
+	assert_true(as_batch_ns_bytes_prorate(10, 3, 3) == 10);
+
+	// Compression makes the total smaller than the sum of the rows.
+	assert_true(as_batch_ns_bytes_prorate(5, 100, 200) == 2);
+	assert_true(as_batch_ns_bytes_prorate(5, 200, 200) == 5);
+
+	// A total or a product beyond 32 bits does not overflow.
+	assert_true(as_batch_ns_bytes_prorate(UINT64_C(1) << 40, UINT64_C(1) << 19, UINT64_C(1) << 20) ==
+		UINT64_C(1) << 39);
+	assert_true(as_batch_ns_bytes_prorate(UINT64_MAX, 1, 1) == UINT64_MAX);
+	assert_true(as_batch_ns_bytes_prorate(0, 5, 10) == 0);
+}
+
 // Copy the name of a namespace other than "test" into name. Return false if the server has none.
 static bool
 metrics_other_namespace(char* name, size_t size)
@@ -3145,32 +3167,32 @@ metrics_read_mixed_bytes(const char* other_ns, metrics_mixed_bytes* bytes)
 	return true;
 }
 
-// Each namespace of the batch gets request and response bytes and a batch latency sample. The
-// empty namespace is not checked, because user info requests also record bytes under it. With
-// one node, every key is in one mixed sub-batch, which adds all of its bytes and the same number
-// of samples to both namespaces.
+// Each namespace of the batch gets request and response bytes and a batch latency sample. Before
+// the split, a mixed namespace sub-batch recorded all of them under the empty namespace. That
+// namespace is not checked, because user info requests also record bytes under it. With one
+// node, every key is in one mixed sub-batch, which adds the same number of samples to both
+// namespaces.
 static bool
-metrics_mixed_bytes_full(const metrics_mixed_bytes* before, const metrics_mixed_bytes* after)
+metrics_mixed_bytes_split(const metrics_mixed_bytes* before, const metrics_mixed_bytes* after)
 {
-	uint64_t test_out = after->test.bytes_out - before->test.bytes_out;
-	uint64_t test_in = after->test.bytes_in - before->test.bytes_in;
 	uint64_t test_samples = after->test.batch_samples - before->test.batch_samples;
-	uint64_t other_out = after->other.bytes_out - before->other.bytes_out;
-	uint64_t other_in = after->other.bytes_in - before->other.bytes_in;
 	uint64_t other_samples = after->other.batch_samples - before->other.batch_samples;
 
-	if (test_out == 0 || test_in == 0 || test_samples == 0 ||
-		other_out == 0 || other_in == 0 || other_samples == 0) {
+	if (after->test.bytes_out <= before->test.bytes_out ||
+		after->test.bytes_in <= before->test.bytes_in ||
+		after->other.bytes_out <= before->other.bytes_out ||
+		after->other.bytes_in <= before->other.bytes_in ||
+		test_samples == 0 || other_samples == 0) {
 		return false;
 	}
 
 	if (after->nodes_count != 1) {
 		return true;
 	}
-	return test_out == other_out && test_in == other_in && test_samples == other_samples;
+	return test_samples == other_samples;
 }
 
-TEST(metrics_batch_mixed_namespace_bytes, "a batch across two namespaces adds all its bytes and a latency sample to each namespace")
+TEST(metrics_batch_mixed_namespace_bytes, "a batch across two namespaces splits its bytes and adds a latency sample to each namespace")
 {
 	char other_ns[AS_NAMESPACE_MAX_SIZE];
 
@@ -3204,10 +3226,10 @@ TEST(metrics_batch_mixed_namespace_bytes, "a batch across two namespaces adds al
 
 	assert_int_eq(batch_status, AEROSPIKE_OK);
 	assert_true(bytes_ok);
-	assert_true(metrics_mixed_bytes_full(&before, &after));
+	assert_true(metrics_mixed_bytes_split(&before, &after));
 }
 
-TEST(metrics_async_batch_mixed_namespace_bytes, "an async batch across two namespaces adds all its bytes and a latency sample to each namespace")
+TEST(metrics_async_batch_mixed_namespace_bytes, "an async batch across two namespaces splits its bytes and adds a latency sample to each namespace")
 {
 	if (as_event_loop_size == 0) {
 		info("Skip because no event loops are running");
@@ -3255,7 +3277,7 @@ TEST(metrics_async_batch_mixed_namespace_bytes, "an async batch across two names
 
 	assert_int_eq(batch_status, AEROSPIKE_OK);
 	assert_true(bytes_ok);
-	assert_true(metrics_mixed_bytes_full(&before, &after));
+	assert_true(metrics_mixed_bytes_split(&before, &after));
 }
 
 static bool
@@ -3265,7 +3287,7 @@ metrics_batch_exists_callback(const as_batch_result* results, uint32_t n, void* 
 }
 
 // A key batch sizes and parses its rows separately from a record batch.
-TEST(metrics_batch_keys_mixed_namespace_bytes, "a key batch across two namespaces adds all its bytes and a latency sample to each namespace")
+TEST(metrics_batch_keys_mixed_namespace_bytes, "a key batch across two namespaces splits its bytes and adds a latency sample to each namespace")
 {
 	char other_ns[AS_NAMESPACE_MAX_SIZE];
 
@@ -3304,7 +3326,7 @@ TEST(metrics_batch_keys_mixed_namespace_bytes, "a key batch across two namespace
 
 	assert_int_eq(batch_status, AEROSPIKE_OK);
 	assert_true(bytes_ok);
-	assert_true(metrics_mixed_bytes_full(&before, &after));
+	assert_true(metrics_mixed_bytes_split(&before, &after));
 }
 
 // Copy into entry the first namespace entry named ns, and return whether there is one.
@@ -4098,6 +4120,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_async_batch_single_key);
 	suite_add(metrics_batch_cluster_latency);
 	suite_add(metrics_async_batch_cluster_latency);
+	suite_add(metrics_batch_ns_bytes_prorate);
 	suite_add(metrics_batch_mixed_namespace_bytes);
 	suite_add(metrics_async_batch_mixed_namespace_bytes);
 	suite_add(metrics_batch_keys_mixed_namespace_bytes);

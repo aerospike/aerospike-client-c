@@ -92,7 +92,10 @@ as_status
 as_batch_retry(as_command* cmd, as_error* err);
 
 bool
-as_batch_add_ns_bytes(as_command* cmd, as_node* node, uint64_t bytes_in);
+as_batch_add_ns_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, uint64_t bytes_in);
+
+void
+as_batch_ns_bytes_begin_attempt(as_command* cmd);
 
 bool
 as_batch_add_ns_latency(as_command* cmd, as_node* node, uint64_t elapsed_nanos);
@@ -699,8 +702,8 @@ as_command_add_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, uin
 		return;
 	}
 
-	// A batch whose keys are in more than one namespace adds its bytes to each of them.
-	if ((cmd->flags & AS_COMMAND_FLAGS_BATCH) && as_batch_add_ns_bytes(cmd, node, bytes_in)) {
+	// A batch whose keys are in more than one namespace splits its bytes between them.
+	if ((cmd->flags & AS_COMMAND_FLAGS_BATCH) && as_batch_add_ns_bytes(cmd, node, metrics, bytes_in)) {
 		return;
 	}
 
@@ -891,6 +894,10 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 		cmd->sent++;
 
 		uint64_t bytes_in = 0;
+
+		if (cmd->flags & AS_COMMAND_FLAGS_BATCH) {
+			as_batch_ns_bytes_begin_attempt(cmd);
+		}
 
 		// Parse results returned by server.
 		if (ctx.is_single) {

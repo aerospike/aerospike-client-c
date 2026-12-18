@@ -69,11 +69,13 @@ as_metrics_exporter_mode(aerospike* as, const as_metrics_policy* policy)
 	// exporters are called and the file writer is used when nothing else exports.
 	// The file writer needs a report_dir.
 	as_metrics_builtin_exporter mode = AS_METRICS_BUILTIN_EXPORTER_FILE;
+	as_vector* registered = (as && as->cluster) ? as->cluster->metrics_exporters : NULL;
 
 	if (as && as->config_bitmap && as_field_is_set(as->config_bitmap, AS_METRICS_EXPORTER)) {
 		mode = as->config.policies.metrics.metrics_exporter;
 	}
-	else if (policy->exporters && policy->exporters->size > 0) {
+	else if ((policy->exporters && policy->exporters->size > 0) ||
+		(registered && registered->size > 0)) {
 		mode = AS_METRICS_BUILTIN_EXPORTER_CUSTOM;
 	}
 
@@ -263,6 +265,48 @@ aerospike_enable_metrics(aerospike* as, as_error* err, const as_metrics_policy* 
 
 	if (status == AEROSPIKE_OK && app_policy) {
 		as_metrics_app_policy_set(cluster, app_policy);
+	}
+	pthread_mutex_unlock(&cluster->metrics_lock);
+	return status;
+}
+
+as_status
+aerospike_add_metrics_exporter(aerospike* as, as_error* err, as_metrics_exporter* exporter)
+{
+	as_error_reset(err);
+
+	if (!exporter || !exporter->export_fn) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"Metrics exporter and its export_fn must be set");
+	}
+
+	as_cluster* cluster = as->cluster;
+
+	if (!cluster) {
+		return as_error_set_message(err, AEROSPIKE_ERR_CLIENT,
+			"Connect before adding a metrics exporter");
+	}
+
+	pthread_mutex_lock(&cluster->metrics_lock);
+
+	if (!cluster->metrics_exporters) {
+		cluster->metrics_exporters = as_vector_create(sizeof(as_metrics_exporter*), 2);
+	}
+	as_vector_append(cluster->metrics_exporters, &exporter);
+
+	as_status status = AEROSPIKE_OK;
+
+	// The metrics thread uses its exporter slots without metrics_lock, so restart it
+	// with the same effective policy, as a dynamic configuration change does.
+	if (cluster->metrics_enabled) {
+		as_metrics_policy policy;
+		as_metrics_config_policy(as, &policy);
+		status = as_cluster_enable_metrics(err, cluster, &policy, false);
+	}
+
+	// On error the exporter is not registered, so the application still owns it outright.
+	if (status != AEROSPIKE_OK) {
+		cluster->metrics_exporters->size--;
 	}
 	pthread_mutex_unlock(&cluster->metrics_lock);
 	return status;
@@ -1810,6 +1854,40 @@ as_metrics_runtime_free(as_metrics_runtime* rt)
 	cf_free(rt);
 }
 
+// Append an application exporter slot for each exporter in exporters, a vector of
+// as_metrics_exporter*, that rt does not already call.
+static void
+as_metrics_runtime_add_slots(as_metrics_runtime* rt, as_vector* exporters)
+{
+	if (!exporters) {
+		return;
+	}
+
+	for (uint32_t i = 0; i < exporters->size; i++) {
+		as_metrics_exporter* exporter = as_vector_get_ptr(exporters, i);
+		bool found = false;
+
+		for (uint32_t j = 0; j < rt->slots->size; j++) {
+			as_metrics_exporter_slot* slot = as_vector_get(rt->slots, j);
+
+			if (slot->exporter == exporter) {
+				found = true;
+				break;
+			}
+		}
+
+		if (found) {
+			continue;
+		}
+
+		as_metrics_exporter_slot slot;
+		memset(&slot, 0, sizeof(slot));
+		slot.exporter = exporter;
+		slot.owned = false;
+		as_vector_append(rt->slots, &slot);
+	}
+}
+
 static bool
 as_metrics_listeners_defined(const as_metrics_listeners* listeners)
 {
@@ -1984,14 +2062,9 @@ as_metrics_runtime_enable(
 
 	as_metrics_builtin_exporter mode = as_metrics_exporter_mode(cluster->as, policy);
 
-	if (mode == AS_METRICS_BUILTIN_EXPORTER_CUSTOM && policy->exporters) {
-		for (uint32_t i = 0; i < policy->exporters->size; i++) {
-			as_metrics_exporter_slot slot;
-			memset(&slot, 0, sizeof(slot));
-			slot.exporter = as_vector_get_ptr(policy->exporters, i);
-			slot.owned = false;
-			as_vector_append(rt->slots, &slot);
-		}
+	if (mode == AS_METRICS_BUILTIN_EXPORTER_CUSTOM) {
+		as_metrics_runtime_add_slots(rt, policy->exporters);
+		as_metrics_runtime_add_slots(rt, cluster->metrics_exporters);
 	}
 
 	if (mode == AS_METRICS_BUILTIN_EXPORTER_FILE && !custom_listener) {

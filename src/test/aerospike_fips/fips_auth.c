@@ -54,6 +54,7 @@ extern as_auth_mode g_auth_mode;
 
 static bool g_fips_at_start;
 static bool g_security_on;
+static bool g_community;
 
 //---------------------------------
 // bcrypt call counter
@@ -327,6 +328,30 @@ drop_user(aerospike* client, const char* name)
 	return wait_user(client, name, false);
 }
 
+// What a login with a user gets from a server with security off. Enterprise answers
+// SECURITY_NOT_ENABLED, which the client treats as success. Community has no security and answers
+// SECURITY_NOT_SUPPORTED, which fails the connect after the client has hashed, or not.
+static as_status
+user_login_status(void)
+{
+	return g_community ? AEROSPIKE_SECURITY_NOT_SUPPORTED : AEROSPIKE_OK;
+}
+
+static bool
+server_is_community(void)
+{
+	as_error err;
+	char* result = NULL;
+
+	if (aerospike_info_any(as, &err, NULL, "edition", &result) != AEROSPIKE_OK) {
+		return false;
+	}
+
+	bool community = result && strstr(result, "Community");
+	cf_free(result);
+	return community;
+}
+
 static bool
 server_security_on(void)
 {
@@ -356,6 +381,7 @@ before(atf_suite* suite)
 	g_fips_at_start = FIPS_mode() != 0;
 #endif
 	g_security_on = server_security_on();
+	g_community = server_is_community();
 	return true;
 }
 
@@ -505,7 +531,7 @@ TEST(fips_internal_allowed, "INTERNAL with a user still connects outside FIPS mo
 		fips_close(&client);
 	}
 
-	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(status, user_login_status());
 	assert_bcrypt(1);
 }
 
@@ -596,10 +622,14 @@ TEST(fips_external_insecure, "EXTERNAL_INSECURE connects in FIPS mode with no ha
 	}
 	fips_leave();
 
-	assert_int_eq(status, AEROSPIKE_OK);
-	assert_true(fips);
-	assert_true(no_hash);
+	assert_int_eq(status, user_login_status());
 	assert_bcrypt(0);
+
+	// Only a connected cluster can be inspected.
+	if (status == AEROSPIKE_OK) {
+		assert_true(fips);
+		assert_true(no_hash);
+	}
 
 	// Outside FIPS mode the hash is still made, as before.
 	fips_off();
@@ -612,9 +642,12 @@ TEST(fips_external_insecure, "EXTERNAL_INSECURE connects in FIPS mode with no ha
 	}
 	fips_leave();
 
-	assert_int_eq(status, AEROSPIKE_OK);
-	assert_true(has_hash);
+	assert_int_eq(status, user_login_status());
 	assert_bcrypt(1);
+
+	if (status == AEROSPIKE_OK) {
+		assert_true(has_hash);
+	}
 }
 
 TEST(fips_max_length_credentials, "longest user and password connect in FIPS mode, no bcrypt")
@@ -644,7 +677,7 @@ TEST(fips_max_length_credentials, "longest user and password connect in FIPS mod
 	}
 	fips_leave();
 
-	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(status, user_login_status());
 	assert_bcrypt(0);
 }
 

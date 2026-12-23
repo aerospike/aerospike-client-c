@@ -337,6 +337,17 @@ user_login_status(void)
 	return g_community ? AEROSPIKE_SECURITY_NOT_SUPPORTED : AEROSPIKE_OK;
 }
 
+// What a user admin call gets: success with security on. With it off, Enterprise answers
+// SECURITY_NOT_ENABLED and Community SECURITY_NOT_SUPPORTED.
+static as_status
+admin_status(void)
+{
+	if (g_security_on) {
+		return AEROSPIKE_OK;
+	}
+	return g_community ? AEROSPIKE_SECURITY_NOT_SUPPORTED : AEROSPIKE_SECURITY_NOT_ENABLED;
+}
+
 static bool
 server_is_community(void)
 {
@@ -707,6 +718,27 @@ TEST(fips_pki_connects, "PKI connects in FIPS mode with no bcrypt")
 	assert_bcrypt(0);
 }
 
+TEST(fips_pki_outside_fips, "PKI connects outside FIPS mode with no bcrypt")
+{
+	skip_unless(g_auth_mode == AS_AUTH_PKI, "needs a PKI run");
+
+	aerospike client;
+	as_error err;
+	fips_off();
+	bcrypt_reset();
+	as_status status = fips_connect(&client, AS_AUTH_PKI, NULL, NULL, &err);
+	bool fips = status == AEROSPIKE_OK && client.cluster->fips;
+
+	if (status == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+	fips_leave();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_false(fips);
+	assert_bcrypt(0);
+}
+
 TEST(fips_pki_password_forbidden, "PKI with a password still fails with 64, in or out of FIPS mode")
 {
 	bool entered = fips_enter(true);
@@ -837,6 +869,164 @@ TEST(fips_admin_create_pki_user, "create_pki_user works in FIPS mode with no bcr
 		assert_true(dropped);
 	}
 	assert_bcrypt(0);
+}
+
+TEST(fips_admin_password_calls_allowed, "outside FIPS mode, user admin calls work, passwords hash")
+{
+	skip_unless(base_auth_works(), "needs PKI or a security-off server");
+
+	aerospike client;
+	as_error err;
+	fips_off();
+	as_status status = fips_connect(&client, base_auth_mode(), NULL, NULL, &err);
+
+	if (status != AEROSPIKE_OK) {
+		fips_leave();
+		assert_int_eq(status, AEROSPIKE_OK);
+	}
+
+	const char* roles[] = {"read-write"};
+
+	// Left over from an earlier run that stopped early.
+	if (g_security_on) {
+		drop_user(&client, "fips_user");
+		drop_user(&client, "fips_pki_user");
+	}
+
+	bcrypt_reset();
+	as_status create = aerospike_create_user(&client, &err, NULL, "fips_user", "fips_pass", roles,
+		1);
+	bool created = create != AEROSPIKE_OK || wait_user(&client, "fips_user", true);
+
+	// This client didn't log in with a password, so change_password has no old hash to send. It
+	// runs before set_password, because a cluster with no user takes the user set_password names.
+	as_status change = aerospike_change_password(&client, &err, NULL, "fips_user", "fips_pass2");
+	bool no_hash_message = strstr(err.message, "Current hashed password") != NULL;
+	as_status set = aerospike_set_password(&client, &err, NULL, "fips_user", "fips_pass2");
+
+	// A PKI user gets a constant hash, so it runs no bcrypt, in or out of FIPS mode.
+	as_status create_pki = aerospike_create_pki_user(&client, &err, NULL, "fips_pki_user", roles,
+		1);
+	bool created_pki = create_pki != AEROSPIKE_OK || wait_user(&client, "fips_pki_user", true);
+
+	// The client refuses create_pki_user on servers before 8.1, before anything is sent.
+	bool pki_too_old = create_pki == AEROSPIKE_ERR_CLIENT &&
+		strstr(err.message, "minimum version") != NULL;
+
+	bool dropped = true;
+
+	if (create == AEROSPIKE_OK) {
+		dropped = drop_user(&client, "fips_user");
+	}
+
+	if (create_pki == AEROSPIKE_OK) {
+		dropped = drop_user(&client, "fips_pki_user") && dropped;
+	}
+
+	fips_close(&client);
+	fips_leave();
+
+	assert_int_eq(create, admin_status());
+	assert_true(created);
+	assert_int_eq(change, AEROSPIKE_ERR_PARAM);
+	assert_true(no_hash_message);
+	assert_int_eq(set, admin_status());
+
+	if (! pki_too_old) {
+		assert_int_eq(create_pki, admin_status());
+		assert_true(created_pki);
+	}
+	assert_true(dropped);
+
+	// One bcrypt for create_user and one for set_password. None for the others.
+	assert_bcrypt(2);
+}
+
+TEST(fips_change_password_allowed, "outside FIPS mode, an INTERNAL user changes its own password")
+{
+	// Community answers every login with a user with an error, so there is no user to log in as.
+	skip_unless(! g_community, "needs Enterprise");
+	skip_unless(base_auth_works(), "needs PKI or a security-off server");
+
+	aerospike admin;
+	as_error err;
+	fips_off();
+	as_status status = fips_connect(&admin, base_auth_mode(), NULL, NULL, &err);
+
+	if (status != AEROSPIKE_OK) {
+		fips_leave();
+		assert_int_eq(status, AEROSPIKE_OK);
+	}
+
+	as_status create = AEROSPIKE_OK;
+
+	if (g_security_on) {
+		const char* roles[] = {"read-write"};
+
+		drop_user(&admin, "fips_user");
+		create = aerospike_create_user(&admin, &err, NULL, "fips_user", "fips_pass", roles, 1);
+
+		if (create == AEROSPIKE_OK) {
+			wait_user(&admin, "fips_user", true);
+		}
+	}
+
+	// Log in as the user, then change its own password: one bcrypt each.
+	aerospike client;
+	bcrypt_reset();
+	as_status login = fips_connect(&client, AS_AUTH_INTERNAL, "fips_user", "fips_pass", &err);
+	as_status change = AEROSPIKE_ERR_CLIENT;
+	bool hash_changed = false;
+
+	if (login == AEROSPIKE_OK) {
+		char* old_hash = cf_strdup(client.cluster->password_hash);
+		change = aerospike_change_password(&client, &err, NULL, NULL, "fips_pass2");
+		hash_changed = strcmp(old_hash, client.cluster->password_hash) != 0;
+		cf_free(old_hash);
+		fips_close(&client);
+	}
+#if defined(AS_TEST_BCRYPT_WRAP)
+	uint32_t calls = as_load_uint32(&g_bcrypt_calls);
+#endif
+
+	// With security on, the server checks the new hash: the new password logs in, the old fails.
+	as_status login_new = AEROSPIKE_ERR_CLIENT;
+	as_status login_old = AEROSPIKE_ERR_CLIENT;
+
+	if (g_security_on) {
+		login_new = fips_connect(&client, AS_AUTH_INTERNAL, "fips_user", "fips_pass2", &err);
+
+		if (login_new == AEROSPIKE_OK) {
+			fips_close(&client);
+		}
+
+		login_old = fips_connect(&client, AS_AUTH_INTERNAL, "fips_user", "fips_pass", &err);
+
+		if (login_old == AEROSPIKE_OK) {
+			fips_close(&client);
+		}
+		drop_user(&admin, "fips_user");
+	}
+
+	fips_close(&admin);
+	fips_leave();
+
+	assert_int_eq(create, AEROSPIKE_OK);
+	assert_int_eq(login, AEROSPIKE_OK);
+	assert_int_eq(change, admin_status());
+
+	// The client keeps the new hash for its next logins only when the server took it.
+	assert_true(hash_changed == (change == AEROSPIKE_OK));
+
+	if (g_security_on) {
+		assert_int_eq(login_new, AEROSPIKE_OK);
+		assert_int_eq(login_old, AEROSPIKE_INVALID_CREDENTIAL);
+	}
+
+	// One bcrypt for the login and one for change_password.
+#if defined(AS_TEST_BCRYPT_WRAP)
+	assert_int_eq(calls, 2);
+#endif
 }
 
 //---------------------------------
@@ -1036,9 +1226,12 @@ SUITE(aerospike_fips, "FIPS 140-3 auth: no bcrypt in FIPS mode")
 	suite_add(fips_external_insecure);
 	suite_add(fips_max_length_credentials);
 	suite_add(fips_pki_connects);
+	suite_add(fips_pki_outside_fips);
 	suite_add(fips_pki_password_forbidden);
 	suite_add(fips_admin_password_calls_refused);
 	suite_add(fips_admin_create_pki_user);
+	suite_add(fips_admin_password_calls_allowed);
+	suite_add(fips_change_password_allowed);
 	suite_add(fips_snapshot);
 	suite_add(fips_reconnect);
 	suite_add(fips_two_clusters);

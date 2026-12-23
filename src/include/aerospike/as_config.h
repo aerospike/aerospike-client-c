@@ -110,9 +110,10 @@ typedef struct as_addr_map_s {
 /**
  * Authentication mode.
  *
- * In FIPS 140-3 mode the client never runs bcrypt. The client is in FIPS mode only when OpenSSL
- * requires FIPS and a FIPS provider is loaded. If FIPS is requested but no FIPS provider is
- * available, the client runs in normal mode. FIPS mode is checked once, in aerospike_connect().
+ * In FIPS 140-3 mode the client never runs bcrypt. The client is in FIPS 140-3 mode only when
+ * OpenSSL requires FIPS and a FIPS provider is loaded. If OpenSSL requires FIPS but no FIPS
+ * provider is loaded, the client runs in normal mode and logs a warning once per process.
+ * FIPS 140-3 mode is checked once, in aerospike_connect().
  *
  * @relates as_config
  */

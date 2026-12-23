@@ -52,8 +52,6 @@
 extern aerospike* as;
 extern as_auth_mode g_auth_mode;
 
-void aerospike_destroy_internal(aerospike* as);
-
 static bool g_fips_at_start;
 static bool g_security_on;
 
@@ -261,9 +259,14 @@ fips_connect(aerospike* client, as_auth_mode mode, const char* user, const char*
 	as_status status = aerospike_connect(client, err);
 
 	if (status != AEROSPIKE_OK) {
-		// With event loops, aerospike_destroy() leaves the work to the cluster close, and a
-		// failed connect has no cluster. Free the client directly, as discovery_aws.c does.
-		aerospike_destroy_internal(client);
+		// With event loops, aerospike_destroy() leaves the freeing to the cluster close, and a
+		// failed connect has no cluster. Free the config directly, as discovery_contract.c does.
+		if (as_event_loop_size > 0 && ! as_event_single_thread) {
+			as_config_destroy(&client->config);
+		}
+		else {
+			aerospike_destroy(client);
+		}
 	}
 	return status;
 }

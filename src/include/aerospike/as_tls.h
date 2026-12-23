@@ -40,7 +40,7 @@ void as_tls_manage_sigpipe(void);
  * requires FIPS mode but no FIPS provider is loaded, log a warning once per process and
  * return false.
  */
-bool as_fips_mode(void);
+AS_EXTERN bool as_fips_mode(void);
 
 void as_tls_cleanup(void);
 

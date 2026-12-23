@@ -711,6 +711,12 @@ typedef struct as_cluster_s {
 	 */
 	as_vector* valid_addresses;
 
+	/**
+	 * @private
+	 * True when the client was in FIPS mode at connect. Set once in as_cluster_create().
+	 */
+	bool fips;
+
 } as_cluster;
 
 struct aerospike_s;

@@ -259,6 +259,9 @@ struct as_socket_s;
 /**
  * Create user with password and roles.  Clear-text password will be hashed using bcrypt before 
  * sending to server.
+ *
+ * Returns AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED in FIPS 140-3 mode, because bcrypt is not
+ * FIPS-approved.
  * @ingroup admin_operations
  */
 AS_EXTERN as_status
@@ -271,6 +274,8 @@ aerospike_create_user(
  * Create PKI user with roles.  PKI users are authenticated via TLS and a certificate instead of a password.
  * WARNING: This function should only be called for server versions 8.1+. If this function is called for older server versions,
  * an error will be returned.
+ *
+ * Runs no bcrypt, so it is allowed in FIPS 140-3 mode.
  * @ingroup admin_operations
  */
 AS_EXTERN as_status
@@ -291,6 +296,9 @@ aerospike_drop_user(
 /**
  * Set user's password by user administrator.  Clear-text password will be hashed using bcrypt
  * before sending to server.
+ *
+ * Returns AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED in FIPS 140-3 mode, because bcrypt is not
+ * FIPS-approved.
  * @ingroup admin_operations
  */
 AS_EXTERN as_status
@@ -302,6 +310,9 @@ aerospike_set_password(
 /**
  * Change user's password by user.  Clear-text password will be hashed using bcrypt before
  * sending to server.
+ *
+ * Returns AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED in FIPS 140-3 mode, because bcrypt is not
+ * FIPS-approved.
  * @ingroup admin_operations
  */
 AS_EXTERN as_status

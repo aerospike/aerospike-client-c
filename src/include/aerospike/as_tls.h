@@ -34,6 +34,14 @@ void as_tls_check_init(void);
  */
 void as_tls_manage_sigpipe(void);
 
+/**
+ * @private
+ * Return true when OpenSSL requires FIPS mode and a FIPS provider is loaded. When OpenSSL
+ * requires FIPS mode but no FIPS provider is loaded, log a warning once per process and
+ * return false.
+ */
+bool as_fips_mode(void);
+
 void as_tls_cleanup(void);
 
 AS_EXTERN void as_tls_thread_cleanup(void);

@@ -173,6 +173,9 @@
     <ClCompile Include="..\..\src\test\aerospike_bit\bit.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\src\test\aerospike_fips\fips_auth.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\src\test\aerospike_key\hll_operate.c">
       <Filter>Source Files</Filter>
     </ClCompile>

@@ -186,6 +186,171 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+  # FIPS 140-3 (CLIENT-6336): the aerospike_fips suite with OpenSSL forced into FIPS mode, logged in
+  # over TLS as a PKI user. INTERNAL auth is refused in FIPS mode, so the PKI user is created first
+  # by admin/admin with FIPS off.
+  fips:
+    name: fips / rhel-9 / PKI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@ab7a9404c0f3da075243ca237b5fac12c98deaa5 # v2.19.3
+        with:
+          egress-policy: audit
+
+      - name: Checkout client
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # A features-file path keeps the feature-key-file name in the config predictable.
+      - name: Write the features file
+        env:
+          FEATURES_CONF: ${{ secrets.AES_FEATURES_CONF }}
+        run: printf '%s' "$FEATURES_CONF" > "$RUNNER_TEMP/features.conf"
+
+      # A custom config, because the action's TLS template sets tls-authenticate-client false,
+      # which rules out PKI.
+      - name: Start Aerospike server with TLS and security
+        id: setup-aerospike
+        uses: aerospike/shared-workflows/.github/actions/setup-aerospike-server@b4b1e9dc89314a2d542f9d6fe0ee150ad06f9860 # v5.0.0
+        with:
+          oidc-provider: ${{ vars.JFROG_OIDC_PROVIDER }}
+          oidc-audience: ${{ vars.JFROG_OIDC_AUDIENCE }}
+          server-tag: ${{ inputs.server-tag }}
+          num-nodes: 1
+          enable-tls: true
+          enable-security: true
+          features-file: ${{ runner.temp }}/features.conf
+          config-content: |
+            service {
+                feature-key-file /etc/aerospike-custom/features.conf
+                cluster-name docker
+                proto-fd-max 15000
+            }
+
+            security {
+                enable-quotas true
+            }
+
+            logging {
+                console {
+                    context any info
+                }
+            }
+
+            network {
+                tls aerospike-tls {
+                    cert-file /etc/aerospike/tls/server.crt
+                    key-file  /etc/aerospike/tls/server.key
+                    ca-file   /etc/aerospike/tls/ca.crt
+                }
+                service {
+                    address any
+                    port 3000
+                    tls-port 4333
+                    tls-authenticate-client any
+                    tls-name aerospike-tls
+                }
+                heartbeat {
+                    mode mesh
+                    port 3002
+                }
+                fabric {
+                    port 3001
+                }
+            }
+
+            namespace test {
+                replication-factor 1
+                storage-engine memory {
+                    data-size 1G
+                }
+            }
+
+      # The CN of the action's client certificate.
+      - name: Write the PKI user program
+        run: |
+          mkdir -p "$RUNNER_TEMP/fips"
+          cat > "$RUNNER_TEMP/fips/pki_user.c" <<'EOF'
+          #include <stdio.h>
+          #include <aerospike/aerospike.h>
+          #include <aerospike/as_admin.h>
+
+          int
+          main(void)
+          {
+              as_config config;
+              as_config_init(&config);
+              as_config_add_host(&config, "aerospike-1", 3000);
+              as_config_set_user(&config, "admin", "admin");
+
+              aerospike as;
+              aerospike_init(&as, &config);
+              as_error err;
+
+              if (aerospike_connect(&as, &err) != AEROSPIKE_OK) {
+                  fprintf(stderr, "connect: %d %s\n", err.code, err.message);
+                  return 1;
+              }
+
+              const char* roles[] = {"read-write", "read-write-udf", "sys-admin", "user-admin",
+                  "data-admin"};
+              as_status status = aerospike_create_pki_user(&as, &err, NULL,
+                  "Aerospike-Server-Test-Client", roles, 5);
+
+              if (status != AEROSPIKE_OK) {
+                  fprintf(stderr, "create_pki_user: %d %s\n", status, err.message);
+              }
+              aerospike_close(&as, &err);
+              aerospike_destroy(&as);
+              return status == AEROSPIKE_OK ? 0 : 1;
+          }
+          EOF
+
+      - name: Build and run the FIPS suite
+        env:
+          NETWORK: ${{ steps.setup-aerospike.outputs.network-name }}
+          TLS_CERT_DIR: ${{ steps.setup-aerospike.outputs.tls-cert-dir }}
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            --network "$NETWORK" \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$TLS_CERT_DIR:/certs:ro" \
+            -v "$RUNNER_TEMP/fips:/fips:ro" \
+            -w /workspace \
+            -e LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64 \
+            registry.access.redhat.com/ubi9/ubi-minimal \
+            bash -euo pipefail -c '
+              bash .github/script/install_deps.bash rhel-9 libev false false
+              make -j"$(nproc)" EVENT_LIB=libev test-build
+              target="target/Linux-$(uname -m)"
+
+              # FIPS off: create the PKI user with admin/admin.
+              gcc -o /tmp/pki_user /fips/pki_user.c -I"$target/include" \
+                -Imodules/common/src/include "$target/lib/libaerospike.a" -L/usr/local/lib \
+                -lev -lssl -lcrypto -lyaml -lz -lpthread -lm -lrt -ldl
+              /tmp/pki_user
+
+              # FIPS on. Fail here unless OpenSSL enforces it, so the suite cannot pass by skipping
+              # its FIPS cases: SHA-256 needs a working provider, and FIPS rules refuse MD5.
+              export OPENSSL_FORCE_FIPS_MODE=1
+              echo x | openssl sha256 >/dev/null
+              if echo x | openssl md5 >/dev/null 2>&1; then
+                echo "OpenSSL is not enforcing FIPS: MD5 still works." >&2
+                exit 1
+              fi
+
+              "$target/test/aerospike_test" -h aerospike-1:aerospike-1:4333 --auth PKI \
+                --tlsEnable --tlsCaFile /certs/ca.crt --tlsCertFile /certs/client.crt \
+                --tlsKeyFile /certs/client.key -S aerospike_fips
+            '
+
   # Doxygen lint
   lint-docs:
     name: lint docs
@@ -539,7 +704,7 @@ jobs:
   summary:
     name: summary
     if: always()
-    needs: [load-matrix, build-linux, lint-docs, build-mac, test-mac, build-windows, test-windows]
+    needs: [load-matrix, build-linux, fips, lint-docs, build-mac, test-mac, build-windows, test-windows]
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -564,6 +729,7 @@ jobs:
         env:
           R_MATRIX:  ${{ needs.load-matrix.result }}
           R_LINUX:   ${{ needs.build-linux.result }}
+          R_FIPS:    ${{ needs.fips.result }}
           R_DOCS:    ${{ needs.lint-docs.result }}
           R_MAC_BLD: ${{ needs.build-mac.result }}
           R_MAC_TST: ${{ needs.test-mac.result }}
@@ -580,7 +746,7 @@ jobs:
             esac
           }
 
-          results="matrix=$R_MATRIX linux=$R_LINUX docs=$R_DOCS mac-build=$R_MAC_BLD mac-test=$R_MAC_TST win-build=$R_WIN_BLD win-test=$R_WIN_TST"
+          results="matrix=$R_MATRIX linux=$R_LINUX fips=$R_FIPS docs=$R_DOCS mac-build=$R_MAC_BLD mac-test=$R_MAC_TST win-build=$R_WIN_BLD win-test=$R_WIN_TST"
 
           {
             echo "## Aerospike C Client — Build & Test"
@@ -589,6 +755,7 @@ jobs:
             echo "| :--- | :---: |"
             echo "| Matrix setup | $(badge "$R_MATRIX") |"
             echo "| Linux distro/arch/event-lib matrix | $(badge "$R_LINUX") |"
+            echo "| FIPS 140-3 (rhel-9, PKI) | $(badge "$R_FIPS") |"
             echo "| Doxygen lint | $(badge "$R_DOCS") |"
             echo "| macOS ARM64 build | $(badge "$R_MAC_BLD") |"
             echo "| macOS ARM64 test | $(badge "$R_MAC_TST") |"
@@ -604,7 +771,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           # Fail the reusable workflow if any required job failed or was cancelled.
-          for result in "$R_MATRIX" "$R_LINUX" "$R_DOCS" "$R_MAC_BLD" "$R_MAC_TST" "$R_WIN_BLD" "$R_WIN_TST"; do
+          for result in "$R_MATRIX" "$R_LINUX" "$R_FIPS" "$R_DOCS" "$R_MAC_BLD" "$R_MAC_TST" "$R_WIN_BLD" "$R_WIN_TST"; do
             if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
               echo "::error::One or more build/test jobs did not succeed ($results)"
               exit 1

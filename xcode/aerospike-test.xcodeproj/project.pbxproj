@@ -35,6 +35,7 @@
 		BFA5A5B930ACDE00001AC5FB /* query_guardrails.c in Sources */ = {isa = PBXBuildFile; fileRef = BFA5A5B830ACDE00001AC5FB /* query_guardrails.c */; };
 		BFA5A5B730ACDD19001AC5FB /* vector.c in Sources */ = {isa = PBXBuildFile; fileRef = BFA5A5B630ACDD19001AC5FB /* vector.c */; };
 		BFB5EBE522BC26B400CE6E43 /* bit.c in Sources */ = {isa = PBXBuildFile; fileRef = BFB5EBE422BC26B400CE6E43 /* bit.c */; };
+		F1F5C0DE00000000000000A2 /* fips_auth.c in Sources */ = {isa = PBXBuildFile; fileRef = F1F5C0DE00000000000000A1 /* fips_auth.c */; };
 		BFB8A5E21D0F4DB4007B4E22 /* map_index.c in Sources */ = {isa = PBXBuildFile; fileRef = BFB8A5E11D0F4DB4007B4E22 /* map_index.c */; };
 		BFC25E551E4E80D600FD7756 /* libcrypto.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = BFC25E541E4E80D600FD7756 /* libcrypto.dylib */; };
 		BFC2E7682CA35F9E00263F2B /* transaction_async.c in Sources */ = {isa = PBXBuildFile; fileRef = BFC2E7672CA35F9E00263F2B /* transaction_async.c */; };
@@ -145,6 +146,7 @@
 		BFA5A5B830ACDE00001AC5FB /* query_guardrails.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = query_guardrails.c; path = ../src/test/aerospike_query/query_guardrails.c; sourceTree = SOURCE_ROOT; };
 		BFA5A5B630ACDD19001AC5FB /* vector.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = vector.c; path = ../src/test/vector.c; sourceTree = SOURCE_ROOT; };
 		BFB5EBE422BC26B400CE6E43 /* bit.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = bit.c; path = ../src/test/aerospike_bit/bit.c; sourceTree = "<group>"; };
+		F1F5C0DE00000000000000A1 /* fips_auth.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = fips_auth.c; path = ../src/test/aerospike_fips/fips_auth.c; sourceTree = "<group>"; };
 		BFB7BC6E18CAA88000F0D4A0 /* aerospike-test */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "aerospike-test"; sourceTree = BUILT_PRODUCTS_DIR; };
 		BFB8A5E11D0F4DB4007B4E22 /* map_index.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = map_index.c; path = ../src/test/aerospike_map/map_index.c; sourceTree = "<group>"; };
 		BFC25E541E4E80D600FD7756 /* libcrypto.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = libcrypto.dylib; path = /usr/local/opt/openssl/lib/libcrypto.dylib; sourceTree = "<absolute>"; };
@@ -257,6 +259,14 @@
 			name = aerospike_bit;
 			sourceTree = "<group>";
 		};
+		F1F5C0DE00000000000000A3 /* aerospike_fips */ = {
+			isa = PBXGroup;
+			children = (
+				F1F5C0DE00000000000000A1 /* fips_auth.c */,
+			);
+			name = aerospike_fips;
+			sourceTree = "<group>";
+		};
 		BFB7BC6518CAA88000F0D4A0 = {
 			isa = PBXGroup;
 			children = (
@@ -292,6 +302,7 @@
 			children = (
 				BFC65C061C9225470079DF5A /* aerospike_batch */,
 				BFB5EBE322BC268500CE6E43 /* aerospike_bit */,
+				F1F5C0DE00000000000000A3 /* aerospike_fips */,
 				BFC65C5F1C9227720079DF5A /* aerospike_geo */,
 				BFC65C5C1C9227560079DF5A /* aerospike_index */,
 				BFC65C591C9227380079DF5A /* aerospike_info */,
@@ -572,6 +583,7 @@
 				BFCBC2E32FD08CE5001FA365 /* shm_second_client.c in Sources */,
 				BFC65C331C92264E0079DF5A /* udf_record.c in Sources */,
 				BFB5EBE522BC26B400CE6E43 /* bit.c in Sources */,
+				F1F5C0DE00000000000000A2 /* fips_auth.c in Sources */,
 				BFC65C041C92250B0079DF5A /* aerospike_test.c in Sources */,
 				BFC65C3F1C9226C90079DF5A /* query_async.c in Sources */,
 				BFC65C401C9226C90079DF5A /* query_background.c in Sources */,

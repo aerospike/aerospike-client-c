@@ -1,0 +1,1012 @@
+/*
+ * Copyright 2008-2026 Aerospike, Inc.
+ *
+ * Portions may be licensed to Aerospike, Inc. under one or more contributor
+ * license agreements.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not
+ * use this file except in compliance with the License. You may obtain a copy of
+ * the License at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ */
+
+// FIPS 140-3 auth (CLIENT-6336): no bcrypt in FIPS mode, INTERNAL refused.
+//
+// Each test switches OpenSSL's FIPS state at runtime and restores it before asserting, so a failed
+// assert never leaks FIPS mode into other suites. Tests that need a FIPS provider, a security-off
+// server or PKI skip with a note when the run doesn't have one.
+
+#include <aerospike/aerospike.h>
+#include <aerospike/aerospike_info.h>
+#include <aerospike/aerospike_key.h>
+#include <aerospike/as_admin.h>
+#include <aerospike/as_atomic.h>
+#include <aerospike/as_cluster.h>
+#include <aerospike/as_event.h>
+#include <aerospike/as_log.h>
+#include <aerospike/as_monitor.h>
+#include <aerospike/as_record.h>
+#include <aerospike/as_sleep.h>
+#include <aerospike/as_tls.h>
+#include <citrusleaf/alloc.h>
+#include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/provider.h>
+#endif
+#include <pthread.h>
+#include <string.h>
+
+#include "../test.h"
+
+//---------------------------------
+// Globals
+//---------------------------------
+
+extern aerospike* as;
+extern as_auth_mode g_auth_mode;
+
+void aerospike_destroy_internal(aerospike* as);
+
+static bool g_fips_at_start;
+static bool g_security_on;
+
+//---------------------------------
+// bcrypt call counter
+//---------------------------------
+
+// On Linux, project/test.mk links the test binary with --wrap=_crypt_blowfish_rn, the function
+// every bcrypt path in the client ends in. Other platforms have no --wrap, so counts are skipped.
+#if defined(AS_TEST_BCRYPT_WRAP)
+static uint32_t g_bcrypt_calls;
+
+char* __real__crypt_blowfish_rn(const char* key, const char* setting, char* output, int size);
+
+char*
+__wrap__crypt_blowfish_rn(const char* key, const char* setting, char* output, int size)
+{
+	as_incr_uint32(&g_bcrypt_calls);
+	return __real__crypt_blowfish_rn(key, setting, output, size);
+}
+
+#define bcrypt_reset() as_store_uint32(&g_bcrypt_calls, 0)
+#define assert_bcrypt(_expected_) assert_int_eq(as_load_uint32(&g_bcrypt_calls), (_expected_))
+#else
+#define bcrypt_reset()
+#define assert_bcrypt(_expected_)
+#endif
+
+//---------------------------------
+// FIPS state
+//---------------------------------
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+static OSSL_PROVIDER* g_fips_provider;
+static OSSL_PROVIDER* g_base_provider;
+#endif
+
+// Put OpenSSL in FIPS mode. With a provider, load the FIPS and base providers first. Without one,
+// only request FIPS, which is the "requested but no provider" state. Return false if this OpenSSL
+// can't reach the asked-for state.
+static bool
+fips_enter(bool with_provider)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	if (with_provider) {
+		g_fips_provider = OSSL_PROVIDER_try_load(NULL, "fips", 1);
+		g_base_provider = OSSL_PROVIDER_try_load(NULL, "base", 1);
+	}
+
+	EVP_default_properties_enable_fips(NULL, 1);
+
+	bool provider = OSSL_PROVIDER_available(NULL, "fips") == 1;
+	return provider == with_provider;
+#else
+	return with_provider && FIPS_mode_set(1) == 1;
+#endif
+}
+
+static void
+fips_leave(void)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	EVP_default_properties_enable_fips(NULL, g_fips_at_start ? 1 : 0);
+
+	if (g_base_provider) {
+		OSSL_PROVIDER_unload(g_base_provider);
+		g_base_provider = NULL;
+	}
+
+	if (g_fips_provider) {
+		OSSL_PROVIDER_unload(g_fips_provider);
+		g_fips_provider = NULL;
+	}
+#else
+	FIPS_mode_set(g_fips_at_start ? 1 : 0);
+#endif
+	ERR_clear_error();
+}
+
+// Put OpenSSL out of FIPS mode, even when the run started in it.
+static void
+fips_off(void)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	EVP_default_properties_enable_fips(NULL, 0);
+#else
+	FIPS_mode_set(0);
+#endif
+}
+
+//---------------------------------
+// FIPS warning capture
+//---------------------------------
+
+static uint32_t g_fips_warnings;
+static as_log_callback g_saved_log_callback;
+
+static bool
+capture_log(as_log_level level, const char* func, const char* file, uint32_t line,
+	const char* fmt, ...)
+{
+	if (level == AS_LOG_LEVEL_WARN && strstr(fmt, "FIPS provider")) {
+		as_incr_uint32(&g_fips_warnings);
+	}
+	return true;
+}
+
+static void
+capture_start(void)
+{
+	as_store_uint32(&g_fips_warnings, 0);
+	g_saved_log_callback = g_as_log.callback;
+	as_log_set_callback(capture_log);
+}
+
+static void
+capture_stop(void)
+{
+	as_log_set_callback(g_saved_log_callback);
+}
+
+//---------------------------------
+// Clusters
+//---------------------------------
+
+// The run's own login: PKI in the FIPS CI job, none against a security-off server.
+static as_auth_mode
+base_auth_mode(void)
+{
+	return g_auth_mode == AS_AUTH_PKI ? AS_AUTH_PKI : AS_AUTH_INTERNAL;
+}
+
+static bool
+base_auth_works(void)
+{
+	return g_auth_mode == AS_AUTH_PKI || ! g_security_on;
+}
+
+static void
+copy_string(char** dst, const char* src)
+{
+	*dst = src ? cf_strdup(src) : NULL;
+}
+
+// Same hosts and TLS settings as the global client, with the given login.
+static void
+fips_config(as_config* config, as_auth_mode mode, const char* user, const char* password)
+{
+	as_config_init(config);
+
+	as_vector* hosts = as->config.hosts;
+
+	for (uint32_t i = 0; i < hosts->size; i++) {
+		as_host* host = as_vector_get(hosts, i);
+
+		if (host->tls_name) {
+			as_config_tls_add_host(config, host->name, host->tls_name, host->port);
+		}
+		else {
+			as_config_add_host(config, host->name, host->port);
+		}
+	}
+
+	as_config_tls* src = &as->config.tls;
+	as_config_tls* dst = &config->tls;
+
+	dst->enable = src->enable;
+	copy_string(&dst->cafile, src->cafile);
+	copy_string(&dst->castring, src->castring);
+	copy_string(&dst->capath, src->capath);
+	copy_string(&dst->protocols, src->protocols);
+	copy_string(&dst->cipher_suite, src->cipher_suite);
+	copy_string(&dst->cert_blacklist, src->cert_blacklist);
+	copy_string(&dst->keyfile, src->keyfile);
+	copy_string(&dst->keyfile_pw, src->keyfile_pw);
+	copy_string(&dst->keystring, src->keystring);
+	copy_string(&dst->certfile, src->certfile);
+	copy_string(&dst->certstring, src->certstring);
+	dst->crl_check = src->crl_check;
+	dst->crl_check_all = src->crl_check_all;
+	dst->log_session_info = src->log_session_info;
+	dst->for_login_only = src->for_login_only;
+
+	config->use_services_alternate = as->config.use_services_alternate;
+	config->auth_mode = mode;
+
+	// Direct copies, so a password-only config can be built: as_config_set_user() rejects it.
+	if (user) {
+		strcpy(config->user, user);
+	}
+
+	if (password) {
+		strcpy(config->password, password);
+	}
+}
+
+static as_status
+fips_connect(aerospike* client, as_auth_mode mode, const char* user, const char* password,
+	as_error* err)
+{
+	as_config config;
+	fips_config(&config, mode, user, password);
+	aerospike_init(client, &config);
+
+	as_status status = aerospike_connect(client, err);
+
+	if (status != AEROSPIKE_OK) {
+		// With event loops, aerospike_destroy() leaves the work to the cluster close, and a
+		// failed connect has no cluster. Free the client directly, as discovery_aws.c does.
+		aerospike_destroy_internal(client);
+	}
+	return status;
+}
+
+static void
+fips_close(aerospike* client)
+{
+	as_error err;
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+}
+
+// Connect with the run's own login and report the cluster's FIPS flag, or -1 on failure.
+static int
+fips_flag_at_connect(void)
+{
+	aerospike client;
+	as_error err;
+
+	if (fips_connect(&client, base_auth_mode(), NULL, NULL, &err) != AEROSPIKE_OK) {
+		info("connect failed: %d %s", err.code, err.message);
+		return -1;
+	}
+
+	int fips = client.cluster->fips ? 1 : 0;
+	fips_close(&client);
+	return fips;
+}
+
+// The server applies user changes a moment after the admin call returns. Wait until the user
+// exists, or no longer exists, for up to 5 seconds.
+static bool
+wait_user(aerospike* client, const char* name, bool exists)
+{
+	for (int i = 0; i < 50; i++) {
+		as_error err;
+		as_user* user = NULL;
+		as_status status = aerospike_query_user(client, &err, NULL, name, &user);
+
+		if (user) {
+			as_user_destroy(user);
+		}
+
+		if ((status == AEROSPIKE_OK) == exists) {
+			return true;
+		}
+		as_sleep(100);
+	}
+	return false;
+}
+
+// Drop a user and wait until it is gone. Return false if it is still there.
+static bool
+drop_user(aerospike* client, const char* name)
+{
+	as_error err;
+	aerospike_drop_user(client, &err, NULL, name);
+	return wait_user(client, name, false);
+}
+
+static bool
+server_security_on(void)
+{
+	as_error err;
+	char* result = NULL;
+
+	if (aerospike_info_any(as, &err, NULL, "get-config:context=security", &result) !=
+		AEROSPIKE_OK) {
+		return false;
+	}
+
+	bool on = result && strstr(result, "enable-security=true");
+	cf_free(result);
+	return on;
+}
+
+//---------------------------------
+// Suite setup
+//---------------------------------
+
+static bool
+before(atf_suite* suite)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	g_fips_at_start = EVP_default_properties_is_fips_enabled(NULL) == 1;
+#else
+	g_fips_at_start = FIPS_mode() != 0;
+#endif
+	g_security_on = server_security_on();
+	return true;
+}
+
+static bool
+after(atf_suite* suite)
+{
+	fips_leave();
+	return true;
+}
+
+#define skip_unless(_cond_, _why_) \
+	if (! (_cond_)) { info("skipped: %s", _why_); return; }
+
+//---------------------------------
+// Detection
+//---------------------------------
+
+TEST(fips_detect_off, "not in FIPS mode when OpenSSL doesn't require FIPS")
+{
+	skip_unless(base_auth_works(), "needs PKI or a security-off server");
+
+	fips_off();
+	bool mode = as_fips_mode();
+	int flag = fips_flag_at_connect();
+	fips_leave();
+
+	assert_false(mode);
+	assert_int_eq(flag, 0);
+}
+
+TEST(fips_detect_on, "in FIPS mode when OpenSSL requires FIPS and a provider is loaded")
+{
+	skip_unless(base_auth_works(), "needs PKI or a security-off server");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	bool mode = as_fips_mode();
+	int flag = fips_flag_at_connect();
+	fips_leave();
+
+	assert_true(mode);
+	assert_int_eq(flag, 1);
+}
+
+static void*
+call_fips_mode(void* udata)
+{
+	for (int i = 0; i < 50; i++) {
+		as_fips_mode();
+	}
+	return NULL;
+}
+
+TEST(fips_detect_no_provider, "FIPS requested without a provider: normal mode, warned once")
+{
+	skip_unless(base_auth_works(), "needs PKI or a security-off server");
+
+	if (! fips_enter(false)) {
+		fips_leave();
+		info("skipped: a FIPS provider is loaded, or OpenSSL 1.x");
+		return;
+	}
+
+	capture_start();
+
+	bool mode = as_fips_mode();
+	int flags[3];
+
+	// With TLS, OpenSSL in this state can't create a TLS context ("library has no ciphers"), so
+	// connect fails before the client's check. Without TLS, connect and read the cluster's flag.
+	for (int i = 0; i < 3; i++) {
+		flags[i] = as->config.tls.enable ? (as_fips_mode() ? 1 : 0) : fips_flag_at_connect();
+	}
+
+	pthread_t threads[16];
+
+	for (int i = 0; i < 16; i++) {
+		pthread_create(&threads[i], NULL, call_fips_mode, NULL);
+	}
+
+	for (int i = 0; i < 16; i++) {
+		pthread_join(threads[i], NULL);
+	}
+
+	uint32_t warnings = as_load_uint32(&g_fips_warnings);
+	capture_stop();
+	fips_leave();
+
+	assert_false(mode);
+
+	for (int i = 0; i < 3; i++) {
+		assert_int_eq(flags[i], 0);
+	}
+
+	// The warning is once per process. If the run started in this state, it was already logged.
+	if (g_fips_at_start) {
+		assert_true(warnings <= 1);
+	}
+	else {
+		assert_int_eq(warnings, 1);
+	}
+}
+
+//---------------------------------
+// Connect
+//---------------------------------
+
+TEST(fips_internal_refused, "INTERNAL with a user fails with 53 in FIPS mode, with no bcrypt")
+{
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	aerospike client;
+	as_error err;
+	bcrypt_reset();
+	as_status status = fips_connect(&client, AS_AUTH_INTERNAL, "fips_user", "fips_pass", &err);
+	fips_leave();
+
+	if (status == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+
+	assert_int_eq(status, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_not_null(strstr(err.message, "FIPS 140-3"));
+	assert_bcrypt(0);
+}
+
+TEST(fips_internal_allowed, "INTERNAL with a user still connects outside FIPS mode")
+{
+	skip_unless(! g_security_on, "needs a security-off server");
+
+	aerospike client;
+	as_error err;
+	fips_off();
+	bcrypt_reset();
+	as_status status = fips_connect(&client, AS_AUTH_INTERNAL, "fips_user", "fips_pass", &err);
+	fips_leave();
+
+	if (status == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_bcrypt(1);
+}
+
+TEST(fips_internal_password_only, "INTERNAL with a password but no user: no login, no refusal")
+{
+	skip_unless(! g_security_on, "needs a security-off server");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	aerospike client;
+	as_error err;
+	bcrypt_reset();
+	as_status status = fips_connect(&client, AS_AUTH_INTERNAL, NULL, "fips_pass", &err);
+	bool fips = status == AEROSPIKE_OK && client.cluster->fips;
+
+	if (status == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+	fips_leave();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_true(fips);
+	assert_bcrypt(0);
+}
+
+TEST(fips_external_no_tls, "EXTERNAL without TLS: same TLS error, and no bcrypt in FIPS mode")
+{
+	skip_unless(! as->config.tls.enable, "needs a run without TLS");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	aerospike client;
+	as_error err;
+	bcrypt_reset();
+	as_status status = fips_connect(&client, AS_AUTH_EXTERNAL, "fips_user", "fips_pass", &err);
+	fips_leave();
+
+	if (status == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+
+	assert_int_eq(status, AEROSPIKE_ERR_CLIENT);
+	assert_not_null(strstr(err.message, "TLS is required"));
+	assert_bcrypt(0);
+
+	// Outside FIPS mode the same error comes after the hash, as before.
+	fips_off();
+	bcrypt_reset();
+	status = fips_connect(&client, AS_AUTH_EXTERNAL, "fips_user", "fips_pass", &err);
+	fips_leave();
+
+	if (status == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+
+	assert_int_eq(status, AEROSPIKE_ERR_CLIENT);
+	assert_bcrypt(1);
+}
+
+TEST(fips_external_insecure, "EXTERNAL_INSECURE connects in FIPS mode with no hash and no bcrypt")
+{
+	skip_unless(! g_security_on, "needs a security-off server");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	aerospike client;
+	as_error err;
+	bcrypt_reset();
+	as_status status = fips_connect(&client, AS_AUTH_EXTERNAL_INSECURE, "fips_user", "fips_pass",
+		&err);
+	bool no_hash = status == AEROSPIKE_OK && client.cluster->password_hash == NULL;
+	bool fips = status == AEROSPIKE_OK && client.cluster->fips;
+
+	if (status == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+	fips_leave();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_true(fips);
+	assert_true(no_hash);
+	assert_bcrypt(0);
+
+	// Outside FIPS mode the hash is still made, as before.
+	fips_off();
+	bcrypt_reset();
+	status = fips_connect(&client, AS_AUTH_EXTERNAL_INSECURE, "fips_user", "fips_pass", &err);
+	bool has_hash = status == AEROSPIKE_OK && client.cluster->password_hash != NULL;
+
+	if (status == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+	fips_leave();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_true(has_hash);
+	assert_bcrypt(1);
+}
+
+TEST(fips_max_length_credentials, "longest user and password connect in FIPS mode, no bcrypt")
+{
+	skip_unless(! g_security_on, "needs a security-off server");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	char user[AS_USER_SIZE];
+	char password[AS_PASSWORD_SIZE];
+	memset(user, 'u', sizeof(user) - 1);
+	user[sizeof(user) - 1] = 0;
+	memset(password, 'p', sizeof(password) - 1);
+	password[sizeof(password) - 1] = 0;
+
+	aerospike client;
+	as_error err;
+	bcrypt_reset();
+	as_status status = fips_connect(&client, AS_AUTH_EXTERNAL_INSECURE, user, password, &err);
+
+	if (status == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+	fips_leave();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_bcrypt(0);
+}
+
+TEST(fips_pki_connects, "PKI connects in FIPS mode with no bcrypt")
+{
+	skip_unless(g_auth_mode == AS_AUTH_PKI, "needs a PKI run");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	aerospike client;
+	as_error err;
+	bcrypt_reset();
+	as_status status = fips_connect(&client, AS_AUTH_PKI, NULL, NULL, &err);
+	bool fips = status == AEROSPIKE_OK && client.cluster->fips;
+
+	if (status == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+	fips_leave();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_true(fips);
+	assert_bcrypt(0);
+}
+
+TEST(fips_pki_password_forbidden, "PKI with a password still fails with 64, in or out of FIPS mode")
+{
+	bool entered = fips_enter(true);
+
+	aerospike client;
+	as_error err;
+	as_status in_fips = fips_connect(&client, AS_AUTH_PKI, NULL, "fips_pass", &err);
+	fips_leave();
+
+	if (in_fips == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+
+	fips_off();
+	as_status out_of_fips = fips_connect(&client, AS_AUTH_PKI, NULL, "fips_pass", &err);
+	fips_leave();
+
+	if (out_of_fips == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+
+	if (entered) {
+		assert_int_eq(in_fips, AEROSPIKE_FORBIDDEN_PASSWORD);
+	}
+	assert_int_eq(out_of_fips, AEROSPIKE_FORBIDDEN_PASSWORD);
+}
+
+//---------------------------------
+// Admin calls
+//---------------------------------
+
+TEST(fips_admin_password_calls_refused, "password admin calls fail with 53 in FIPS mode, no bcrypt")
+{
+	skip_unless(base_auth_works(), "needs PKI or a security-off server");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	aerospike client;
+	as_error err;
+	as_status status = fips_connect(&client, base_auth_mode(), NULL, NULL, &err);
+
+	if (status != AEROSPIKE_OK) {
+		fips_leave();
+		assert_int_eq(status, AEROSPIKE_OK);
+	}
+
+	// Longer than AS_PASSWORD_SIZE allows: FIPS is checked before any length check.
+	char long_password[AS_PASSWORD_SIZE + 8];
+	memset(long_password, 'p', sizeof(long_password) - 1);
+	long_password[sizeof(long_password) - 1] = 0;
+
+	const char* roles[] = {"read-write"};
+
+	bcrypt_reset();
+	as_status create = aerospike_create_user(&client, &err, NULL, "fips_user", "fips_pass", roles,
+		1);
+	as_status create_long = aerospike_create_user(&client, &err, NULL, "fips_user", long_password,
+		roles, 1);
+	as_status set = aerospike_set_password(&client, &err, NULL, "fips_user", "fips_pass");
+	as_status set_own = aerospike_set_password(&client, &err, NULL, NULL, "fips_pass");
+	as_status change = aerospike_change_password(&client, &err, NULL, "fips_user", "fips_pass");
+	as_status change_own = aerospike_change_password(&client, &err, NULL, NULL, long_password);
+	bool message = strstr(err.message, "FIPS 140-3") != NULL;
+
+	fips_close(&client);
+	fips_leave();
+
+	assert_int_eq(create, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_int_eq(create_long, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_int_eq(set, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_int_eq(set_own, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_int_eq(change, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_int_eq(change_own, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_true(message);
+	assert_bcrypt(0);
+}
+
+TEST(fips_admin_create_pki_user, "create_pki_user works in FIPS mode with no bcrypt")
+{
+	skip_unless(base_auth_works(), "needs PKI or a security-off server");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	aerospike client;
+	as_error err;
+	as_status status = fips_connect(&client, base_auth_mode(), NULL, NULL, &err);
+
+	if (status != AEROSPIKE_OK) {
+		fips_leave();
+		assert_int_eq(status, AEROSPIKE_OK);
+	}
+
+	const char* roles[] = {"read-write"};
+
+	// Left over from an earlier run that stopped early.
+	if (g_security_on) {
+		drop_user(&client, "fips_pki_user");
+	}
+
+	bcrypt_reset();
+	as_status create = aerospike_create_pki_user(&client, &err, NULL, "fips_pki_user", roles, 1);
+	bool created = true;
+	bool dropped = true;
+
+	if (create == AEROSPIKE_OK) {
+		created = wait_user(&client, "fips_pki_user", true);
+		dropped = drop_user(&client, "fips_pki_user");
+	}
+
+	fips_close(&client);
+	fips_leave();
+
+	// A security-off server answers 52 and a server before 8.1 is refused in the client.
+	// Neither may be the FIPS refusal.
+	assert_int_ne(create, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+
+	if (g_security_on) {
+		assert_int_eq(create, AEROSPIKE_OK);
+		assert_true(created);
+		assert_true(dropped);
+	}
+	assert_bcrypt(0);
+}
+
+//---------------------------------
+// Check once at connect
+//---------------------------------
+
+TEST(fips_snapshot, "FIPS mode is fixed at connect until the next connect")
+{
+	skip_unless(base_auth_works(), "needs PKI or a security-off server");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	aerospike in_fips;
+	as_error err;
+	as_status status = fips_connect(&in_fips, base_auth_mode(), NULL, NULL, &err);
+
+	if (status != AEROSPIKE_OK) {
+		fips_leave();
+		assert_int_eq(status, AEROSPIKE_OK);
+	}
+
+	// FIPS off after connect: the cluster made in FIPS mode still refuses password hashing.
+	fips_off();
+
+	const char* roles[] = {"read-write"};
+	as_status old_cluster = aerospike_create_user(&in_fips, &err, NULL, "fips_user", "fips_pass",
+		roles, 1);
+	bool old_flag = in_fips.cluster->fips;
+
+	aerospike out_of_fips;
+	status = fips_connect(&out_of_fips, base_auth_mode(), NULL, NULL, &err);
+	bool new_flag = status == AEROSPIKE_OK && out_of_fips.cluster->fips;
+	as_status new_cluster = AEROSPIKE_OK;
+
+	if (status == AEROSPIKE_OK) {
+		if (g_security_on) {
+			drop_user(&out_of_fips, "fips_user");
+		}
+
+		new_cluster = aerospike_create_user(&out_of_fips, &err, NULL, "fips_user", "fips_pass",
+			roles, 1);
+
+		if (new_cluster == AEROSPIKE_OK) {
+			wait_user(&out_of_fips, "fips_user", true);
+			drop_user(&out_of_fips, "fips_user");
+		}
+		fips_close(&out_of_fips);
+	}
+
+	fips_close(&in_fips);
+	fips_leave();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_true(old_flag);
+	assert_int_eq(old_cluster, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_false(new_flag);
+	assert_int_ne(new_cluster, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+}
+
+TEST(fips_reconnect, "connect, close, connect again: FIPS mode each time")
+{
+	skip_unless(base_auth_works(), "needs PKI or a security-off server");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	int first = fips_flag_at_connect();
+	int second = fips_flag_at_connect();
+	fips_leave();
+
+	assert_int_eq(first, 1);
+	assert_int_eq(second, 1);
+}
+
+TEST(fips_two_clusters, "two clusters in one process keep their own FIPS mode")
+{
+	skip_unless(base_auth_works(), "needs PKI or a security-off server");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	aerospike in_fips;
+	aerospike out_of_fips;
+	as_error err;
+	as_status status1 = fips_connect(&in_fips, base_auth_mode(), NULL, NULL, &err);
+	fips_off();
+	as_status status2 = fips_connect(&out_of_fips, base_auth_mode(), NULL, NULL, &err);
+	fips_leave();
+
+	bool flag1 = status1 == AEROSPIKE_OK && in_fips.cluster->fips;
+	bool flag2 = status2 == AEROSPIKE_OK && out_of_fips.cluster->fips;
+
+	if (status1 == AEROSPIKE_OK) {
+		fips_close(&in_fips);
+	}
+
+	if (status2 == AEROSPIKE_OK) {
+		fips_close(&out_of_fips);
+	}
+
+	assert_int_eq(status1, AEROSPIKE_OK);
+	assert_int_eq(status2, AEROSPIKE_OK);
+	assert_true(flag1);
+	assert_false(flag2);
+}
+
+//---------------------------------
+// Async
+//---------------------------------
+
+#if AS_EVENT_LIB_DEFINED
+static as_monitor g_monitor;
+static as_status g_async_status;
+
+static void
+async_put_done(as_error* err, void* udata, as_event_loop* event_loop)
+{
+	g_async_status = err ? err->code : AEROSPIKE_OK;
+	as_monitor_notify(&g_monitor);
+}
+
+TEST(fips_async_after_login, "async commands work on a cluster connected in FIPS mode")
+{
+	skip_unless(base_auth_works(), "needs PKI or a security-off server");
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	aerospike client;
+	as_error err;
+	as_status status = fips_connect(&client, base_auth_mode(), NULL, NULL, &err);
+
+	if (status != AEROSPIKE_OK) {
+		fips_leave();
+		assert_int_eq(status, AEROSPIKE_OK);
+	}
+
+	as_key key;
+	as_key_init(&key, "test", "fips", "async1");
+
+	as_record rec;
+	as_record_inita(&rec, 1);
+	as_record_set_int64(&rec, "a", 1);
+
+	as_monitor_init(&g_monitor);
+	as_monitor_begin(&g_monitor);
+	g_async_status = AEROSPIKE_ERR_CLIENT;
+	status = aerospike_key_put_async(&client, &err, NULL, &key, &rec, async_put_done, NULL, NULL,
+		NULL);
+
+	if (status == AEROSPIKE_OK) {
+		as_monitor_wait(&g_monitor);
+	}
+
+	as_monitor_destroy(&g_monitor);
+	aerospike_key_remove(&client, &err, NULL, &key);
+	as_key_destroy(&key);
+	as_record_destroy(&rec);
+	fips_close(&client);
+	fips_leave();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(g_async_status, AEROSPIKE_OK);
+}
+#endif
+
+//---------------------------------
+// Suite
+//---------------------------------
+
+SUITE(aerospike_fips, "FIPS 140-3 auth: no bcrypt in FIPS mode")
+{
+	suite_before(before);
+	suite_after(after);
+
+	// First, so the once-per-process warning hasn't been used by another test.
+	suite_add(fips_detect_no_provider);
+	suite_add(fips_detect_off);
+	suite_add(fips_detect_on);
+	suite_add(fips_internal_refused);
+	suite_add(fips_internal_allowed);
+	suite_add(fips_internal_password_only);
+	suite_add(fips_external_no_tls);
+	suite_add(fips_external_insecure);
+	suite_add(fips_max_length_credentials);
+	suite_add(fips_pki_connects);
+	suite_add(fips_pki_password_forbidden);
+	suite_add(fips_admin_password_calls_refused);
+	suite_add(fips_admin_create_pki_user);
+	suite_add(fips_snapshot);
+	suite_add(fips_reconnect);
+	suite_add(fips_two_clusters);
+#if AS_EVENT_LIB_DEFINED
+	suite_add(fips_async_after_login);
+#endif
+}

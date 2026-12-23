@@ -262,6 +262,7 @@ struct as_socket_s;
  *
  * Returns AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED in FIPS 140-3 mode, because bcrypt is not
  * FIPS-approved.
+ * @see @ref as_config::as_auth_mode "as_auth_mode" for when the client is in FIPS 140-3 mode.
  * @ingroup admin_operations
  */
 AS_EXTERN as_status
@@ -276,6 +277,7 @@ aerospike_create_user(
  * an error will be returned.
  *
  * Runs no bcrypt, so it is allowed in FIPS 140-3 mode.
+ * @see @ref as_config::as_auth_mode "as_auth_mode" for when the client is in FIPS 140-3 mode.
  * @ingroup admin_operations
  */
 AS_EXTERN as_status
@@ -299,6 +301,7 @@ aerospike_drop_user(
  *
  * Returns AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED in FIPS 140-3 mode, because bcrypt is not
  * FIPS-approved.
+ * @see @ref as_config::as_auth_mode "as_auth_mode" for when the client is in FIPS 140-3 mode.
  * @ingroup admin_operations
  */
 AS_EXTERN as_status
@@ -313,6 +316,7 @@ aerospike_set_password(
  *
  * Returns AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED in FIPS 140-3 mode, because bcrypt is not
  * FIPS-approved.
+ * @see @ref as_config::as_auth_mode "as_auth_mode" for when the client is in FIPS 140-3 mode.
  * @ingroup admin_operations
  */
 AS_EXTERN as_status

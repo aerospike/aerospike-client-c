@@ -659,11 +659,6 @@ as_authenticate(
 	return status;
 }
 
-// bcrypt("nopassword") with the client's static salt. Server 8.1+ reads it as a PKI user with no
-// password. Kept as a constant so that creating a PKI user runs no bcrypt.
-static const char* const as_no_password_hash =
-	"$2a$10$7EqJtq98hPqEX7fNZaFWoOePA2sZy..tlOF99W2N0g5KZ3dLaw8WO";
-
 // Password admin calls hash with bcrypt, which FIPS 140-3 mode does not allow.
 static as_status
 as_admin_check_fips(aerospike* as, as_error* err)
@@ -751,7 +746,7 @@ aerospike_create_pki_user(
 	
 	p = as_admin_write_header(p, CREATE_USER, 3);
 	p = as_admin_write_field_string(p, USER, user);
-	p = as_admin_write_field_string(p, PASSWORD, as_no_password_hash);
+	p = as_admin_write_field_string(p, PASSWORD, AS_NO_PASSWORD_HASH);
 	p = as_admin_write_roles(p, roles, roles_size);
 
 	as_status status = as_admin_execute_node(as, node, err, policy, buffer, p);

@@ -30,6 +30,7 @@
 #include <aerospike/as_event.h>
 #include <aerospike/as_log.h>
 #include <aerospike/as_monitor.h>
+#include <aerospike/as_password.h>
 #include <aerospike/as_record.h>
 #include <aerospike/as_sleep.h>
 #include <aerospike/as_tls.h>
@@ -871,6 +872,20 @@ TEST(fips_admin_create_pki_user, "create_pki_user works in FIPS mode with no bcr
 	assert_bcrypt(0);
 }
 
+TEST(fips_no_password_hash, "the PKI user's constant hash is bcrypt(\"nopassword\")")
+{
+#if defined(_MSC_VER)
+	// as_password_get_constant_hash() isn't exported from the DLL.
+	info("skipped: no bcrypt access on Windows");
+#else
+	char hash[AS_PASSWORD_HASH_SIZE];
+	bool hashed = as_password_get_constant_hash("nopassword", hash);
+
+	assert_true(hashed);
+	assert_string_eq(hash, AS_NO_PASSWORD_HASH);
+#endif
+}
+
 TEST(fips_admin_password_calls_allowed, "outside FIPS mode, user admin calls work, passwords hash")
 {
 	skip_unless(base_auth_works(), "needs PKI or a security-off server");
@@ -1230,6 +1245,7 @@ SUITE(aerospike_fips, "FIPS 140-3 auth: no bcrypt in FIPS mode")
 	suite_add(fips_pki_password_forbidden);
 	suite_add(fips_admin_password_calls_refused);
 	suite_add(fips_admin_create_pki_user);
+	suite_add(fips_no_password_hash);
 	suite_add(fips_admin_password_calls_allowed);
 	suite_add(fips_change_password_allowed);
 	suite_add(fips_snapshot);

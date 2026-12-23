@@ -317,6 +317,7 @@ jobs:
           NETWORK: ${{ steps.setup-aerospike.outputs.network-name }}
           TLS_CERT_DIR: ${{ steps.setup-aerospike.outputs.tls-cert-dir }}
         run: |
+          mkdir -p test-results
           docker run --rm \
             --platform linux/amd64 \
             --network "$NETWORK" \
@@ -325,6 +326,7 @@ jobs:
             -v "$RUNNER_TEMP/fips:/fips:ro" \
             -w /workspace \
             -e LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64 \
+            -e JUNIT_XML=/workspace/test-results/fips-rhel-9-amd64-libev.xml \
             registry.access.redhat.com/ubi9/ubi-minimal \
             bash -euo pipefail -c '
               bash .github/script/install_deps.bash rhel-9 libev false false
@@ -350,6 +352,15 @@ jobs:
                 --tlsEnable --tlsCaFile /certs/ca.crt --tlsCertFile /certs/client.crt \
                 --tlsKeyFile /certs/client.key -S aerospike_fips
             '
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: test-results-fips-${{ inputs.server-tag }}-rhel-9-amd64-libev
+          path: test-results/*.xml
+          if-no-files-found: ignore
+          retention-days: 1
 
   # Doxygen lint
   lint-docs:

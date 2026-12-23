@@ -860,8 +860,8 @@ TEST(fips_admin_create_pki_user, "create_pki_user works in FIPS mode with no bcr
 	fips_close(&client);
 	fips_leave();
 
-	// A security-off server answers 52 and a server before 8.1 is refused in the client.
-	// Neither may be the FIPS refusal.
+	// With security off, Enterprise answers 52 and Community 51. A server before 8.1 is refused in
+	// the client. None of them may be the FIPS refusal.
 	assert_int_ne(create, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
 
 	if (g_security_on) {

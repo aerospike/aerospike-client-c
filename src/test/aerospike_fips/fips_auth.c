@@ -15,7 +15,7 @@
  * the License.
  */
 
-// FIPS 140-3 auth (CLIENT-6336): no bcrypt in FIPS mode, INTERNAL refused.
+// FIPS 140-3 auth: no bcrypt in FIPS mode, INTERNAL refused.
 //
 // Each test switches OpenSSL's FIPS state at runtime and restores it before asserting, so a failed
 // assert never leaks FIPS mode into other suites. Tests that need a FIPS provider, a security-off

@@ -186,7 +186,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
-  # FIPS 140-3 (CLIENT-6336): the aerospike_fips suite with OpenSSL forced into FIPS mode, logged in
+  # FIPS 140-3: the aerospike_fips suite with OpenSSL forced into FIPS mode, logged in
   # over TLS as a PKI user. INTERNAL auth is refused in FIPS mode, so the PKI user is created first
   # by admin/admin with FIPS off.
   fips:

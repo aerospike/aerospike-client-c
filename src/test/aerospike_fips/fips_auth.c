@@ -451,7 +451,7 @@ call_fips_mode(void* udata)
 	return NULL;
 }
 
-TEST(fips_detect_no_provider, "FIPS requested without a provider: normal mode, warned once")
+TEST(fips_detect_no_provider, "FIPS requested without a provider: FIPS mode, warned once")
 {
 	skip_unless(base_auth_works(), "needs PKI or a security-off server");
 
@@ -486,10 +486,10 @@ TEST(fips_detect_no_provider, "FIPS requested without a provider: normal mode, w
 	capture_stop();
 	fips_leave();
 
-	assert_false(mode);
+	assert_true(mode);
 
 	for (int i = 0; i < 3; i++) {
-		assert_int_eq(flags[i], 0);
+		assert_int_eq(flags[i], 1);
 	}
 
 	// The warning is once per process. If the run started in this state, it was already logged.
@@ -499,6 +499,70 @@ TEST(fips_detect_no_provider, "FIPS requested without a provider: normal mode, w
 	else {
 		assert_int_eq(warnings, 1);
 	}
+}
+
+TEST(fips_no_provider_refuses, "no FIPS provider: INTERNAL and password calls get 53, no bcrypt")
+{
+	// With TLS, OpenSSL in this state can't create a TLS context, so nothing connects.
+	skip_unless(! as->config.tls.enable, "needs a run without TLS");
+	skip_unless(! g_security_on, "needs a security-off server");
+
+	if (! fips_enter(false)) {
+		fips_leave();
+		info("skipped: a FIPS provider is loaded, or OpenSSL 1.x");
+		return;
+	}
+
+	aerospike client;
+	as_error err;
+	bcrypt_reset();
+
+	as_status internal = fips_connect(&client, AS_AUTH_INTERNAL, "fips_user", "fips_pass", &err);
+	bool internal_message = internal != AEROSPIKE_OK && strstr(err.message, "FIPS 140-3") != NULL;
+
+	if (internal == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+
+	as_status external = fips_connect(&client, AS_AUTH_EXTERNAL_INSECURE, "fips_user", "fips_pass",
+		&err);
+	bool external_fips = external == AEROSPIKE_OK && client.cluster->fips;
+	bool no_hash = external == AEROSPIKE_OK && client.cluster->password_hash == NULL;
+
+	if (external == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+
+	as_status status = fips_connect(&client, base_auth_mode(), NULL, NULL, &err);
+
+	if (status != AEROSPIKE_OK) {
+		fips_leave();
+		assert_int_eq(status, AEROSPIKE_OK);
+	}
+
+	const char* roles[] = {"read-write"};
+	as_status create = aerospike_create_user(&client, &err, NULL, "fips_user", "fips_pass", roles,
+		1);
+	as_status set = aerospike_set_password(&client, &err, NULL, "fips_user", "fips_pass");
+	as_status change = aerospike_change_password(&client, &err, NULL, "fips_user", "fips_pass");
+
+	fips_close(&client);
+	fips_leave();
+
+	assert_int_eq(internal, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_true(internal_message);
+	assert_int_eq(external, user_login_status());
+
+	// Only a connected cluster can be inspected.
+	if (external == AEROSPIKE_OK) {
+		assert_true(external_fips);
+		assert_true(no_hash);
+	}
+
+	assert_int_eq(create, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_int_eq(set, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_int_eq(change, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_bcrypt(0);
 }
 
 //---------------------------------
@@ -1232,6 +1296,7 @@ SUITE(aerospike_fips, "FIPS 140-3 auth: no bcrypt in FIPS mode")
 
 	// First, so the once-per-process warning hasn't been used by another test.
 	suite_add(fips_detect_no_provider);
+	suite_add(fips_no_provider_refuses);
 	suite_add(fips_detect_off);
 	suite_add(fips_detect_on);
 	suite_add(fips_internal_refused);

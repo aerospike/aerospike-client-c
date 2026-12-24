@@ -31,6 +31,36 @@
 // stack frame. stop() must do nothing for a server that is zeroed or already stopped.
 #define DISCOVERY_SCOPED(type, name, stop) type name __attribute__((cleanup(stop))) = {0}
 
+// Admin LOGIN field ids, as the client writes them.
+#define FAKE_LOGIN_USER 0
+#define FAKE_LOGIN_CREDENTIAL 3
+#define FAKE_LOGIN_CLEAR_PASSWORD 4
+
+#define FAKE_LOGIN_MAX_FIELDS 4
+
+// The fields of one admin LOGIN, in the order the client sent them.
+typedef struct fake_login_s {
+	// Field count in the admin header.
+	uint8_t count;
+	uint8_t ids[FAKE_LOGIN_MAX_FIELDS];
+	char values[FAKE_LOGIN_MAX_FIELDS][128];
+
+	// The header's field count matches, every value fits, and the fields fill the message.
+	bool valid;
+} fake_login;
+
+// The LOGINs a fake node received: how many, the first one, and how many differed from it.
+typedef struct fake_logins_s {
+	uint32_t count;
+	uint32_t diffs;
+	fake_login first;
+} fake_logins;
+
+// Record an admin message body (the 16 byte admin header and its fields) if it is a LOGIN. The
+// caller holds the node's lock.
+void
+fake_logins_add(fake_logins* logins, const uint8_t* body, size_t len);
+
 typedef struct fnode_s fnode;
 
 struct as_cluster_s;
@@ -99,6 +129,9 @@ struct fnode_s {
 
 	// Token authentications, counted only when tokens is set.
 	uint32_t auths;
+
+	// Decoded admin LOGINs.
+	fake_logins login_fields;
 
 	// cf_getus() at the first accept.
 	uint64_t first_accept_us;
@@ -186,6 +219,10 @@ fnode_bump_peers_generation(fnode* n);
 
 uint64_t
 fnode_first_accept_us(fnode* n);
+
+// Copy the LOGINs n received.
+void
+fnode_get_logins(fnode* n, fake_logins* out);
 
 bool
 fnode_wait(fnode* n, const uint32_t* field, uint32_t target, uint32_t timeout_ms);

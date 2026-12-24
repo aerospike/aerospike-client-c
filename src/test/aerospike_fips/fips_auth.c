@@ -45,7 +45,9 @@
 #include <pthread.h>
 #include <string.h>
 
+#include "../discovery_fake_node.h"
 #include "../test.h"
+#include "../tls_node.h"
 
 //---------------------------------
 // Globals
@@ -132,6 +134,18 @@ fips_leave(void)
 	FIPS_mode_set(g_fips_at_start ? 1 : 0);
 #endif
 	ERR_clear_error();
+}
+
+// Put OpenSSL in FIPS mode with a provider if one loads, or else request FIPS without one, which
+// the client also treats as FIPS mode. TLS needs the provider.
+static bool
+fips_enter_any(void)
+{
+	if (fips_enter(true)) {
+		return true;
+	}
+	fips_leave();
+	return fips_enter(false);
 }
 
 // Put OpenSSL out of FIPS mode, even when the run started in it.
@@ -251,13 +265,11 @@ fips_config(as_config* config, as_auth_mode mode, const char* user, const char* 
 	}
 }
 
+// On failure the client is already freed.
 static as_status
-fips_connect(aerospike* client, as_auth_mode mode, const char* user, const char* password,
-	as_error* err)
+fips_connect_config(aerospike* client, as_config* config, as_error* err)
 {
-	as_config config;
-	fips_config(&config, mode, user, password);
-	aerospike_init(client, &config);
+	aerospike_init(client, config);
 
 	as_status status = aerospike_connect(client, err);
 
@@ -272,6 +284,15 @@ fips_connect(aerospike* client, as_auth_mode mode, const char* user, const char*
 		}
 	}
 	return status;
+}
+
+static as_status
+fips_connect(aerospike* client, as_auth_mode mode, const char* user, const char* password,
+	as_error* err)
+{
+	as_config config;
+	fips_config(&config, mode, user, password);
+	return fips_connect_config(client, &config, err);
 }
 
 static void
@@ -380,6 +401,157 @@ server_security_on(void)
 	cf_free(result);
 	return on;
 }
+
+//---------------------------------
+// Fake nodes
+//---------------------------------
+
+#if defined(DISCOVERY_FAKE_SERVERS)
+
+// What a connect to a fake node did: the connect result, the cluster's FIPS flag and password
+// hash, and the connections and LOGINs the node received.
+typedef struct wire_result_s {
+	as_status status;
+	as_error err;
+	bool fips;
+	char hash[AS_PASSWORD_HASH_SIZE];
+	uint32_t accepts;
+	fake_logins logins;
+} wire_result;
+
+// A client of one fake node. No tend runs during a test.
+static void
+wire_config(as_config* config, as_auth_mode mode, const char* user, const char* password)
+{
+	as_config_init(config);
+	config->auth_mode = mode;
+
+	if (user) {
+		strcpy(config->user, user);
+	}
+
+	if (password) {
+		strcpy(config->password, password);
+	}
+
+	config->tender_interval = 60000;
+	config->conn_timeout_ms = 2000;
+	config->fail_if_not_connected = true;
+}
+
+// Connect, note what the cluster made, and close.
+static void
+wire_connect(as_config* config, wire_result* r)
+{
+	aerospike client;
+	r->status = fips_connect_config(&client, config, &r->err);
+
+	if (r->status != AEROSPIKE_OK) {
+		return;
+	}
+
+	r->fips = client.cluster->fips;
+
+	if (client.cluster->password_hash) {
+		snprintf(r->hash, sizeof(r->hash), "%s", client.cluster->password_hash);
+	}
+	fips_close(&client);
+}
+
+// Log in to a fake node without TLS.
+static void
+wire_plain(as_auth_mode mode, const char* user, const char* password, wire_result* r)
+{
+	memset(r, 0, sizeof(wire_result));
+	DISCOVERY_SCOPED(fnode, node, fnode_stop);
+
+	if (! fnode_start(&node, "fips_wire")) {
+		r->status = AEROSPIKE_ERR_CLIENT;
+		snprintf(r->err.message, sizeof(r->err.message), "fnode_start failed");
+		return;
+	}
+
+	as_config config;
+	wire_config(&config, mode, user, password);
+	as_config_add_host(&config, "127.0.0.1", node.port);
+	wire_connect(&config, r);
+
+	r->accepts = fnode_get(&node, &node.accepts);
+	fnode_get_logins(&node, &r->logins);
+}
+
+// Log in to a fake node over TLS 1.3, with the node's client certificate when cert is true.
+static void
+wire_tls(as_auth_mode mode, const char* user, const char* password, bool cert, wire_result* r)
+{
+	memset(r, 0, sizeof(wire_result));
+	DISCOVERY_SCOPED(tnode, node, tnode_stop);
+
+	if (! tnode_start(&node, 0, TLS1_3_VERSION)) {
+		r->status = AEROSPIKE_ERR_CLIENT;
+		snprintf(r->err.message, sizeof(r->err.message), "tnode_start failed");
+		return;
+	}
+
+	as_config config;
+	wire_config(&config, mode, user, password);
+	as_config_tls_add_host(&config, "127.0.0.1", "localhost", node.port);
+	config.tls.enable = true;
+	config.tls.cafile = cf_strdup(node.ca_file);
+	config.tls.protocols = cf_strdup("TLSv1.3");
+
+	if (cert) {
+		config.tls.certfile = cf_strdup(node.client_cert);
+		config.tls.keyfile = cf_strdup(node.client_key);
+	}
+	wire_connect(&config, r);
+
+	r->accepts = tnode_count(&node, TNODE_ACCEPTS);
+	tnode_get_logins(&node, &r->logins);
+}
+
+// Every LOGIN the node received was the same, well formed, and carried exactly these fields in
+// this order. A NULL value isn't compared.
+static bool
+login_is(const fake_logins* logins, uint8_t count, const uint8_t* ids, const char* const* values)
+{
+	const fake_login* first = &logins->first;
+
+	if (logins->count == 0) {
+		info("no LOGIN received");
+		return false;
+	}
+
+	if (logins->diffs != 0) {
+		info("%u of %u LOGINs differ from the first", logins->diffs, logins->count);
+		return false;
+	}
+
+	if (! first->valid) {
+		info("malformed LOGIN");
+		return false;
+	}
+
+	if (first->count != count) {
+		info("LOGIN has %u fields, expected %u", first->count, count);
+		return false;
+	}
+
+	for (uint8_t i = 0; i < count; i++) {
+		if (first->ids[i] != ids[i]) {
+			info("LOGIN field %u has id %u, expected %u", i, first->ids[i], ids[i]);
+			return false;
+		}
+
+		if (values[i] && strcmp(first->values[i], values[i]) != 0) {
+			info("LOGIN field %u is \"%s\", expected \"%s\"", i, first->values[i], values[i]);
+			return false;
+		}
+	}
+	return true;
+}
+
+#endif // DISCOVERY_FAKE_SERVERS
 
 //---------------------------------
 // Suite setup
@@ -638,59 +810,94 @@ TEST(fips_internal_password_only, "INTERNAL with a password but no user: no logi
 	assert_bcrypt(0);
 }
 
-TEST(fips_external_no_tls, "EXTERNAL without TLS: same TLS error, and no bcrypt in FIPS mode")
+// Try EXTERNAL with TLS off in this client only. The client refuses before it connects, so the
+// run's TLS and hosts don't matter.
+static as_status
+external_no_tls_connect(as_error* err)
 {
-	skip_unless(! as->config.tls.enable, "needs a run without TLS");
-
-	if (! fips_enter(true)) {
-		fips_leave();
-		info("skipped: no FIPS provider");
-		return;
-	}
+	as_config config;
+	fips_config(&config, AS_AUTH_EXTERNAL, "fips_user", "fips_pass");
+	config.tls.enable = false;
 
 	aerospike client;
-	as_error err;
-	bcrypt_reset();
-	as_status status = fips_connect(&client, AS_AUTH_EXTERNAL, "fips_user", "fips_pass", &err);
-	fips_leave();
+	as_status status = fips_connect_config(&client, &config, err);
 
 	if (status == AEROSPIKE_OK) {
 		fips_close(&client);
 	}
+	return status;
+}
+
+TEST(fips_external_no_tls, "EXTERNAL without TLS: same TLS error, and no bcrypt in FIPS mode")
+{
+	as_error err;
+
+	// Outside FIPS mode first, so a host that can't enter FIPS mode still runs it. The error comes
+	// after the hash, as before.
+	fips_off();
+	bcrypt_reset();
+	as_status status = external_no_tls_connect(&err);
+	fips_leave();
+
+	assert_int_eq(status, AEROSPIKE_ERR_CLIENT);
+	assert_not_null(strstr(err.message, "TLS is required"));
+	assert_bcrypt(1);
+
+	// No TLS, so FIPS mode needs no provider.
+	if (! fips_enter_any()) {
+		fips_leave();
+		info("skipped: OpenSSL can't enter FIPS mode");
+		return;
+	}
+
+	bcrypt_reset();
+	status = external_no_tls_connect(&err);
+	fips_leave();
 
 	assert_int_eq(status, AEROSPIKE_ERR_CLIENT);
 	assert_not_null(strstr(err.message, "TLS is required"));
 	assert_bcrypt(0);
-
-	// Outside FIPS mode the same error comes after the hash, as before.
-	fips_off();
-	bcrypt_reset();
-	status = fips_connect(&client, AS_AUTH_EXTERNAL, "fips_user", "fips_pass", &err);
-	fips_leave();
-
-	if (status == AEROSPIKE_OK) {
-		fips_close(&client);
-	}
-
-	assert_int_eq(status, AEROSPIKE_ERR_CLIENT);
-	assert_bcrypt(1);
 }
 
 TEST(fips_external_insecure, "EXTERNAL_INSECURE connects in FIPS mode with no hash and no bcrypt")
 {
 	skip_unless(! g_security_on, "needs a security-off server");
 
-	if (! fips_enter(true)) {
-		fips_leave();
-		info("skipped: no FIPS provider");
-		return;
-	}
-
 	aerospike client;
 	as_error err;
+
+	// Outside FIPS mode first, so a host that can't enter FIPS mode still runs it. The hash is
+	// still made, as before.
+	fips_off();
 	bcrypt_reset();
 	as_status status = fips_connect(&client, AS_AUTH_EXTERNAL_INSECURE, "fips_user", "fips_pass",
 		&err);
+	bool has_hash = status == AEROSPIKE_OK && client.cluster->password_hash != NULL;
+
+	if (status == AEROSPIKE_OK) {
+		fips_close(&client);
+	}
+	fips_leave();
+
+	assert_int_eq(status, user_login_status());
+	assert_bcrypt(1);
+
+	// Only a connected cluster can be inspected.
+	if (status == AEROSPIKE_OK) {
+		assert_true(has_hash);
+	}
+
+	// This client uses the run's TLS settings, and TLS in FIPS mode needs the provider.
+	bool tls = as->config.tls.enable;
+
+	if (! (tls ? fips_enter(true) : fips_enter_any())) {
+		fips_leave();
+		info("skipped: %s", tls ? "no FIPS provider" : "OpenSSL can't enter FIPS mode");
+		return;
+	}
+
+	bcrypt_reset();
+	status = fips_connect(&client, AS_AUTH_EXTERNAL_INSECURE, "fips_user", "fips_pass", &err);
 	bool no_hash = status == AEROSPIKE_OK && client.cluster->password_hash == NULL;
 	bool fips = status == AEROSPIKE_OK && client.cluster->fips;
 
@@ -702,41 +909,109 @@ TEST(fips_external_insecure, "EXTERNAL_INSECURE connects in FIPS mode with no ha
 	assert_int_eq(status, user_login_status());
 	assert_bcrypt(0);
 
-	// Only a connected cluster can be inspected.
 	if (status == AEROSPIKE_OK) {
 		assert_true(fips);
 		assert_true(no_hash);
 	}
-
-	// Outside FIPS mode the hash is still made, as before.
-	fips_off();
-	bcrypt_reset();
-	status = fips_connect(&client, AS_AUTH_EXTERNAL_INSECURE, "fips_user", "fips_pass", &err);
-	bool has_hash = status == AEROSPIKE_OK && client.cluster->password_hash != NULL;
-
-	if (status == AEROSPIKE_OK) {
-		fips_close(&client);
-	}
-	fips_leave();
-
-	assert_int_eq(status, user_login_status());
-	assert_bcrypt(1);
-
-	if (status == AEROSPIKE_OK) {
-		assert_true(has_hash);
-	}
 }
 
-TEST(fips_max_length_credentials, "longest user and password connect in FIPS mode, no bcrypt")
-{
-	skip_unless(! g_security_on, "needs a security-off server");
+//---------------------------------
+// What LOGIN carries, read by a fake node
+//---------------------------------
 
-	if (! fips_enter(true)) {
+// Each test here that checks both modes runs outside FIPS mode first, so a host that can't enter
+// FIPS mode still runs that half. Without TLS, FIPS mode needs no provider: the client treats
+// "requested, no provider" as FIPS mode too. TLS in FIPS mode needs the provider.
+
+TEST(fips_wire_external_insecure, "EXTERNAL_INSECURE LOGIN: no credential field in FIPS mode")
+{
+#if !defined(DISCOVERY_FAKE_SERVERS)
+	info("skipped: no fake nodes on Windows");
+#else
+	const uint8_t normal_ids[] = {FAKE_LOGIN_USER, FAKE_LOGIN_CREDENTIAL, FAKE_LOGIN_CLEAR_PASSWORD};
+	const uint8_t fips_ids[] = {FAKE_LOGIN_USER, FAKE_LOGIN_CLEAR_PASSWORD};
+	const char* fips_values[] = {"fips_user", "fips_pass"};
+	wire_result r;
+
+	// Outside FIPS mode: the user, the bcrypt hash and the clear password.
+	fips_off();
+	bcrypt_reset();
+	wire_plain(AS_AUTH_EXTERNAL_INSECURE, "fips_user", "fips_pass", &r);
+	fips_leave();
+
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_false(r.fips);
+	assert_bcrypt(1);
+	assert_int_eq(strlen(r.hash), 60);
+
+	const char* normal_values[] = {"fips_user", r.hash, "fips_pass"};
+	assert_true(login_is(&r.logins, 3, normal_ids, normal_values));
+
+	// FIPS mode: only the user and the clear password.
+	if (! fips_enter_any()) {
 		fips_leave();
-		info("skipped: no FIPS provider");
+		info("skipped: OpenSSL can't enter FIPS mode");
 		return;
 	}
 
+	bcrypt_reset();
+	wire_plain(AS_AUTH_EXTERNAL_INSECURE, "fips_user", "fips_pass", &r);
+	fips_leave();
+
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_true(r.fips);
+	assert_string_eq(r.hash, "");
+	assert_bcrypt(0);
+	assert_true(login_is(&r.logins, 2, fips_ids, fips_values));
+#endif
+}
+
+TEST(fips_wire_internal, "INTERNAL: LOGIN has user and hash; in FIPS mode, no connection at all")
+{
+#if !defined(DISCOVERY_FAKE_SERVERS)
+	info("skipped: no fake nodes on Windows");
+#else
+	const uint8_t normal_ids[] = {FAKE_LOGIN_USER, FAKE_LOGIN_CREDENTIAL};
+	wire_result r;
+
+	// Outside FIPS mode: the user and the bcrypt hash.
+	fips_off();
+	bcrypt_reset();
+	wire_plain(AS_AUTH_INTERNAL, "fips_user", "fips_pass", &r);
+	fips_leave();
+
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_false(r.fips);
+	assert_bcrypt(1);
+	assert_int_eq(strlen(r.hash), 60);
+
+	const char* normal_values[] = {"fips_user", r.hash};
+	assert_true(login_is(&r.logins, 2, normal_ids, normal_values));
+
+	// FIPS mode: refused before any connection, so the node sees nothing.
+	if (! fips_enter_any()) {
+		fips_leave();
+		info("skipped: OpenSSL can't enter FIPS mode");
+		return;
+	}
+
+	bcrypt_reset();
+	wire_plain(AS_AUTH_INTERNAL, "fips_user", "fips_pass", &r);
+	fips_leave();
+
+	assert_int_eq(r.status, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_not_null(strstr(r.err.message, "FIPS 140-3"));
+	assert_int_eq(r.accepts, 0);
+	assert_int_eq(r.logins.count, 0);
+	assert_bcrypt(0);
+#endif
+}
+
+TEST(fips_max_length_credentials, "longest user and password: sent whole in FIPS mode, no bcrypt")
+{
+#if !defined(DISCOVERY_FAKE_SERVERS)
+	info("skipped: no fake nodes on Windows");
+#else
 	char user[AS_USER_SIZE];
 	char password[AS_PASSWORD_SIZE];
 	memset(user, 'u', sizeof(user) - 1);
@@ -744,18 +1019,102 @@ TEST(fips_max_length_credentials, "longest user and password connect in FIPS mod
 	memset(password, 'p', sizeof(password) - 1);
 	password[sizeof(password) - 1] = 0;
 
-	aerospike client;
-	as_error err;
-	bcrypt_reset();
-	as_status status = fips_connect(&client, AS_AUTH_EXTERNAL_INSECURE, user, password, &err);
+	const uint8_t ids[] = {FAKE_LOGIN_USER, FAKE_LOGIN_CLEAR_PASSWORD};
+	const char* values[] = {user, password};
+	wire_result r;
 
-	if (status == AEROSPIKE_OK) {
-		fips_close(&client);
+	if (! fips_enter_any()) {
+		fips_leave();
+		info("skipped: OpenSSL can't enter FIPS mode");
+		return;
 	}
+
+	bcrypt_reset();
+	wire_plain(AS_AUTH_EXTERNAL_INSECURE, user, password, &r);
 	fips_leave();
 
-	assert_int_eq(status, user_login_status());
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_true(r.fips);
 	assert_bcrypt(0);
+	assert_true(login_is(&r.logins, 2, ids, values));
+#endif
+}
+
+TEST(fips_wire_external_tls, "EXTERNAL over TLS LOGIN: no credential field in FIPS mode")
+{
+#if !defined(DISCOVERY_FAKE_SERVERS)
+	info("skipped: no fake nodes on Windows");
+#else
+	const uint8_t normal_ids[] = {FAKE_LOGIN_USER, FAKE_LOGIN_CREDENTIAL, FAKE_LOGIN_CLEAR_PASSWORD};
+	const uint8_t fips_ids[] = {FAKE_LOGIN_USER, FAKE_LOGIN_CLEAR_PASSWORD};
+	const char* fips_values[] = {"fips_user", "fips_pass"};
+	wire_result r;
+
+	// Outside FIPS mode: the user, the bcrypt hash and the clear password.
+	fips_off();
+	bcrypt_reset();
+	wire_tls(AS_AUTH_EXTERNAL, "fips_user", "fips_pass", false, &r);
+	fips_leave();
+
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_false(r.fips);
+	assert_bcrypt(1);
+	assert_int_eq(strlen(r.hash), 60);
+
+	const char* normal_values[] = {"fips_user", r.hash, "fips_pass"};
+	assert_true(login_is(&r.logins, 3, normal_ids, normal_values));
+
+	// FIPS mode: only the user and the clear password.
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	bcrypt_reset();
+	wire_tls(AS_AUTH_EXTERNAL, "fips_user", "fips_pass", false, &r);
+	fips_leave();
+
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_true(r.fips);
+	assert_string_eq(r.hash, "");
+	assert_bcrypt(0);
+	assert_true(login_is(&r.logins, 2, fips_ids, fips_values));
+#endif
+}
+
+TEST(fips_wire_pki, "PKI LOGIN: no fields, in or out of FIPS mode")
+{
+#if !defined(DISCOVERY_FAKE_SERVERS)
+	info("skipped: no fake nodes on Windows");
+#else
+	wire_result r;
+
+	fips_off();
+	bcrypt_reset();
+	wire_tls(AS_AUTH_PKI, NULL, NULL, true, &r);
+	fips_leave();
+
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_false(r.fips);
+	assert_bcrypt(0);
+	assert_true(login_is(&r.logins, 0, NULL, NULL));
+
+	if (! fips_enter(true)) {
+		fips_leave();
+		info("skipped: no FIPS provider");
+		return;
+	}
+
+	bcrypt_reset();
+	wire_tls(AS_AUTH_PKI, NULL, NULL, true, &r);
+	fips_leave();
+
+	assert_int_eq(r.status, AEROSPIKE_OK);
+	assert_true(r.fips);
+	assert_bcrypt(0);
+	assert_true(login_is(&r.logins, 0, NULL, NULL));
+#endif
 }
 
 TEST(fips_pki_connects, "PKI connects in FIPS mode with no bcrypt")
@@ -1305,7 +1664,11 @@ SUITE(aerospike_fips, "FIPS 140-3 auth: no bcrypt in FIPS mode")
 	suite_add(fips_internal_password_only);
 	suite_add(fips_external_no_tls);
 	suite_add(fips_external_insecure);
+	suite_add(fips_wire_external_insecure);
+	suite_add(fips_wire_internal);
 	suite_add(fips_max_length_credentials);
+	suite_add(fips_wire_external_tls);
+	suite_add(fips_wire_pki);
 	suite_add(fips_pki_connects);
 	suite_add(fips_pki_outside_fips);
 	suite_add(fips_pki_password_forbidden);

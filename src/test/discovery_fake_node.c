@@ -92,6 +92,32 @@ is_client_socket(int fd, as_nodes* nodes)
 	return false;
 }
 
+// Each admin field is a 4 byte big-endian size, which counts the id byte, then the id and value.
+static void
+fake_login_parse(const uint8_t* body, size_t len, fake_login* out)
+{
+	memset(out, 0, sizeof(fake_login));
+	out->count = body[3];
+
+	size_t pos = 16;
+	uint8_t n = 0;
+
+	while (pos + 5 <= len && n < FAKE_LOGIN_MAX_FIELDS) {
+		uint32_t size = ((uint32_t)body[pos] << 24) | ((uint32_t)body[pos + 1] << 16) |
+			((uint32_t)body[pos + 2] << 8) | body[pos + 3];
+
+		if (size < 1 || size - 1 >= sizeof(out->values[0]) || pos + 4 + size > len) {
+			return;
+		}
+
+		out->ids[n] = body[pos + 4];
+		memcpy(out->values[n], body + pos + 5, size - 1);
+		pos += 4 + size;
+		n++;
+	}
+	out->valid = n == out->count && pos == len;
+}
+
 // One replica of all 4096 partitions of namespace test.
 static void
 fnode_replicas(char* out, size_t size)
@@ -206,6 +232,7 @@ fnode_serve(fnode* n, int fd, bool renamed)
 		else {
 			n->auths++;
 		}
+		fake_logins_add(&n->login_fields, (const uint8_t*)body, len);
 		pthread_mutex_unlock(&n->lock);
 
 		// Answer with the 16 byte admin header, whose result code is byte 1.
@@ -342,6 +369,25 @@ fnode_run(void* arg)
 //---------------------------------
 // Functions
 //---------------------------------
+
+void
+fake_logins_add(fake_logins* logins, const uint8_t* body, size_t len)
+{
+	// LOGIN is admin command 20, byte 2 of the admin header.
+	if (len < 16 || body[2] != 20) {
+		return;
+	}
+
+	fake_login login;
+	fake_login_parse(body, len, &login);
+
+	if (logins->count++ == 0) {
+		logins->first = login;
+	}
+	else if (memcmp(&login, &logins->first, sizeof(login)) != 0) {
+		logins->diffs++;
+	}
+}
 
 void
 fnode_init(fnode* n, const char* name)
@@ -602,6 +648,14 @@ fnode_first_accept_us(fnode* n)
 	uint64_t value = n->first_accept_us;
 	pthread_mutex_unlock(&n->lock);
 	return value;
+}
+
+void
+fnode_get_logins(fnode* n, fake_logins* out)
+{
+	pthread_mutex_lock(&n->lock);
+	*out = n->login_fields;
+	pthread_mutex_unlock(&n->lock);
 }
 
 bool

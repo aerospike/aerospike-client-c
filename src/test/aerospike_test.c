@@ -568,6 +568,7 @@ PLAN(aerospike_test)
 	plan_add(error_detail_parser);
 	plan_add(error_detail_policy);
 	plan_add(error_detail_sync);
+	plan_add(aerospike_fips);
 
 	/*
 	 * shm_second_client: skip on github.com CI by default. The monolithic test

@@ -110,12 +110,19 @@ typedef struct as_addr_map_s {
 /**
  * Authentication mode.
  *
+ * In FIPS 140-3 mode the client never runs bcrypt. The client is in FIPS 140-3 mode when OpenSSL
+ * requires FIPS. If no FIPS provider is loaded, the client still runs in FIPS 140-3 mode and logs
+ * a warning once per process. FIPS 140-3 mode is checked once, in aerospike_connect().
+ *
  * @relates as_config
  */
 typedef enum as_auth_mode_e {
 	/**
 	 * Use internal authentication when user/password defined. Hashed password is stored
 	 * on the server. Do not send clear password. This is the default.
+	 *
+	 * Not allowed in FIPS 140-3 mode, because the client hashes the password with bcrypt.
+	 * aerospike_connect() returns AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED when a user is set.
 	 */
 	AS_AUTH_INTERNAL,
 
@@ -123,6 +130,8 @@ typedef enum as_auth_mode_e {
 	 * Use external authentication (like LDAP) when user/password defined. Specific external
 	 * authentication is configured on server. If TLS defined, send clear password on node
 	 * login via TLS. Return error if TLS is not defined.
+	 *
+	 * In FIPS 140-3 mode, node login sends only the user and the clear password.
 	 */
 	AS_AUTH_EXTERNAL,
 
@@ -131,6 +140,8 @@ typedef enum as_auth_mode_e {
 	 * authentication is configured on server.  Send clear password on node login whether or
 	 * not TLS is defined. This mode should only be used for testing purposes because it is
 	 * not secure authentication.
+	 *
+	 * In FIPS 140-3 mode, node login sends only the user and the clear password.
 	 */
 	AS_AUTH_EXTERNAL_INSECURE,
 

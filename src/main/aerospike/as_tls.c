@@ -27,6 +27,10 @@
 #endif
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/evp.h>
+#include <openssl/provider.h>
+#endif
 #include <ctype.h>
 #include <string.h>
 #include <pthread.h>
@@ -409,6 +413,34 @@ void
 as_tls_manage_sigpipe(void)
 {
 	manage_sigpipe();
+}
+
+bool
+as_fips_mode(void)
+{
+	as_tls_check_init();
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	// Check the provider first. On a host that requires FIPS but has no FIPS module, Ubuntu 26.04's
+	// OpenSSL falls back to normal mode at the first provider activation and clears the request.
+	bool provider = OSSL_PROVIDER_available(NULL, "fips") == 1;
+	bool requested = EVP_default_properties_is_fips_enabled(NULL) == 1;
+
+	if (requested && ! provider) {
+		static uint8_t warned = 0;
+
+		if (as_cas_uint8(&warned, 0, 1)) {
+			as_log_warn("OpenSSL requires FIPS mode, but no FIPS provider is loaded. The client "
+				"still runs in FIPS mode: no bcrypt, and INTERNAL auth is refused. Load a FIPS "
+				"provider or stop requiring FIPS mode.");
+		}
+	}
+	return requested;
+#elif !defined(LIBRESSL_VERSION_NUMBER)
+	return FIPS_mode() != 0;
+#else
+	return false;
+#endif
 }
 
 void

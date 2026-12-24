@@ -20,6 +20,7 @@ TEST_AEROSPIKE += tls_r17.c
 TEST_AEROSPIKE += tls_version.c
 TEST_AEROSPIKE += aerospike_batch/*.c
 TEST_AEROSPIKE += aerospike_bit/*.c
+TEST_AEROSPIKE += aerospike_fips/*.c
 TEST_AEROSPIKE += aerospike_index/*.c
 TEST_AEROSPIKE += aerospike_geo/*.c
 TEST_AEROSPIKE += aerospike_info/*.c
@@ -104,6 +105,13 @@ endif
 
 TEST_LDFLAGS += -lssl -lcrypto -lpthread -lyaml -lm -lz $(LINK_SUFFIX)
 
+# The FIPS suite counts bcrypt calls by wrapping the function every bcrypt path ends in. Only GNU ld
+# has --wrap, so only Linux builds count; the suite skips the counts elsewhere.
+ifeq ($(OS),Linux)
+  TEST_CFLAGS += -DAS_TEST_BCRYPT_WRAP
+  TEST_WRAP_LDFLAGS = -Wl,--wrap=_crypt_blowfish_rn
+endif
+
 AS_HOST := 127.0.0.1
 AS_PORT := 3000
 AS_ARGS := -h $(AS_HOST) -p $(AS_PORT)
@@ -187,7 +195,7 @@ $(TARGET_TEST)/%.o: $(SOURCE_TEST)/%.c
 
 $(TARGET_TEST)/aerospike_test: CFLAGS += $(TEST_CFLAGS)
 $(TARGET_TEST)/aerospike_test: $(TEST_OBJECT) $(TARGET_TEST)/test.o $(TARGET_LIB)/libaerospike.a | build prepare
-	$(executable) $(TEST_LDFLAGS)
+	$(executable) $(TEST_LDFLAGS) $(TEST_WRAP_LDFLAGS)
 
 $(TARGET_TEST)/aws_real_probe: $(SOURCE_TEST)/aws_real/aws_real_probe.c $(TARGET_LIB)/libaerospike.a | build prepare
 	@mkdir -p $(dir $@)

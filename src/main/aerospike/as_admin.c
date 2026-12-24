@@ -15,6 +15,7 @@
  * the License.
  */
 #include <aerospike/as_admin.h>
+#include <aerospike/as_admin_internal.h>
 #include <aerospike/as_command.h>
 #include <aerospike/as_cluster.h>
 #include <aerospike/as_log_macros.h>
@@ -475,6 +476,12 @@ as_cluster_login(
 	else if (cluster->auth_mode == AS_AUTH_PKI) {
 		p = as_admin_write_header(p, LOGIN, 0);
 	}
+	else if (cluster->fips) {
+		// EXTERNAL in FIPS mode: no bcrypt CREDENTIAL. The server checks only the clear password.
+		p = as_admin_write_header(p, LOGIN, 2);
+		p = as_admin_write_field_string(p, USER, cluster->user);
+		p = as_admin_write_field_string(p, CLEAR_PASSWORD, cluster->password);
+	}
 	else {
 		p = as_admin_write_header(p, LOGIN, 3);
 		p = as_admin_write_field_string(p, USER, cluster->user);
@@ -653,6 +660,18 @@ as_authenticate(
 	return status;
 }
 
+// Password admin calls hash with bcrypt, which FIPS 140-3 mode does not allow.
+static as_status
+as_admin_check_fips(aerospike* as, as_error* err)
+{
+	if (as->cluster->fips) {
+		return as_error_set_message(err, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED,
+			"Password hashing is not allowed in FIPS 140-3 mode: it requires bcrypt, which is not "
+			"FIPS-approved. Only PKI and EXTERNAL users can be used.");
+	}
+	return AEROSPIKE_OK;
+}
+
 as_status
 aerospike_create_user(
 	aerospike* as, as_error* err, const as_policy_admin* policy, const char* user,
@@ -660,6 +679,10 @@ aerospike_create_user(
 	)
 {
 	as_error_reset(err);
+
+	if (as_admin_check_fips(as, err) != AEROSPIKE_OK) {
+		return err->code;
+	}
 
 	int len = (int)strlen(user);
 
@@ -719,18 +742,12 @@ aerospike_create_pki_user(
 							   AS_USER_SIZE - 1, len)
 	}
 
-	char hash[AS_PASSWORD_HASH_SIZE];
-
-	// nopassword is a special keyword used by server versions 8.1+ to indicate that password
-	// authentication is not allowed.
-	as_password_get_constant_hash("nopassword", hash);
-
 	uint8_t buffer[AS_STACK_BUF_SIZE];
 	uint8_t* p = buffer + 8;
 	
 	p = as_admin_write_header(p, CREATE_USER, 3);
 	p = as_admin_write_field_string(p, USER, user);
-	p = as_admin_write_field_string(p, PASSWORD, hash);
+	p = as_admin_write_field_string(p, PASSWORD, AS_NO_PASSWORD_HASH);
 	p = as_admin_write_roles(p, roles, roles_size);
 
 	as_status status = as_admin_execute_node(as, node, err, policy, buffer, p);
@@ -758,6 +775,10 @@ aerospike_set_password(
 	)
 {
 	as_error_reset(err);
+
+	if (as_admin_check_fips(as, err) != AEROSPIKE_OK) {
+		return err->code;
+	}
 
 	if (! user) {
 		user = as->cluster->user;
@@ -804,6 +825,10 @@ aerospike_change_password(
 	)
 {
 	as_error_reset(err);
+
+	if (as_admin_check_fips(as, err) != AEROSPIKE_OK) {
+		return err->code;
+	}
 
 	if (! user) {
 		user = as->cluster->user;

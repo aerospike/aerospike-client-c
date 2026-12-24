@@ -21,7 +21,7 @@
     <file src="aerospike-client-c-libuv.targets" target="build\native" />
     <file src="..\modules\common\src\include\aerospike\*.h" exclude="**\ssl_util.h" target="build\native\include\aerospike" />
     <file src="..\modules\common\src\include\citrusleaf\*.h" exclude="**\cf_crypto.h;**\cf_digest.h" target="build\native\include\citrusleaf" />
-    <file src="..\src\include\aerospike\*.h" exclude="**\as_tls.h" target="build\native\include\aerospike" />    
+    <file src="..\src\include\aerospike\*.h" exclude="**\as_tls.h;**\as_admin_internal.h" target="build\native\include\aerospike" />    
     
     <file src="x64\Debug libuv\aerospike.lib" target="build\native\lib\x64\Debug" />
     <file src="x64\Debug libuv\aerospike.dll" target="build\native\lib\x64\Debug" />

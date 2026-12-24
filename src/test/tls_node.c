@@ -406,6 +406,11 @@ static bool
 tnode_serve_admin(tnode_conn* c, SSL* ssl, const uint8_t* body, size_t len)
 {
 	bool login = len >= 16 && body[2] == 20;
+
+	pthread_mutex_lock(&c->n->lock);
+	fake_logins_add(&c->n->login_fields, body, len);
+	pthread_mutex_unlock(&c->n->lock);
+
 	uint8_t reply[64];
 	memset(reply, 0, sizeof(reply));
 	size_t reply_len = 24;
@@ -798,6 +803,14 @@ uint32_t
 tnode_count(tnode* n, tnode_counter c)
 {
 	return as_load_uint32(&n->counters[c]);
+}
+
+void
+tnode_get_logins(tnode* n, fake_logins* out)
+{
+	pthread_mutex_lock(&n->lock);
+	*out = n->login_fields;
+	pthread_mutex_unlock(&n->lock);
 }
 
 bool

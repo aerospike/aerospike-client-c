@@ -1882,9 +1882,17 @@ as_cluster_create(aerospike* as, as_error* err)
 		return err->code;
 	}
 
+	bool fips = as_fips_mode();
+
 	if (config->auth_mode == AS_AUTH_PKI && *(config->password)) {
 		return as_error_set_message(err, AEROSPIKE_FORBIDDEN_PASSWORD,
 			"Password authentication is disabled for PKI-only users. Please authenticate using your certificate.");
+	}
+
+	if (fips && config->auth_mode == AS_AUTH_INTERNAL && *(config->user)) {
+		return as_error_set_message(err, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED,
+			"INTERNAL authentication (AS_AUTH_INTERNAL) is not allowed in FIPS 140-3 mode: it "
+			"requires bcrypt, which is not FIPS-approved. Use AS_AUTH_PKI or AS_AUTH_EXTERNAL.");
 	}
 
 	if (config->translation.on_miss != AS_TRANSLATION_PASS_THROUGH &&
@@ -1904,7 +1912,8 @@ as_cluster_create(aerospike* as, as_error* err)
 
 	char* pass_hash = NULL;
 
-	if (config->auth_mode != AS_AUTH_PKI && *(config->user)) {
+	// FIPS mode never hashes: INTERNAL is refused above, and EXTERNAL logins send no CREDENTIAL.
+	if (! fips && config->auth_mode != AS_AUTH_PKI && *(config->user)) {
 		pass_hash = cf_malloc(AS_PASSWORD_HASH_SIZE);
 
 		if (! as_password_get_constant_hash(config->password, pass_hash)) {
@@ -1930,6 +1939,7 @@ as_cluster_create(aerospike* as, as_error* err)
 	as_cluster* cluster = cf_malloc(sizeof(as_cluster));
 	memset(cluster, 0, sizeof(as_cluster));
 	cluster->auth_mode = config->auth_mode;
+	cluster->fips = fips;
 
 	if (config->auth_mode == AS_AUTH_PKI) {
 		cluster->auth_enabled = true;

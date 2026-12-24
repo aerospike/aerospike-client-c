@@ -34,6 +34,14 @@ void as_tls_check_init(void);
  */
 void as_tls_manage_sigpipe(void);
 
+/**
+ * @private
+ * Return true when OpenSSL requires FIPS mode, even if no FIPS provider is loaded. In that case,
+ * also log a warning once per process. For internal use only: AS_EXTERN lets the client's tests
+ * call it from the Windows DLL.
+ */
+AS_EXTERN bool as_fips_mode(void);
+
 void as_tls_cleanup(void);
 
 AS_EXTERN void as_tls_thread_cleanup(void);

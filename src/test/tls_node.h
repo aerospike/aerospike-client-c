@@ -110,6 +110,9 @@ struct tnode_s {
 	int version;
 	uint32_t counters[TNODE_COUNTER_MAX];
 
+	// Decoded admin LOGINs.
+	fake_logins login_fields;
+
 	// Connection fds still served, -1 for a free slot, and the number of serving threads.
 	int conns[TNODE_MAX_CONNS];
 	uint32_t active;
@@ -146,6 +149,10 @@ tnode_set_auth(tnode* n, bool auth);
 
 uint32_t
 tnode_count(tnode* n, tnode_counter c);
+
+// Copy the LOGINs n received.
+void
+tnode_get_logins(tnode* n, fake_logins* out);
 
 // Wait until the counter reaches target. Returns false after timeout_ms.
 bool

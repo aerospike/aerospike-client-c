@@ -312,6 +312,12 @@ jobs:
           }
           EOF
 
+      # FIPS module: openssl-fips-provider-3.0.7-11.el9_8, which NIST CMVP certificate 5573
+      # validates (active, sunset 2029-10-28). The image is pinned to the ubi9/ubi-minimal
+      # 9.9-1798010985 build that ships it, and the run checks the provider as the certificate's
+      # security policy says to (section 11.2). Forcing FIPS with OPENSSL_FORCE_FIPS_MODE is enough
+      # to test the client, but it isn't the certified setup, which is a whole RHEL 9 system in
+      # FIPS mode.
       - name: Build and run the FIPS suite
         env:
           NETWORK: ${{ steps.setup-aerospike.outputs.network-name }}
@@ -327,7 +333,7 @@ jobs:
             -w /workspace \
             -e LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64 \
             -e JUNIT_XML=/workspace/test-results/fips-rhel-9-amd64-libev.xml \
-            registry.access.redhat.com/ubi9/ubi-minimal \
+            registry.access.redhat.com/ubi9/ubi-minimal@sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d \
             bash -euo pipefail -c '
               bash .github/script/install_deps.bash rhel-9 libev false false
               make -j"$(nproc)" EVENT_LIB=libev test-build
@@ -345,6 +351,16 @@ jobs:
               echo x | openssl sha256 >/dev/null
               if echo x | openssl md5 >/dev/null 2>&1; then
                 echo "OpenSSL is not enforcing FIPS: MD5 still works." >&2
+                exit 1
+              fi
+
+              # The FIPS provider must be the validated module, listed as the security policy shows.
+              openssl list -providers | grep -A3 -x "  fips" > /tmp/fips_provider || true
+              cat /tmp/fips_provider
+              if ! grep -qx "    name: Red Hat Enterprise Linux 9 - OpenSSL FIPS Provider" /tmp/fips_provider ||
+                ! grep -qx "    version: 3.0.7-cda111b5812c30d4" /tmp/fips_provider ||
+                ! grep -qx "    status: active" /tmp/fips_provider; then
+                echo "OpenSSL is not using the FIPS module CMVP certificate 5573 validates." >&2
                 exit 1
               fi
 

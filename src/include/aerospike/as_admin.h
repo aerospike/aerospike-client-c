@@ -499,13 +499,6 @@ aerospike_query_roles(
 AS_EXTERN void
 as_roles_destroy(as_role** roles, int roles_size);
 
-/**
- * @private
- * bcrypt("nopassword") with the client's static salt. Server 8.1+ reads it as a user that can't
- * log in with a password. A constant, so that creating a PKI user runs no bcrypt.
- */
-#define AS_NO_PASSWORD_HASH "$2a$10$7EqJtq98hPqEX7fNZaFWoOePA2sZy..tlOF99W2N0g5KZ3dLaw8WO"
-
 struct as_cluster_s;
 struct as_node_info_s;
 struct as_session_s;

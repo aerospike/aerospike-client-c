@@ -25,6 +25,7 @@
 #include <aerospike/aerospike_info.h>
 #include <aerospike/aerospike_key.h>
 #include <aerospike/as_admin.h>
+#include <aerospike/as_admin_internal.h>
 #include <aerospike/as_atomic.h>
 #include <aerospike/as_cluster.h>
 #include <aerospike/as_event.h>

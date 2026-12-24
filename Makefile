@@ -203,6 +203,7 @@ EXCLUDE-HEADERS = $(SOURCE_INCL)/aerospike/as_metrics_internal.h
 EXCLUDE-HEADERS += $(SOURCE_INCL)/aerospike/as_aws_internal.h
 EXCLUDE-HEADERS += $(SOURCE_INCL)/aerospike/as_config_internal.h
 EXCLUDE-HEADERS += $(SOURCE_INCL)/aerospike/as_lookup_internal.h
+EXCLUDE-HEADERS += $(SOURCE_INCL)/aerospike/as_admin_internal.h
 
 AEROSPIKE-HEADERS := $(filter-out $(EXCLUDE-HEADERS), $(wildcard $(SOURCE_INCL)/aerospike/*.h))
 

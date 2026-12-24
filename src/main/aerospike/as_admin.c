@@ -15,6 +15,7 @@
  * the License.
  */
 #include <aerospike/as_admin.h>
+#include <aerospike/as_admin_internal.h>
 #include <aerospike/as_command.h>
 #include <aerospike/as_cluster.h>
 #include <aerospike/as_log_macros.h>

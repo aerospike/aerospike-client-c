@@ -1202,6 +1202,41 @@ TEST(fips_wire_pki, "PKI LOGIN: no fields, in or out of FIPS mode")
 #endif
 }
 
+TEST(fips_wire_external_relogin, "EXTERNAL_INSECURE re-login after a rejected token: no CREDENTIAL")
+{
+#if !defined(DISCOVERY_FAKE_SERVERS)
+	info("skipped: no fake nodes on Windows");
+#else
+	const uint8_t ids[] = {FAKE_LOGIN_USER, FAKE_LOGIN_CLEAR_PASSWORD};
+	const char* values[] = {"fips_user", "fips_pass"};
+	DISCOVERY_SCOPED(fnode, node, fnode_stop);
+	assert_true(fnode_start(&node, "fips_wire"));
+
+	aerospike client;
+	as_error err;
+	bool relogged = false;
+
+	fips_off();
+	bcrypt_reset();
+	as_status status = wire_open(&node, true, &client, &err);
+
+	if (status == AEROSPIKE_OK) {
+		relogged = wire_relogin(&node, &client);
+		fips_close(&client);
+	}
+	fips_leave();
+
+	fake_logins logins;
+	fnode_get_logins(&node, &logins);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_true(relogged);
+	assert_true(logins.count >= 2);
+	assert_true(login_is(&logins, 2, ids, values));
+	assert_bcrypt(0);
+#endif
+}
+
 TEST(fips_wire_external_set_password, "EXTERNAL_INSECURE set_password on itself: no CREDENTIAL")
 {
 #if !defined(DISCOVERY_FAKE_SERVERS)
@@ -1918,6 +1953,7 @@ SUITE(aerospike_fips, "FIPS 140-3 auth, and what each login sends")
 	suite_add(fips_max_length_credentials);
 	suite_add(fips_wire_external_tls);
 	suite_add(fips_wire_pki);
+	suite_add(fips_wire_external_relogin);
 	suite_add(fips_wire_external_set_password);
 	suite_add(fips_pki_connects);
 	suite_add(fips_pki_outside_fips);

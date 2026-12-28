@@ -16,7 +16,8 @@
  */
 
 // FIPS 140-3 auth: no bcrypt in FIPS mode, INTERNAL refused. Also what each login sends:
-// EXTERNAL logins send no bcrypt hash, in or out of FIPS mode.
+// EXTERNAL logins send no bcrypt hash, in or out of FIPS mode, and change_password from an
+// EXTERNAL client fails in the client.
 //
 // Each test switches OpenSSL's FIPS state at runtime and restores it before asserting, so a failed
 // assert never leaks FIPS mode into other suites. Tests that need a FIPS provider, a security-off
@@ -32,9 +33,11 @@
 #include <aerospike/as_event.h>
 #include <aerospike/as_log.h>
 #include <aerospike/as_monitor.h>
+#include <aerospike/as_node.h>
 #include <aerospike/as_password.h>
 #include <aerospike/as_record.h>
 #include <aerospike/as_sleep.h>
+#include <aerospike/as_socket.h>
 #include <aerospike/as_tls.h>
 #include <citrusleaf/alloc.h>
 #include <openssl/crypto.h>
@@ -403,6 +406,19 @@ server_security_on(void)
 	return on;
 }
 
+// change_password from an EXTERNAL client, for its own user and for another user. named is true
+// when both errors name EXTERNAL authentication.
+static void
+external_change_password(aerospike* client, as_status* own, as_status* other, bool* named)
+{
+	as_error err;
+	*own = aerospike_change_password(client, &err, NULL, NULL, "fips_pass2");
+	bool own_named = strstr(err.message, "EXTERNAL authentication") != NULL;
+
+	*other = aerospike_change_password(client, &err, NULL, "fips_other", "fips_pass2");
+	*named = own_named && strstr(err.message, "EXTERNAL authentication") != NULL;
+}
+
 //---------------------------------
 // Fake nodes
 //---------------------------------
@@ -420,7 +436,7 @@ typedef struct wire_result_s {
 	fake_logins logins;
 } wire_result;
 
-// A client of one fake node. No tend runs during a test.
+// A client of one fake node. No periodic tend runs during a test.
 static void
 wire_config(as_config* config, as_auth_mode mode, const char* user, const char* password)
 {
@@ -481,6 +497,23 @@ wire_plain(as_auth_mode mode, const char* user, const char* password, wire_resul
 	fnode_get_logins(&node, &r->logins);
 }
 
+// A client of the started TLS 1.3 node n, with n's client certificate when cert is true.
+static void
+wire_tls_config(as_config* config, tnode* n, as_auth_mode mode, const char* user,
+	const char* password, bool cert)
+{
+	wire_config(config, mode, user, password);
+	as_config_tls_add_host(config, "127.0.0.1", "localhost", n->port);
+	config->tls.enable = true;
+	config->tls.cafile = cf_strdup(n->ca_file);
+	config->tls.protocols = cf_strdup("TLSv1.3");
+
+	if (cert) {
+		config->tls.certfile = cf_strdup(n->client_cert);
+		config->tls.keyfile = cf_strdup(n->client_key);
+	}
+}
+
 // Log in to a fake node over TLS 1.3, with the node's client certificate when cert is true.
 static void
 wire_tls(as_auth_mode mode, const char* user, const char* password, bool cert, wire_result* r)
@@ -495,16 +528,7 @@ wire_tls(as_auth_mode mode, const char* user, const char* password, bool cert, w
 	}
 
 	as_config config;
-	wire_config(&config, mode, user, password);
-	as_config_tls_add_host(&config, "127.0.0.1", "localhost", node.port);
-	config.tls.enable = true;
-	config.tls.cafile = cf_strdup(node.ca_file);
-	config.tls.protocols = cf_strdup("TLSv1.3");
-
-	if (cert) {
-		config.tls.certfile = cf_strdup(node.client_cert);
-		config.tls.keyfile = cf_strdup(node.client_key);
-	}
+	wire_tls_config(&config, &node, mode, user, password, cert);
 	wire_connect(&config, r);
 
 	r->accepts = tnode_count(&node, TNODE_ACCEPTS);
@@ -556,6 +580,54 @@ login_is(const fake_logins* logins, uint8_t count, const uint8_t* ids, const cha
 		return false;
 	}
 	return login_fields_are(&logins->first, count, ids, values);
+}
+
+// Connect an EXTERNAL_INSECURE client as fips_user to the started node n. With tokens, n answers
+// LOGIN with a session token and every other admin message with success.
+static as_status
+wire_open(fnode* n, bool tokens, aerospike* client, as_error* err)
+{
+	fnode_set_tokens(n, tokens);
+
+	as_config config;
+	wire_config(&config, AS_AUTH_EXTERNAL_INSECURE, "fips_user", "fips_pass");
+	as_config_add_host(&config, "127.0.0.1", n->port);
+	return fips_connect_config(client, &config, err);
+}
+
+// Make the token mode node n reject the session token. A connection whose token is rejected asks
+// the tend thread to log in again. Return true when it did within 3 seconds.
+static bool
+wire_relogin(fnode* n, aerospike* client)
+{
+	uint32_t logins = fnode_get(n, &n->logins);
+	fnode_set_auth_result(n, AEROSPIKE_EXPIRED_SESSION);
+
+	as_status status = as_node_authenticate_connection(client->cluster, as_socket_deadline(1000));
+	bool relogged = status == AEROSPIKE_EXPIRED_SESSION &&
+		fnode_wait(n, &n->logins, logins + 1, 3000);
+
+	fnode_set_auth_result(n, AEROSPIKE_OK);
+	return relogged;
+}
+
+// Connect to the started node n without tokens, call external_change_password(), and count the
+// admin messages the two calls sent.
+static as_status
+wire_change_password(fnode* n, as_status* own, as_status* other, bool* named, uint32_t* sent)
+{
+	aerospike client;
+	as_error err;
+	as_status status = wire_open(n, false, &client, &err);
+
+	if (status == AEROSPIKE_OK) {
+		// Without tokens, the node counts every admin message it gets as a login.
+		uint32_t before = fnode_get(n, &n->logins);
+		external_change_password(&client, own, other, named);
+		*sent = fnode_get(n, &n->logins) - before;
+		fips_close(&client);
+	}
+	return status;
 }
 
 #endif // DISCOVERY_FAKE_SERVERS
@@ -1130,6 +1202,54 @@ TEST(fips_wire_pki, "PKI LOGIN: no fields, in or out of FIPS mode")
 #endif
 }
 
+TEST(fips_wire_external_set_password, "EXTERNAL_INSECURE set_password on itself: no CREDENTIAL")
+{
+#if !defined(DISCOVERY_FAKE_SERVERS)
+	info("skipped: no fake nodes on Windows");
+#else
+	const uint8_t ids[] = {FAKE_LOGIN_USER, FAKE_LOGIN_CLEAR_PASSWORD};
+	const char* old_values[] = {"fips_user", "fips_pass"};
+	const char* new_values[] = {"fips_user", "fips_pass2"};
+	DISCOVERY_SCOPED(fnode, node, fnode_stop);
+	assert_true(fnode_start(&node, "fips_wire"));
+
+	aerospike client;
+	as_error err;
+	as_status set = AEROSPIKE_ERR_CLIENT;
+	as_status change = AEROSPIKE_OK;
+	bool relogged = false;
+
+	fips_off();
+	bcrypt_reset();
+	as_status status = wire_open(&node, true, &client, &err);
+
+	if (status == AEROSPIKE_OK) {
+		// In token mode the node answers SET_PASSWORD with success, so the client keeps the new
+		// password, and its hash.
+		set = aerospike_set_password(&client, &err, NULL, NULL, "fips_pass2");
+		change = aerospike_change_password(&client, &err, NULL, NULL, "fips_pass3");
+		relogged = wire_relogin(&node, &client);
+		fips_close(&client);
+	}
+	fips_leave();
+
+	fake_logins logins;
+	fnode_get_logins(&node, &logins);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(set, AEROSPIKE_OK);
+	assert_int_eq(change, AEROSPIKE_ERR_PARAM);
+	assert_true(relogged);
+	assert_true(login_fields_are(&logins.first, 2, ids, old_values));
+
+	// The re-login sends the new clear password, and not the hash the client now holds.
+	assert_true(login_fields_are(&logins.last, 2, ids, new_values));
+
+	// One bcrypt: set_password hashes the new password for the server.
+	assert_bcrypt(1);
+#endif
+}
+
 TEST(fips_pki_connects, "PKI connects in FIPS mode with no bcrypt")
 {
 	skip_unless(g_auth_mode == AS_AUTH_PKI, "needs a PKI run");
@@ -1481,6 +1601,122 @@ TEST(fips_change_password_allowed, "outside FIPS mode, an INTERNAL user changes 
 #endif
 }
 
+TEST(fips_external_change_password, "EXTERNAL_INSECURE change_password gets -2, with no bcrypt")
+{
+	skip_unless(! g_security_on, "needs a security-off server");
+
+	aerospike client;
+	as_error err;
+	as_status own = AEROSPIKE_OK;
+	as_status other = AEROSPIKE_OK;
+	bool named = false;
+
+	fips_off();
+	bcrypt_reset();
+	as_status status = fips_connect(&client, AS_AUTH_EXTERNAL_INSECURE, "fips_user", "fips_pass",
+		&err);
+
+	if (status == AEROSPIKE_OK) {
+		external_change_password(&client, &own, &other, &named);
+		fips_close(&client);
+	}
+	fips_leave();
+
+	assert_int_eq(status, user_login_status());
+	assert_bcrypt(0);
+
+	// Community fails the connect, so only Enterprise gets here.
+	if (status == AEROSPIKE_OK) {
+		assert_int_eq(own, AEROSPIKE_ERR_PARAM);
+		assert_int_eq(other, AEROSPIKE_ERR_PARAM);
+		assert_true(named);
+	}
+}
+
+TEST(fips_wire_external_change_password, "EXTERNAL_INSECURE change_password: -2 (53 in FIPS mode)")
+{
+#if !defined(DISCOVERY_FAKE_SERVERS)
+	info("skipped: no fake nodes on Windows");
+#else
+	DISCOVERY_SCOPED(fnode, node, fnode_stop);
+	assert_true(fnode_start(&node, "fips_wire"));
+
+	as_status own = AEROSPIKE_OK;
+	as_status other = AEROSPIKE_OK;
+	bool named = false;
+	uint32_t sent = 0;
+
+	// Outside FIPS mode: -2, nothing sent.
+	fips_off();
+	bcrypt_reset();
+	as_status status = wire_change_password(&node, &own, &other, &named, &sent);
+	fips_leave();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(own, AEROSPIKE_ERR_PARAM);
+	assert_int_eq(other, AEROSPIKE_ERR_PARAM);
+	assert_true(named);
+	assert_int_eq(sent, 0);
+	assert_bcrypt(0);
+
+	// FIPS mode: the FIPS check comes first, so 53, and still nothing sent.
+	if (! fips_enter_any()) {
+		fips_leave();
+		info("skipped: OpenSSL can't enter FIPS mode");
+		return;
+	}
+
+	bcrypt_reset();
+	status = wire_change_password(&node, &own, &other, &named, &sent);
+	fips_leave();
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(own, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_int_eq(other, AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED);
+	assert_int_eq(sent, 0);
+	assert_bcrypt(0);
+#endif
+}
+
+TEST(fips_wire_external_tls_change_password, "EXTERNAL over TLS change_password: -2, no bcrypt")
+{
+#if !defined(DISCOVERY_FAKE_SERVERS)
+	info("skipped: no fake nodes on Windows");
+#else
+	DISCOVERY_SCOPED(tnode, node, tnode_stop);
+
+	aerospike client;
+	as_error err;
+	as_status status = AEROSPIKE_ERR_CLIENT;
+	as_status own = AEROSPIKE_OK;
+	as_status other = AEROSPIKE_OK;
+	bool named = false;
+
+	fips_off();
+	bcrypt_reset();
+	bool started = tnode_start(&node, 0, TLS1_3_VERSION);
+
+	if (started) {
+		as_config config;
+		wire_tls_config(&config, &node, AS_AUTH_EXTERNAL, "fips_user", "fips_pass", false);
+		status = fips_connect_config(&client, &config, &err);
+	}
+
+	if (status == AEROSPIKE_OK) {
+		external_change_password(&client, &own, &other, &named);
+		fips_close(&client);
+	}
+	fips_leave();
+
+	assert_true(started);
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_int_eq(own, AEROSPIKE_ERR_PARAM);
+	assert_int_eq(other, AEROSPIKE_ERR_PARAM);
+	assert_true(named);
+	assert_bcrypt(0);
+#endif
+}
+
 //---------------------------------
 // Check once at connect
 //---------------------------------
@@ -1682,6 +1918,7 @@ SUITE(aerospike_fips, "FIPS 140-3 auth, and what each login sends")
 	suite_add(fips_max_length_credentials);
 	suite_add(fips_wire_external_tls);
 	suite_add(fips_wire_pki);
+	suite_add(fips_wire_external_set_password);
 	suite_add(fips_pki_connects);
 	suite_add(fips_pki_outside_fips);
 	suite_add(fips_pki_password_forbidden);
@@ -1690,6 +1927,9 @@ SUITE(aerospike_fips, "FIPS 140-3 auth, and what each login sends")
 	suite_add(fips_no_password_hash);
 	suite_add(fips_admin_password_calls_allowed);
 	suite_add(fips_change_password_allowed);
+	suite_add(fips_external_change_password);
+	suite_add(fips_wire_external_change_password);
+	suite_add(fips_wire_external_tls_change_password);
 	suite_add(fips_snapshot);
 	suite_add(fips_reconnect);
 	suite_add(fips_two_clusters);

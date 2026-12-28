@@ -824,6 +824,15 @@ aerospike_change_password(
 		return err->code;
 	}
 
+	// The server checks the old password as a bcrypt hash, which EXTERNAL logins don't make.
+	if (as->cluster->auth_mode == AS_AUTH_EXTERNAL ||
+		as->cluster->auth_mode == AS_AUTH_EXTERNAL_INSECURE) {
+		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
+			"aerospike_change_password() is not supported with EXTERNAL authentication "
+			"(AS_AUTH_EXTERNAL or AS_AUTH_EXTERNAL_INSECURE). To set an internal user's password, "
+			"use aerospike_set_password().");
+	}
+
 	if (! user) {
 		user = as->cluster->user;
 	}

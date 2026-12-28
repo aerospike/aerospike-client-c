@@ -49,11 +49,13 @@ typedef struct fake_login_s {
 	bool valid;
 } fake_login;
 
-// The LOGINs a fake node received: how many, the first one, and how many differed from it.
+// The LOGINs a fake node received: how many, the first and the last one, and how many differed
+// from the first.
 typedef struct fake_logins_s {
 	uint32_t count;
 	uint32_t diffs;
 	fake_login first;
+	fake_login last;
 } fake_logins;
 
 // Record an admin message body (the 16 byte admin header and its fields) if it is a LOGIN. The

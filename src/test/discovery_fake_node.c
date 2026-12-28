@@ -387,6 +387,7 @@ fake_logins_add(fake_logins* logins, const uint8_t* body, size_t len)
 	else if (memcmp(&login, &logins->first, sizeof(login)) != 0) {
 		logins->diffs++;
 	}
+	logins->last = login;
 }
 
 void

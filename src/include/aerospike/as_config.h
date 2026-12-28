@@ -131,7 +131,8 @@ typedef enum as_auth_mode_e {
 	 * authentication is configured on server. If TLS defined, send clear password on node
 	 * login via TLS. Return error if TLS is not defined.
 	 *
-	 * In FIPS 140-3 mode, node login sends only the user and the clear password.
+	 * Node login sends only the user and the clear password, in or out of FIPS 140-3 mode, so
+	 * connecting runs no bcrypt. aerospike_change_password() is not supported.
 	 */
 	AS_AUTH_EXTERNAL,
 
@@ -141,13 +142,16 @@ typedef enum as_auth_mode_e {
 	 * not TLS is defined. This mode should only be used for testing purposes because it is
 	 * not secure authentication.
 	 *
-	 * In FIPS 140-3 mode, node login sends only the user and the clear password.
+	 * Node login sends only the user and the clear password, in or out of FIPS 140-3 mode, so
+	 * connecting runs no bcrypt. aerospike_change_password() is not supported.
 	 */
 	AS_AUTH_EXTERNAL_INSECURE,
 
 	/**
 	 * Authentication and authorization based on a certificate.  No user name or
 	 * password needs to be configured.  Requires TLS and a client certificate.
+	 *
+	 * Node login sends no credentials, so connecting runs no bcrypt.
 	 */
 	AS_AUTH_PKI
 } as_auth_mode;
@@ -1503,7 +1507,8 @@ as_config_clear_hosts(as_config* config);
 
 /**
  * User authentication for servers with restricted access.  The password will be stored by the
- * client and sent to server in hashed format.
+ * client. INTERNAL login sends a bcrypt hash of it, and EXTERNAL or EXTERNAL_INSECURE login
+ * sends it in clear.
  *
  * Returns false if user or password is null/empty, or if user/password exceed the storage limits
  * (AS_USER_SIZE/AS_PASSWORD_SIZE). On a false return, config->user and config->password are left

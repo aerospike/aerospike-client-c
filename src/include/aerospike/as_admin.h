@@ -315,7 +315,8 @@ aerospike_set_password(
  * sending to server.
  *
  * Returns AEROSPIKE_SECURITY_SCHEME_NOT_SUPPORTED in FIPS 140-3 mode, because bcrypt is not
- * FIPS-approved.
+ * FIPS-approved. Otherwise returns AEROSPIKE_ERR_PARAM with EXTERNAL or EXTERNAL_INSECURE
+ * authentication. Use aerospike_set_password() to set an internal user's password.
  * @see @ref as_config::as_auth_mode "as_auth_mode" for when the client is in FIPS 140-3 mode.
  * @ingroup admin_operations
  */

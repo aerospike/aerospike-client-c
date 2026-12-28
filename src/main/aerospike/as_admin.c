@@ -476,16 +476,10 @@ as_cluster_login(
 	else if (cluster->auth_mode == AS_AUTH_PKI) {
 		p = as_admin_write_header(p, LOGIN, 0);
 	}
-	else if (cluster->fips) {
-		// EXTERNAL in FIPS mode: no bcrypt CREDENTIAL. The server checks only the clear password.
+	else {
+		// EXTERNAL: only the user and the clear password, no bcrypt CREDENTIAL.
 		p = as_admin_write_header(p, LOGIN, 2);
 		p = as_admin_write_field_string(p, USER, cluster->user);
-		p = as_admin_write_field_string(p, CLEAR_PASSWORD, cluster->password);
-	}
-	else {
-		p = as_admin_write_header(p, LOGIN, 3);
-		p = as_admin_write_field_string(p, USER, cluster->user);
-		p = as_admin_write_field_string(p, CREDENTIAL, cluster->password_hash);
 		p = as_admin_write_field_string(p, CLEAR_PASSWORD, cluster->password);
 	}
 

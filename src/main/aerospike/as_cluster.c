@@ -1912,8 +1912,9 @@ as_cluster_create(aerospike* as, as_error* err)
 
 	char* pass_hash = NULL;
 
-	// FIPS mode never hashes: INTERNAL is refused above, and EXTERNAL logins send no CREDENTIAL.
-	if (! fips && config->auth_mode != AS_AUTH_PKI && *(config->user)) {
+	// Only INTERNAL logins send a bcrypt CREDENTIAL.
+	// In FIPS mode, INTERNAL with a user is refused above.
+	if (config->auth_mode == AS_AUTH_INTERNAL && *(config->user)) {
 		pass_hash = cf_malloc(AS_PASSWORD_HASH_SIZE);
 
 		if (! as_password_get_constant_hash(config->password, pass_hash)) {

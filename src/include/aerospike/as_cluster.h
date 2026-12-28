@@ -711,6 +711,12 @@ typedef struct as_cluster_s {
 	 */
 	as_vector* valid_addresses;
 
+	/**
+	 * @private
+	 * List of preferred node IDs in the cluster.
+	 */
+	as_vector* preferred_nodes;
+
 } as_cluster;
 
 struct aerospike_s;
@@ -742,6 +748,18 @@ as_cluster_is_connected(as_cluster* cluster);
  */
 void
 as_cluster_get_node_names(as_cluster* cluster, int* n_nodes, char** node_names);
+
+/**
+ * Check whether the cluster has any configured preferred nodes.
+ */
+bool
+as_cluster_has_preferred_node(as_cluster* cluster);
+
+/**
+ * Check whether the given node ID is configured as preferred.
+ */
+bool
+as_cluster_is_preferred_node(as_cluster* cluster, const char *node_id);
 
 /**
  * Reserve reference counted access to cluster nodes.

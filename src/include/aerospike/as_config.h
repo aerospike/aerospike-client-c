@@ -1020,6 +1020,12 @@ typedef struct as_config_s {
 	 * Default: 30
 	 */
 	uint32_t shm_takeover_threshold_sec;
+
+	/**
+	 * @private
+	 * List of preferred node IDs for replica selection.
+	 */
+	as_vector* preferred_nodes;
 } as_config;
 
 //---------------------------------
@@ -1437,6 +1443,17 @@ as_config_select_seed_provider(as_config* config, const char* name, const as_map
 AS_EXTERN as_status
 as_config_select_address_translator(as_config* config, const char* name,
 	const as_map* options, as_error* err);
+
+/**
+ * Add a node ID to the list of preferred nodes.
+ *
+ * Preferred nodes are prioritized during replica selection.
+ * If no preferred replica is available, the configured replica policy is used.
+ *
+ * @relates as_config
+ */
+AS_EXTERN void
+as_config_add_preferred_node(as_config* config, const char* node_id);
 
 /**
  * Add seed host(s) from a string with format: hostname1[:tlsname1][:port1],...

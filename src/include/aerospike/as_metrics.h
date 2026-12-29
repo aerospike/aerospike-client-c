@@ -1001,24 +1001,28 @@ as_metrics_counters_reset(struct as_cluster_s* cluster);
 /**
  * @private
  * Install exporters, keep deprecated listeners, and start the metrics thread.
- * Running metrics are disabled first. See as_metrics_runtime_disable() for final_export.
+ * Running metrics are disabled first. See as_metrics_runtime_disable() for
+ * final_client_owned_export.
  * Called with cluster->metrics_lock held.
  */
 AS_EXTERN as_status
 as_metrics_runtime_enable(
-	as_error* err, struct as_cluster_s* cluster, const as_metrics_policy* policy, bool final_export
+	as_error* err, struct as_cluster_s* cluster, const as_metrics_policy* policy,
+	bool final_client_owned_export
 	);
 
 /**
  * @private
- * Stop the metrics thread and release the exporters. When final_export is true, first
- * write a final snapshot to the client-owned file exporter. Exporters the application
- * added are not called. A dynamic configuration change passes false, because it is
+ * Stop the metrics thread and release the exporters. When final_client_owned_export is
+ * true, first write a final snapshot to the client-owned file exporter. Exporters the
+ * application added are not called. A dynamic configuration change passes false, because it is
  * applied on the tend thread, where no export may run.
  * Called with cluster->metrics_lock held. May drop and reacquire that lock to join the thread.
  */
 AS_EXTERN as_status
-as_metrics_runtime_disable(as_error* err, struct as_cluster_s* cluster, bool final_export);
+as_metrics_runtime_disable(
+	as_error* err, struct as_cluster_s* cluster, bool final_client_owned_export
+	);
 
 /**
  * @private

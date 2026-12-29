@@ -1085,7 +1085,8 @@ as_partition_shm_get_node(
  */
 as_status
 as_cluster_enable_metrics(
-	as_error* err, as_cluster* cluster, const as_metrics_policy* policy, bool final_export
+	as_error* err, as_cluster* cluster, const as_metrics_policy* policy,
+	bool final_client_owned_export
 	);
 
 /**
@@ -1093,7 +1094,9 @@ as_cluster_enable_metrics(
  * Disable the collection of metrics. See as_metrics_runtime_disable().
  */
 as_status
-as_cluster_disable_metrics(as_error* err, as_cluster* cluster, bool final_export);
+as_cluster_disable_metrics(
+	as_error* err, as_cluster* cluster, bool final_client_owned_export
+	);
 
 /**
  * @private

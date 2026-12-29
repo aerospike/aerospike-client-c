@@ -1030,7 +1030,7 @@ as_metrics_runtime_disable(as_error* err, struct as_cluster_s* cluster, bool fin
  * Called with cluster->metrics_lock held.
  */
 void
-as_metrics_config_policy(struct aerospike_s* as, as_metrics_policy* policy);
+as_metrics_app_policy_merge(struct aerospike_s* as, as_metrics_policy* policy);
 
 /**
  * @private

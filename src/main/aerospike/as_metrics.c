@@ -220,7 +220,7 @@ as_metrics_app_policy_clear(as_cluster* cluster)
 }
 
 void
-as_metrics_config_policy(aerospike* as, as_metrics_policy* policy)
+as_metrics_app_policy_merge(aerospike* as, as_metrics_policy* policy)
 {
 	const as_metrics_policy* app_policy = as->cluster->metrics_app_policy;
 

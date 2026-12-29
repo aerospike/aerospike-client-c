@@ -4026,7 +4026,7 @@ TEST(metrics_pool_refusal_once, "a full connection pool counts one namespace err
 	as_metrics_policy_destroy(&policy);
 
 	uint64_t before = 0;
-	bool before_ok = metrics_read_test_failures(client, &before);
+	bool before_snapshot_ok = metrics_read_test_failures(client, &before);
 
 	as_policy_scan scan_policy;
 	as_policy_scan_init(&scan_policy);
@@ -4045,7 +4045,7 @@ TEST(metrics_pool_refusal_once, "a full connection pool counts one namespace err
 	as_scan_destroy(&scan);
 
 	uint64_t after = 0;
-	bool after_ok = metrics_read_test_failures(client, &after);
+	bool after_snapshot_ok = metrics_read_test_failures(client, &after);
 	aerospike_close(client, &err);
 	aerospike_destroy(client);
 
@@ -4053,7 +4053,7 @@ TEST(metrics_pool_refusal_once, "a full connection pool counts one namespace err
 	assert_int_eq(scan_status, AEROSPIKE_OK);
 	assert_true(refusal.get_done);
 	assert_int_eq(refusal.get_status, AEROSPIKE_ERR_NO_MORE_CONNECTIONS);
-	assert_true(before_ok && after_ok);
+	assert_true(before_snapshot_ok && after_snapshot_ok);
 	assert_int_eq(after - before, 1);
 }
 
@@ -4095,7 +4095,7 @@ TEST(metrics_async_pool_refusal_once, "an async call refused by a full connectio
 	as_metrics_policy_destroy(&policy);
 
 	uint64_t before = 0;
-	bool before_ok = metrics_read_test_failures(client, &before);
+	bool before_snapshot_ok = metrics_read_test_failures(client, &before);
 
 	as_policy_read read_policy;
 	as_policy_read_init(&read_policy);
@@ -4121,14 +4121,14 @@ TEST(metrics_async_pool_refusal_once, "an async call refused by a full connectio
 	as_key_destroy(&key);
 
 	uint64_t after = 0;
-	bool after_ok = metrics_read_test_failures(client, &after);
+	bool after_snapshot_ok = metrics_read_test_failures(client, &after);
 	aerospike_close(client, &err);
 	aerospike_destroy(client);
 
 	assert_int_eq(enable_status, AEROSPIKE_OK);
 	assert_int_eq(get_status, AEROSPIKE_OK);
 	assert_int_eq(result.status, AEROSPIKE_ERR_NO_MORE_CONNECTIONS);
-	assert_true(before_ok && after_ok);
+	assert_true(before_snapshot_ok && after_snapshot_ok);
 	assert_int_eq(after - before, 1);
 }
 

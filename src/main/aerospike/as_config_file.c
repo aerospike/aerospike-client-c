@@ -5524,7 +5524,7 @@ as_cluster_update_metrics(
 	if (trg->enable) {
 		// What this change enables, with the application's exporters, listeners and labels.
 		as_metrics_policy policy;
-		as_metrics_config_policy(cluster->as, &policy);
+		as_metrics_app_policy_merge(cluster->as, &policy);
 
 		// Restart the metrics thread when an export setting changed. Latency
 		// bucket layout is stored on the cluster, so compare that separately.

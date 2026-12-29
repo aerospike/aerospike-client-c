@@ -641,10 +641,7 @@ typedef struct as_metrics_policy_s {
 	 *   dynamic configuration owns the metrics state, so report_dir is empty and no file
 	 *   exporter is installed. A policy passed to aerospike_enable_metrics() keeps its report_dir.
 	 * - No metrics.exporter key: installs the file exporter when report_dir is not
-	 *   empty. When exporters were added, they are called too, and the default
-	 *   report_dir installs no file exporter unless it was set with
-	 *   as_metrics_policy_set_report_dir() or metrics.report_dir. An added file
-	 *   exporter replaces the installed one.
+	 *   empty and no exporters were added. Added exporters are called instead.
 	 *
 	 * Collection can still run with no exporter.
 	 * See as_metrics_file_exporter_create().
@@ -739,7 +736,8 @@ typedef struct as_metrics_policy_s {
 	 * - metrics.enabled leaves this flag as set.
 	 * - When dynamic configuration does not enable metrics, aerospike_enable_metrics()
 	 *   turns it on if the built-in learn-metrics file exporter or deprecated
-	 *   listeners are used, and otherwise leaves it as set.
+	 *   listeners are used, and leaves it as set for added exporters or an empty
+	 *   report_dir.
 	 *
 	 * Default: false
 	 */
@@ -788,13 +786,6 @@ typedef struct as_metrics_policy_s {
 	uint8_t metrics_exporter;
 
 	/**
-	 * @private
-	 * Was report_dir set with as_metrics_policy_set_report_dir(). It tells a default
-	 * report_dir from the same path set by the application. See report_dir.
-	 */
-	bool report_dir_set;
-
-	/**
 	 * Exporters appended with as_metrics_policy_add_exporter(). The application
 	 * owns these exporters. aerospike_enable_metrics() keeps them registered until
 	 * aerospike_disable_metrics() or aerospike_close(), so a dynamic configuration
@@ -802,7 +793,7 @@ typedef struct as_metrics_policy_s {
 	 *
 	 * They are called when dynamic configuration metrics.exporter is custom, and
 	 * when that key is not set. file uses the built-in writer instead. none does
-	 * not call them. See report_dir for when the built-in writer runs beside them.
+	 * not call them.
 	 *
 	 * Default: NULL
 	 */
@@ -879,7 +870,6 @@ static inline void
 as_metrics_policy_set_report_dir(as_metrics_policy* policy, const char* report_dir)
 {
 	as_strncpy(policy->report_dir, report_dir, sizeof(policy->report_dir));
-	policy->report_dir_set = true;
 }
 
 /**

@@ -36,6 +36,11 @@ typedef enum as_metrics_builtin_exporter_e {
 } as_metrics_builtin_exporter;
 
 /**
+ * Default as_metrics_policy.report_dir.
+ */
+#define AS_METRICS_REPORT_DIR_DEFAULT "."
+
+/**
  * Synchronous commands the Node.js client calls. These do not increment
  * feature.api. The public functions still increment blocking. Node calls the
  * internal function and then as_metrics_add_api_deferred().

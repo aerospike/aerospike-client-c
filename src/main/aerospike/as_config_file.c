@@ -5409,7 +5409,7 @@ as_cluster_update_policies(as_policies* orig, as_policies* src, as_policies* trg
 static as_status
 as_cluster_update_metrics(
 	as_cluster* cluster, as_error* err, as_metrics_policy* orig, as_metrics_policy* src,
-	as_metrics_policy* trg, uint8_t* bitmap, bool prev_exporter_set, bool prev_report_dir_set
+	as_metrics_policy* trg, uint8_t* bitmap, bool prev_exporter_set
 	)
 {
 	pthread_mutex_lock(&cluster->metrics_lock);
@@ -5425,17 +5425,15 @@ as_cluster_update_metrics(
 	as_strncpy(prev_export_interval, trg->export_interval, sizeof(prev_export_interval));
 
 	// metrics_exporter is "file" when the key is absent and when the key is "file".
-	// An absent key also calls added exporters. An explicit "file" does not. Compare
-	// whether the key is set as well as the mode. Restart when the key appears or
-	// disappears, or when it stays set and the mode changes. metrics.report_dir also
-	// restarts when it appears or disappears, because setting the default directory
-	// installs the file writer beside added exporters.
+	// An absent key calls added exporters, or the file writer when none were
+	// added. An explicit "file" does not call added exporters. Compare whether
+	// the key is set as well as the mode. Restart when the key appears or
+	// disappears, or when it stays set and the mode changes.
 	uint8_t prev_exporter = trg->metrics_exporter;
 	bool next_exporter_set = as_field_is_set(bitmap, AS_METRICS_EXPORTER);
 	trg->metrics_exporter = next_exporter_set ? src->metrics_exporter : orig->metrics_exporter;
 
 	bool exporter_changed = prev_exporter_set != next_exporter_set ||
-		prev_report_dir_set != as_field_is_set(bitmap, AS_METRICS_REPORT_DIR) ||
 		(next_exporter_set && prev_exporter != trg->metrics_exporter);
 
 	trg->enable = as_field_is_set(bitmap, AS_METRICS_ENABLE)?
@@ -5692,13 +5690,11 @@ as_cluster_update(
 	as_cluster_update_policies(&orig->policies, &src->policies, &config->policies, bitmap);
 
 	// Install the new bitmap before metrics restart, which reads it, and pass whether the
-	// previous one set metrics.exporter and metrics.report_dir.
+	// previous one set metrics.exporter.
 	bool prev_exporter_set = as_field_is_set(as->config_bitmap, AS_METRICS_EXPORTER);
-	bool prev_report_dir_set = as_field_is_set(as->config_bitmap, AS_METRICS_REPORT_DIR);
 	memcpy(as->config_bitmap, bitmap, AS_CONFIG_BITMAP_SIZE);
 	return as_cluster_update_metrics(cluster, err, &orig->policies.metrics,
-		&src->policies.metrics, &config->policies.metrics, bitmap, prev_exporter_set,
-		prev_report_dir_set);
+		&src->policies.metrics, &config->policies.metrics, bitmap, prev_exporter_set);
 }
 
 static as_status

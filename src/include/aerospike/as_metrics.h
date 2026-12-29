@@ -654,7 +654,8 @@ typedef struct as_metrics_policy_s {
 	 * - metrics.exporter none or custom: does not install the file exporter.
 	 * - metrics.enabled set, with neither metrics.report_dir nor metrics.exporter file:
 	 *   the file owns the metrics state, so report_dir is empty and no file exporter
-	 *   is installed. A policy passed to aerospike_enable_metrics() keeps its report_dir.
+	 *   is installed. A policy passed to aerospike_enable_metrics() before the file had
+	 *   a metrics section keeps its report_dir.
 	 * - No metrics.exporter key: installs the file exporter when report_dir is not
 	 *   empty. When exporters were added, they are called too, and the default
 	 *   report_dir installs no file exporter unless it was set with
@@ -752,7 +753,7 @@ typedef struct as_metrics_policy_s {
 	 * flag. Otherwise:
 	 * - The legacy metrics.enable key turns it on.
 	 * - metrics.enabled leaves this flag as set.
-	 * - When dynamic configuration does not enable metrics, aerospike_enable_metrics()
+	 * - When dynamic configuration has no metrics section, aerospike_enable_metrics()
 	 *   turns it on if the built-in learn-metrics file exporter or deprecated
 	 *   listeners are used, and otherwise leaves it as set.
 	 *
@@ -796,8 +797,8 @@ typedef struct as_metrics_policy_s {
 
 	/**
 	 * @private
-	 * Should metrics be started as part of dynamic configuration. If aerospike_enable_metrics()
-	 * is called, metrics will automaticallly be enabled and this field is ignored.
+	 * Should metrics be started at connect. A dynamic configuration file with a metrics
+	 * section replaces this value. See aerospike_enable_metrics().
 	 * For internal use only.
 	 */
 	bool enable;
@@ -820,7 +821,9 @@ typedef struct as_metrics_policy_s {
 	 * Exporters appended with as_metrics_policy_add_exporter(). The application
 	 * owns these exporters. aerospike_enable_metrics() keeps them registered until
 	 * aerospike_disable_metrics() or aerospike_close(), so a dynamic configuration
-	 * restart keeps calling them. Destroy them only after that.
+	 * restart keeps calling them. Destroy them only after that. When dynamic
+	 * configuration has a metrics section, aerospike_disable_metrics() is ignored, so
+	 * destroy them only after aerospike_close().
 	 *
 	 * They join the exporters registered with aerospike_add_metrics_exporter(), and
 	 * are called when dynamic configuration metrics.exporter is custom, and when
@@ -1093,6 +1096,13 @@ as_metrics_departed_move_to_prior(struct as_cluster_s* cluster, struct as_node_s
  * Operational metrics are on with the learn-metrics file exporter or deprecated
  * listeners, and otherwise follow the policy. See as_metrics_policy.operational_enabled.
  * Usage metrics stay off unless the policy enables them.
+ *
+ * A dynamic configuration file with a metrics section owns the metrics enable state, and
+ * metrics.enabled defaults to false there. While such a file is in use, this function
+ * and aerospike_disable_metrics() log a warning, change nothing and return AEROSPIKE_OK.
+ * The policy is not used either, so register exporters with
+ * aerospike_add_metrics_exporter(). A file without a metrics section does not affect
+ * metrics.
  */
 AS_EXTERN as_status
 aerospike_enable_metrics(struct aerospike_s* as, as_error* err, const as_metrics_policy* policy);
@@ -1111,7 +1121,8 @@ aerospike_get_metrics_snapshot(struct aerospike_s* as, as_error* err, as_metrics
  * Stops collection and periodic export. Exporters added with
  * as_metrics_policy_add_exporter() or aerospike_add_metrics_exporter() are not called
  * again until metrics are enabled again. The file exporter that enable installed from
- * report_dir writes a final cluster line and closes its file.
+ * report_dir writes a final cluster line and closes its file. Ignored when dynamic
+ * configuration has a metrics section. See aerospike_enable_metrics().
  */
 AS_EXTERN as_status
 aerospike_disable_metrics(struct aerospike_s* as, as_error* err);

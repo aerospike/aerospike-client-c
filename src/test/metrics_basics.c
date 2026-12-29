@@ -3082,7 +3082,7 @@ TEST(metrics_dynamic_legacy_enable_turns_operational_on, "legacy metrics.enable 
 	assert_true(operational);
 }
 
-TEST(metrics_dynamic_enabled_keeps_policy_operational, "metrics.enabled keeps the policy value even with the file exporter")
+TEST(metrics_dynamic_enabled_leaves_operational_off, "metrics.enabled alone leaves operational off and ignores the enable policy")
 {
 	bool operational = true;
 	assert_true(metrics_dynamic_enable_operational(
@@ -3094,25 +3094,14 @@ TEST(metrics_dynamic_enabled_keeps_policy_operational, "metrics.enabled keeps th
 	assert_false(operational);
 }
 
-TEST(metrics_dynamic_without_enable_uses_file_exporter, "dynamic config that does not enable metrics leaves the file exporter rule in place")
-{
-	bool operational = false;
-	assert_true(metrics_dynamic_enable_operational(
-		"version: 1.2.0\n"
-		"dynamic:\n"
-		"  metrics:\n"
-		"    export_interval: 30s\n",
-		true, &operational));
-	assert_true(operational);
-}
-
-TEST(metrics_dynamic_operational_key_overrides_file_exporter, "extended.operational.enabled false overrides the file exporter rule")
+TEST(metrics_dynamic_operational_key_overrides_legacy_enable, "extended.operational.enabled false overrides legacy metrics.enable")
 {
 	bool operational = true;
 	assert_true(metrics_dynamic_enable_operational(
 		"version: 1.2.0\n"
 		"dynamic:\n"
 		"  metrics:\n"
+		"    enable: true\n"
 		"    extended:\n"
 		"      operational:\n"
 		"        enabled: false\n",
@@ -4773,7 +4762,7 @@ metrics_wait_for_calls(metrics_test_exporter* exporter, uint32_t calls)
 	return current;
 }
 
-TEST(metrics_dynamic_restart_keeps_exporters, "a dynamic config restart keeps added exporters and starts no file writer")
+TEST(metrics_dynamic_restart_keeps_exporters, "a metrics section added later keeps the application's exporters and starts no file writer")
 {
 	char dir[256];
 	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
@@ -4782,10 +4771,7 @@ TEST(metrics_dynamic_restart_keeps_exporters, "a dynamic config restart keeps ad
 	snprintf(path, sizeof(path), "%s/aerospike-metrics.yml", dir);
 	assert_true(metrics_write_file(path,
 		"version: 1.2.0\n"
-		"dynamic:\n"
-		"  metrics:\n"
-		"    enabled: true\n"
-		"    export_interval: 50ms\n"));
+		"dynamic: {}\n"));
 
 	// The application directory would have received the file before this change.
 	as_config config;
@@ -4799,6 +4785,7 @@ TEST(metrics_dynamic_restart_keeps_exporters, "a dynamic config restart keeps ad
 	metrics_test_exporter* exporter = metrics_exporter_new(false);
 	as_metrics_policy policy;
 	metrics_policy_init_without_default_file_exporter(&policy);
+	strcpy(policy.export_interval, "50ms");
 	as_metrics_policy_add_exporter(&policy, &exporter->base);
 
 	as_error err;
@@ -4806,7 +4793,7 @@ TEST(metrics_dynamic_restart_keeps_exporters, "a dynamic config restart keeps ad
 	as_metrics_policy_destroy(&policy);
 	uint32_t before_restart = metrics_wait_for_calls(exporter, 0);
 
-	// A new export interval restarts metrics.
+	// The file now owns the enable state. Its export interval restarts metrics.
 	bool written = metrics_write_file(path,
 		"version: 1.2.0\n"
 		"dynamic:\n"
@@ -4880,6 +4867,139 @@ TEST(metrics_add_exporter_dynamic_enable, "a client-registered exporter is calle
 	assert_true(written);
 	assert_true(restarted);
 	assert_true(after_restart > at_restart);
+}
+
+// Write a dynamic config file and wait up to 5 seconds for tend to apply it. The
+// tend_interval_ms key, which must differ on each call, marks the applied change.
+static bool
+metrics_apply_config(aerospike* client, const char* path, const char* metrics, uint32_t tend_ms)
+{
+	char body[512];
+	snprintf(body, sizeof(body),
+		"version: 1.2.0\ndynamic:\n  client:\n    tend_interval: %u\n%s", tend_ms, metrics);
+
+	if (!metrics_write_file(path, body)) {
+		return false;
+	}
+
+	for (int i = 0; i < 100; i++) {
+		if (client->cluster->tend_interval == tend_ms) {
+			// The metrics part of the change is applied after the tend interval.
+			as_sleep(100);
+			return true;
+		}
+		as_sleep(50);
+	}
+	return false;
+}
+
+static bool
+metrics_is_enabled(aerospike* client)
+{
+	pthread_mutex_lock(&client->cluster->metrics_lock);
+	bool enabled = client->cluster->metrics_enabled;
+	pthread_mutex_unlock(&client->cluster->metrics_lock);
+	return enabled;
+}
+
+TEST(metrics_dynamic_section_owns_enable, "enable and disable are ignored while dynamic config has a metrics section")
+{
+	char dir[256];
+	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
+
+	char path[512];
+	snprintf(path, sizeof(path), "%s/aerospike-metrics.yml", dir);
+	assert_true(metrics_write_file(path,
+		"version: 1.2.0\n"
+		"dynamic:\n"
+		"  metrics:\n"
+		"    export_interval: 1h\n"));
+
+	// The section does not set enabled, so metrics are off even though the application asks for them.
+	as_config config;
+	as_config_init(&config);
+	config.policies.metrics.enable = true;
+	config.policies.metrics.report_dir[0] = '\0';
+	as_config_provider_set(&config, path, 300);
+	config.tender_interval = 250;
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+	bool on_at_connect = metrics_is_enabled(client);
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.latency_columns = 5;
+
+	as_error err;
+	as_status no_key_status = aerospike_enable_metrics(client, &err, &policy);
+	bool on_without_key = metrics_is_enabled(client);
+
+	bool applied_true = metrics_apply_config(client, path, "  metrics:\n    enabled: true\n", 260);
+	bool on_with_true = metrics_is_enabled(client);
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	uint32_t columns = client->cluster->metrics_latency_columns;
+	as_status disable_status = aerospike_disable_metrics(client, &err);
+	bool on_after_disable = metrics_is_enabled(client);
+
+	bool applied_false = metrics_apply_config(client, path, "  metrics:\n    enabled: false\n", 270);
+	as_status off_status = aerospike_enable_metrics(client, &err, &policy);
+	bool on_with_false = metrics_is_enabled(client);
+
+	as_metrics_policy_destroy(&policy);
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	metrics_remove_dir(dir);
+
+	assert_false(on_at_connect);
+	assert_int_eq(no_key_status, AEROSPIKE_OK);
+	assert_false(on_without_key);
+	assert_true(applied_true);
+	assert_true(on_with_true);
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_int_eq(columns, 7);
+	assert_int_eq(disable_status, AEROSPIKE_OK);
+	assert_true(on_after_disable);
+	assert_true(applied_false);
+	assert_int_eq(off_status, AEROSPIKE_OK);
+	assert_false(on_with_false);
+}
+
+TEST(metrics_dynamic_no_section_keeps_metrics, "a dynamic config change without a metrics section does not affect metrics")
+{
+	char dir[256];
+	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
+
+	char path[512];
+	snprintf(path, sizeof(path), "%s/aerospike-metrics.yml", dir);
+	assert_true(metrics_write_file(path, "version: 1.2.0\ndynamic: {}\n"));
+
+	as_config config;
+	as_config_init(&config);
+	as_config_provider_set(&config, path, 300);
+	config.tender_interval = 250;
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+
+	as_error err;
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	bool applied = metrics_apply_config(client, path, "", 260);
+	bool on_after_change = metrics_is_enabled(client);
+	as_status disable_status = aerospike_disable_metrics(client, &err);
+	bool on_after_disable = metrics_is_enabled(client);
+
+	as_metrics_policy_destroy(&policy);
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	metrics_remove_dir(dir);
+
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_true(applied);
+	assert_true(on_after_change);
+	assert_int_eq(disable_status, AEROSPIKE_OK);
+	assert_false(on_after_disable);
 }
 
 TEST(metrics_dynamic_config_export, "dynamic config sets export interval, exporter, and report file")
@@ -5169,9 +5289,8 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_deprecated_listeners);
 	suite_add(metrics_listener_reads_attempt_latency);
 	suite_add(metrics_dynamic_legacy_enable_turns_operational_on);
-	suite_add(metrics_dynamic_enabled_keeps_policy_operational);
-	suite_add(metrics_dynamic_without_enable_uses_file_exporter);
-	suite_add(metrics_dynamic_operational_key_overrides_file_exporter);
+	suite_add(metrics_dynamic_enabled_leaves_operational_off);
+	suite_add(metrics_dynamic_operational_key_overrides_legacy_enable);
 	suite_add(metrics_usage_api_counters);
 	suite_add(metrics_command_count_is_cumulative);
 	suite_add(metrics_operational_sampler_off);
@@ -5204,6 +5323,8 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_dynamic_config_usage);
 	suite_add(metrics_dynamic_restart_keeps_exporters);
 	suite_add(metrics_add_exporter_dynamic_enable);
+	suite_add(metrics_dynamic_section_owns_enable);
+	suite_add(metrics_dynamic_no_section_keeps_metrics);
 	suite_add(metrics_dynamic_config_legacy_enable);
 	suite_add(metrics_dynamic_config_enabled_leaves_operational);
 }

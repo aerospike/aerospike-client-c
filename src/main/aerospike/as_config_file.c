@@ -4878,6 +4878,7 @@ as_parse_dynamic(as_yaml* yaml)
 			rv = as_parse_policy(yaml, name, as_parse_txn_roll, NULL);
 		}
 		else if (strcmp(name, "metrics") == 0) {
+			as_field_set(yaml->bitmap, AS_METRICS_SECTION);
 			rv = as_parse_policy(yaml, name, as_parse_metrics, as_metrics_maps);
 		}
 		else {
@@ -5095,6 +5096,12 @@ as_config_file_read(
 			// as_metrics_policy.report_dir.
 			metrics->report_dir[0] = '\0';
 		}
+	}
+
+	// metrics.enabled defaults to false in a file with a metrics section, whatever the
+	// application's as_metrics_policy.enable is.
+	if (as_field_is_set(bitmap, AS_METRICS_SECTION) && !as_field_is_set(bitmap, AS_METRICS_ENABLE)) {
+		metrics->enable = false;
 	}
 
 	return AEROSPIKE_OK;
@@ -5438,7 +5445,7 @@ as_cluster_update_metrics(
 		prev_report_dir_set != as_field_is_set(bitmap, AS_METRICS_REPORT_DIR) ||
 		(next_exporter_set && prev_exporter != trg->metrics_exporter);
 
-	trg->enable = as_field_is_set(bitmap, AS_METRICS_ENABLE)?
+	trg->enable = as_field_is_set(bitmap, AS_METRICS_SECTION)?
 		src->enable : orig->enable;
 	trg->latency_columns = as_field_is_set(bitmap, AS_METRICS_LATENCY_COLUMNS)?
 		src->latency_columns : orig->latency_columns;
@@ -5695,7 +5702,14 @@ as_cluster_update(
 	// previous one set metrics.exporter and metrics.report_dir.
 	bool prev_exporter_set = as_field_is_set(as->config_bitmap, AS_METRICS_EXPORTER);
 	bool prev_report_dir_set = as_field_is_set(as->config_bitmap, AS_METRICS_REPORT_DIR);
+	bool prev_section = as_field_is_set(as->config_bitmap, AS_METRICS_SECTION);
 	memcpy(as->config_bitmap, bitmap, AS_CONFIG_BITMAP_SIZE);
+
+	// A file without a metrics section does not affect metrics. Removing the section
+	// restores the application's configuration, as for every other section.
+	if (!prev_section && !as_field_is_set(bitmap, AS_METRICS_SECTION)) {
+		return AEROSPIKE_OK;
+	}
 	return as_cluster_update_metrics(cluster, err, &orig->policies.metrics,
 		&src->policies.metrics, &config->policies.metrics, bitmap, prev_exporter_set,
 		prev_report_dir_set);

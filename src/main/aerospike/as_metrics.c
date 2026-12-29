@@ -263,12 +263,11 @@ aerospike_enable_metrics(aerospike* as, as_error* err, const as_metrics_policy* 
 
 	pthread_mutex_lock(&cluster->metrics_lock);
 
-	if (as->config_bitmap &&
-		as_field_is_set(as->config_bitmap, AS_METRICS_ENABLE) &&
-		!as->config.policies.metrics.enable) {
+	if (as_metrics_config_is_set(as, AS_METRICS_SECTION)) {
 		pthread_mutex_unlock(&cluster->metrics_lock);
-		return as_error_set_message(err, AEROSPIKE_METRICS_CONFLICT,
-			"Metrics can not be enabled by this function when metrics is disabled by dynamic configuration");
+		as_log_warn("aerospike_enable_metrics() is ignored because the dynamic configuration "
+			"file has a metrics section");
+		return as_error_reset(err);
 	}
 
 	const as_metrics_policy* app_policy = policy;
@@ -336,12 +335,11 @@ aerospike_disable_metrics(aerospike* as, as_error* err)
 
 	pthread_mutex_lock(&cluster->metrics_lock);
 
-	if (cluster->metrics_enabled && as->config_bitmap &&
-		as_field_is_set(as->config_bitmap, AS_METRICS_ENABLE) &&
-		as->config.policies.metrics.enable) {
+	if (as_metrics_config_is_set(as, AS_METRICS_SECTION)) {
 		pthread_mutex_unlock(&cluster->metrics_lock);
-		return as_error_set_message(err, AEROSPIKE_METRICS_CONFLICT,
-			"Metrics can not be disabled by this function when metrics is enabled by dynamic configuration");
+		as_log_warn("aerospike_disable_metrics() is ignored because the dynamic configuration "
+			"file has a metrics section");
+		return as_error_reset(err);
 	}
 
 	as_status status = as_cluster_disable_metrics(err, cluster, true);

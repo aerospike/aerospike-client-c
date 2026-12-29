@@ -350,8 +350,8 @@ aerospike_close(aerospike* as, as_error* err)
 	if (cluster) {
 		if (cluster->metrics_enabled) {
 			// Call as_cluster_disable_metrics() instead of aerospike_disable_metrics() to avoid
-			// the unwanted dynamic config enabled denial. On aerospike_close(), the metrics
-			// must be closed.
+			// being ignored when dynamic config has a metrics section. On aerospike_close(), the
+			// metrics must be closed.
 			pthread_mutex_lock(&cluster->metrics_lock);
 			as_status status = as_cluster_disable_metrics(err, cluster, true);
 			pthread_mutex_unlock(&cluster->metrics_lock);

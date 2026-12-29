@@ -3461,21 +3461,21 @@ metrics_put_mixed(as_error* err, const char* other_ns)
 	return AEROSPIKE_OK;
 }
 
-typedef struct metrics_namespace_bytes_s {
+typedef struct metrics_namespace_stats_s {
 	uint64_t bytes_in;
 	uint64_t bytes_out;
 	uint64_t batch_samples;
-} metrics_namespace_bytes;
+} metrics_namespace_stats;
 
 typedef struct metrics_mixed_bytes_s {
-	metrics_namespace_bytes test;
-	metrics_namespace_bytes other;
+	metrics_namespace_stats test;
+	metrics_namespace_stats other;
 	uint32_t nodes_count;
 } metrics_mixed_bytes;
 
 static void
 metrics_add_namespace_bytes(
-	const as_metrics_snapshot* metrics_snapshot, const char* ns, metrics_namespace_bytes* bytes
+	const as_metrics_snapshot* metrics_snapshot, const char* ns, metrics_namespace_stats* bytes
 	)
 {
 	bytes->bytes_in = 0;

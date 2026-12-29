@@ -239,7 +239,7 @@ as_metrics_app_policy_clear(as_cluster* cluster)
 }
 
 void
-as_metrics_config_policy(aerospike* as, as_metrics_policy* policy)
+as_metrics_app_policy_merge(aerospike* as, as_metrics_policy* policy)
 {
 	const as_metrics_policy* app_policy = as->cluster->metrics_app_policy;
 
@@ -316,7 +316,7 @@ aerospike_add_metrics_exporter(aerospike* as, as_error* err, as_metrics_exporter
 	// with the same effective policy, as a dynamic configuration change does.
 	if (cluster->metrics_enabled) {
 		as_metrics_policy policy;
-		as_metrics_config_policy(as, &policy);
+		as_metrics_app_policy_merge(as, &policy);
 		status = as_cluster_enable_metrics(err, cluster, &policy, false);
 	}
 

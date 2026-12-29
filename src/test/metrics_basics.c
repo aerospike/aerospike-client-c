@@ -4766,7 +4766,7 @@ TEST(metrics_dynamic_restart_keeps_exporters, "a metrics section added later kee
 		"version: 1.2.0\n"
 		"dynamic: {}\n"));
 
-	// The application directory would have received the file before this change.
+	// The application directory would have received a metrics log before this change.
 	as_config config;
 	as_config_init(&config);
 	as_metrics_policy_set_report_dir(&config.policies.metrics, dir);
@@ -4786,7 +4786,8 @@ TEST(metrics_dynamic_restart_keeps_exporters, "a metrics section added later kee
 	as_metrics_policy_destroy(&policy);
 	uint32_t before_restart = metrics_wait_for_calls(exporter, 0);
 
-	// The file now owns the enable state. Its export interval restarts metrics.
+	// Dynamic configuration now owns the enable state. Its export
+	// interval restarts metrics.
 	bool written = metrics_write_file(path,
 		"version: 1.2.0\n"
 		"dynamic:\n"

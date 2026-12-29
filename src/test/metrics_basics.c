@@ -3464,7 +3464,7 @@ metrics_put_mixed(as_error* err, const char* other_ns)
 typedef struct metrics_namespace_stats_s {
 	uint64_t bytes_in;
 	uint64_t bytes_out;
-	uint64_t batch_samples;
+	uint64_t batch_latency_samples;
 } metrics_namespace_stats;
 
 typedef struct metrics_mixed_stats_s {
@@ -3480,7 +3480,7 @@ metrics_add_namespace_stats(
 {
 	stats->bytes_in = 0;
 	stats->bytes_out = 0;
-	stats->batch_samples = 0;
+	stats->batch_latency_samples = 0;
 
 	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
 		as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
@@ -3499,7 +3499,7 @@ metrics_add_namespace_stats(
 				&namespace_snapshot->latencies[AS_LATENCY_TYPE_BATCH];
 
 			for (uint8_t k = 0; k < latency_snapshot->bucket_count; k++) {
-				stats->batch_samples += latency_snapshot->buckets[k];
+				stats->batch_latency_samples += latency_snapshot->buckets[k];
 			}
 		}
 	}
@@ -3530,8 +3530,8 @@ metrics_read_mixed_stats(const char* other_ns, metrics_mixed_stats* stats)
 static bool
 metrics_mixed_stats_split(const metrics_mixed_stats* before, const metrics_mixed_stats* after)
 {
-	uint64_t test_samples = after->test.batch_samples - before->test.batch_samples;
-	uint64_t other_samples = after->other.batch_samples - before->other.batch_samples;
+	uint64_t test_samples = after->test.batch_latency_samples - before->test.batch_latency_samples;
+	uint64_t other_samples = after->other.batch_latency_samples - before->other.batch_latency_samples;
 
 	if (after->test.bytes_out <= before->test.bytes_out ||
 		after->test.bytes_in <= before->test.bytes_in ||

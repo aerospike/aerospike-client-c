@@ -5083,14 +5083,16 @@ as_config_file_read(
 	// empty and does not install the file writer.
 	as_metrics_policy* metrics = &config->policies.metrics;
 
-	bool file_selected = as_field_is_set(bitmap, AS_METRICS_EXPORTER) &&
+	// The dynamic configuration file is already parsed into config. A set bitmap field means
+	// that the value came from that file.
+	bool dynamic_file_exporter = as_field_is_set(bitmap, AS_METRICS_EXPORTER) &&
 		metrics->metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE;
 
 	if (!as_field_is_set(bitmap, AS_METRICS_REPORT_DIR)) {
-		if (file_selected && metrics->report_dir[0] == '\0') {
+		if (dynamic_file_exporter && metrics->report_dir[0] == '\0') {
 			as_strncpy(metrics->report_dir, ".", sizeof(metrics->report_dir));
 		}
-		else if (!file_selected && as_field_is_set(bitmap, AS_METRICS_ENABLE)) {
+		else if (!dynamic_file_exporter && as_field_is_set(bitmap, AS_METRICS_ENABLE)) {
 			// Dynamic configuration owns the metrics state and did not ask for a metrics log. See
 			// as_metrics_policy.report_dir.
 			metrics->report_dir[0] = '\0';

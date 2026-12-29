@@ -624,6 +624,13 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
+	 * The last aerospike_enable_metrics() call had no policy. Only the exporters of
+	 * metrics_app_policy still apply, and the client config supplies the rest.
+	 */
+	bool metrics_app_exporters_only;
+
+	/**
+	 * @private
 	 * Exporters added with aerospike_add_metrics_exporter(), as as_metrics_exporter*.
 	 * They stay registered across enable, disable and dynamic configuration changes
 	 * until the cluster is destroyed. The application owns the exporters. Guarded by

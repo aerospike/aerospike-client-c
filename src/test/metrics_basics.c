@@ -4812,6 +4812,129 @@ TEST(metrics_dynamic_restart_keeps_exporters, "a metrics section added later kee
 	assert_int_eq(logs, 0);
 }
 
+// Client whose client config policy exports to exporter every 50ms. path is the dynamic
+// configuration file, or NULL for none.
+static aerospike*
+metrics_connect_config_exporter(metrics_test_exporter* exporter, const char* path)
+{
+	as_config config;
+	as_config_init(&config);
+	as_metrics_policy* policy = &config.policies.metrics;
+	policy->report_dir[0] = '\0';
+	strcpy(policy->export_interval, "50ms");
+	as_metrics_policy_add_exporter(policy, &exporter->base);
+
+	if (path) {
+		as_config_provider_set(&config, path, 250);
+		config.tender_interval = 250;
+	}
+	return metrics_connect_client(&config);
+}
+
+// Enable with a policy that has exporter and its own latency_shift, then enable again
+// without a policy.
+static as_status
+metrics_enable_policy_then_none(aerospike* client, metrics_test_exporter* exporter)
+{
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.latency_shift = 3;
+	as_metrics_policy_add_exporter(&policy, &exporter->base);
+
+	as_error err;
+	as_status status = aerospike_enable_metrics(client, &err, &policy);
+	as_metrics_policy_destroy(&policy);
+
+	if (status != AEROSPIKE_OK) {
+		return status;
+	}
+	return aerospike_enable_metrics(client, &err, NULL);
+}
+
+TEST(metrics_enable_without_policy_keeps_exporters, "enable without a policy keeps an earlier policy's exporters until disable")
+{
+	metrics_test_exporter* config_exporter = metrics_exporter_new(false);
+	metrics_test_exporter* policy_exporter = metrics_exporter_new(false);
+	aerospike* client = metrics_connect_config_exporter(config_exporter, NULL);
+	assert_not_null(client);
+
+	as_status enable_status = metrics_enable_policy_then_none(client, policy_exporter);
+	uint32_t latency_shift = client->cluster->metrics_latency_shift;
+	uint32_t policy_calls = metrics_wait_for_calls(policy_exporter, 0);
+	uint32_t config_calls = metrics_wait_for_calls(config_exporter, 0);
+
+	as_error err;
+	as_status disable_status = aerospike_disable_metrics(client, &err);
+	uint32_t policy_calls_disabled = as_load_uint32(&policy_exporter->calls);
+	uint32_t config_calls_disabled = as_load_uint32(&config_exporter->calls);
+
+	as_status reenable_status = aerospike_enable_metrics(client, &err, NULL);
+	uint32_t config_calls_reenabled = metrics_wait_for_calls(config_exporter, config_calls_disabled + 1);
+	uint32_t policy_calls_reenabled = as_load_uint32(&policy_exporter->calls);
+
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	cf_free(config_exporter);
+	cf_free(policy_exporter);
+
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_int_eq(disable_status, AEROSPIKE_OK);
+	assert_int_eq(reenable_status, AEROSPIKE_OK);
+	// Settings come from the client config.
+	assert_int_eq(latency_shift, 1);
+	assert_true(policy_calls > 0);
+	assert_true(config_calls > 0);
+	assert_true(config_calls_reenabled > config_calls_disabled + 1);
+	assert_int_eq(policy_calls_reenabled, policy_calls_disabled);
+}
+
+TEST(metrics_dynamic_restart_after_enable_without_policy, "a dynamic config restart keeps the exporters, not the settings, of a policy before enable without one")
+{
+	char dir[256];
+	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
+
+	char path[512];
+	snprintf(path, sizeof(path), "%s/aerospike-metrics.yml", dir);
+	assert_true(metrics_write_file(path,
+		"version: 1.2.0\n"
+		"dynamic: {}\n"));
+
+	metrics_test_exporter* config_exporter = metrics_exporter_new(false);
+	metrics_test_exporter* policy_exporter = metrics_exporter_new(false);
+	aerospike* client = metrics_connect_config_exporter(config_exporter, path);
+	assert_not_null(client);
+
+	as_status enable_status = metrics_enable_policy_then_none(client, policy_exporter);
+
+	// A new export interval restarts metrics.
+	bool written = metrics_write_file(path,
+		"version: 1.2.0\n"
+		"dynamic:\n"
+		"  metrics:\n"
+		"    enabled: true\n"
+		"    export_interval: 60ms\n");
+	bool restarted = metrics_wait_for_interval(client, 60);
+	uint32_t latency_shift = client->cluster->metrics_latency_shift;
+	uint32_t policy_calls_restarted = as_load_uint32(&policy_exporter->calls);
+	uint32_t config_calls_restarted = as_load_uint32(&config_exporter->calls);
+	uint32_t policy_calls = metrics_wait_for_calls(policy_exporter, policy_calls_restarted);
+	uint32_t config_calls = metrics_wait_for_calls(config_exporter, config_calls_restarted);
+
+	as_error err;
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	cf_free(config_exporter);
+	cf_free(policy_exporter);
+	metrics_remove_dir(dir);
+
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_true(written);
+	assert_true(restarted);
+	assert_int_eq(latency_shift, 1);
+	assert_true(policy_calls > policy_calls_restarted);
+	assert_true(config_calls > config_calls_restarted);
+}
+
 TEST(metrics_add_exporter_dynamic_enable, "a client-registered exporter is called when dynamic config owns enable, across a restart")
 {
 	char dir[256];
@@ -5316,6 +5439,8 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_dynamic_config_sampler);
 	suite_add(metrics_dynamic_config_usage);
 	suite_add(metrics_dynamic_restart_keeps_exporters);
+	suite_add(metrics_enable_without_policy_keeps_exporters);
+	suite_add(metrics_dynamic_restart_after_enable_without_policy);
 	suite_add(metrics_add_exporter_dynamic_enable);
 	suite_add(metrics_dynamic_section_owns_enable);
 	suite_add(metrics_dynamic_no_section_keeps_metrics);

@@ -938,6 +938,7 @@ as_event_decompress(as_event_command* cmd)
 static void
 as_event_retry_timeout(as_event_command* cmd)
 {
+	as_event_add_conn_failure(cmd);
 	as_node_add_timeout(cmd->node, cmd->ns, cmd->metrics);
 	as_event_add_attempt_failure(cmd, AEROSPIKE_ERR_TIMEOUT, false);
 
@@ -1061,6 +1062,7 @@ void
 as_event_total_timeout(as_event_command* cmd)
 {
 	// Node should not be null at this point.
+	as_event_add_conn_failure(cmd);
 	as_node_add_timeout(cmd->node, cmd->ns, cmd->metrics);
 	as_event_add_attempt_failure(cmd, AEROSPIKE_ERR_TIMEOUT, false);
 
@@ -1101,6 +1103,26 @@ as_event_socket_retry(as_event_command* cmd)
 	as_event_release_command_connection(cmd);
 	return as_event_command_retry(cmd, false);
 }
+
+#if defined(AS_USE_LIBEV) || defined(AS_USE_LIBEVENT)
+bool
+as_event_connect_succeeded(as_event_command* cmd)
+{
+	as_socket_fd fd = cmd->conn->socket.fd;
+	int e = as_socket_connect_error(fd);
+
+	if (e == 0) {
+		return true;
+	}
+
+	if (! as_event_socket_retry(cmd)) {
+		as_error err;
+		as_socket_error(fd, cmd->node, &err, AEROSPIKE_ERR_ASYNC_CONNECTION, "Connect failed", e);
+		as_event_socket_error(cmd, &err);
+	}
+	return false;
+}
+#endif
 
 void
 as_event_tls_read_failed(as_event_command* cmd, as_status status, const char* msg, int rv, as_socket_fd fd)

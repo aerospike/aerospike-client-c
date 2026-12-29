@@ -157,7 +157,8 @@ typedef struct as_metrics_namespace_snapshot_s {
 	 * Command errors for this namespace since metrics were turned on.
 	 * Counted on each failed attempt of a sampled command. A node connection pool
 	 * that refuses a command at its connection limit counts once per command,
-	 * however many times it refuses it.
+	 * however many times it refuses it. A connection that fails to open is not
+	 * included. See as_metrics_node_snapshot.conn_open_failures.
 	 * Remainder after the split counters below. Timeouts, key busy, record too big,
 	 * and device overload are not included.
 	 * Not `as_ns_metrics.error_count`. See as_node_stats.error_count.
@@ -165,8 +166,10 @@ typedef struct as_metrics_namespace_snapshot_s {
 	uint64_t errors;
 
 	/**
-	 * Client timeouts (connect, socket, or total) since metrics were turned on.
-	 * Counted on each client timeout attempt of a sampled command.
+	 * Client timeouts (socket or total) since metrics were turned on.
+	 * Counted on each client timeout attempt of a sampled command. A connection
+	 * that times out while opening is not included. See
+	 * as_metrics_node_snapshot.conn_open_failures.
 	 * Not included in errors or server_timeouts.
 	 */
 	uint64_t client_timeouts;
@@ -279,8 +282,8 @@ typedef struct as_metrics_node_snapshot_s {
 	as_metrics_conn_snapshot async;
 
 	/**
-	 * Failed attempts to open a connection, including TLS and auth failures.
-	 * Cumulative and not sampler-gated.
+	 * Failed attempts to open a connection, including timeouts and TLS and auth
+	 * failures. Cumulative and not sampler-gated.
 	 * Operational connection failure counter (CM-8).
 	 * Zero unless operational metrics are enabled.
 	 */

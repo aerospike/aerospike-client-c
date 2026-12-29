@@ -203,6 +203,15 @@ as_socket_connect_fd(as_socket_fd fd, struct sockaddr* addr, socklen_t size)
 
 /**
  * @private
+ * Return zero if the connect started on a non-blocking socket succeeded, or its error code. Call
+ * when the socket is writable. Writable does not mean connected, because a failed connect is
+ * writable too.
+ */
+int
+as_socket_connect_error(as_socket_fd fd);
+
+/**
+ * @private
  * Result of as_socket_start_connect().
  */
 typedef enum as_socket_connect_result_e {

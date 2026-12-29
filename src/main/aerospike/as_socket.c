@@ -183,6 +183,18 @@ as_socket_wrap(
 	return true;
 }
 
+int
+as_socket_connect_error(as_socket_fd fd)
+{
+	int e = 0;
+	socklen_t len = sizeof(e);
+
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&e, &len) != 0) {
+		return as_last_error();
+	}
+	return e;
+}
+
 // Wait until the non-blocking connect of fd ends. deadline_ms zero waits without limit.
 static as_socket_connect_result
 as_socket_wait_connect(as_socket_fd fd, uint64_t deadline_ms)
@@ -228,11 +240,7 @@ as_socket_wait_connect(as_socket_fd fd, uint64_t deadline_ms)
 #endif
 
 		if (rv > 0) {
-			// Writable does not mean connected, because a failed connect is writable too.
-			int e = 0;
-			socklen_t len = sizeof(e);
-
-			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&e, &len) == 0 && e == 0) {
+			if (as_socket_connect_error(fd) == 0) {
 				result = AS_SOCKET_CONNECT_OK;
 			}
 			else {

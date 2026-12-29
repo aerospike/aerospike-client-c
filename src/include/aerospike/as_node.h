@@ -1070,7 +1070,10 @@ as_node_add_error(as_node* node, const char* ns, as_ns_metrics* metrics);
  * reached the node (max error rate, invalid node) are not counted. A connection
  * pool's refusal at its connection limit (AEROSPIKE_ERR_NO_MORE_CONNECTIONS) is
  * an attempt, but the caller passes it only once per command, however many times
- * the pool refuses that command. server_timeout applies only to
+ * the pool refuses that command. A connection that fails to open or times out
+ * while opening is not an attempt, because the command was not sent. The caller
+ * does not pass it, and the node's connection failure counters count it. See
+ * as_node_add_conn_open_failure(). server_timeout applies only to
  * AEROSPIKE_ERR_TIMEOUT. These counters do not change as_node_stats.error_count,
  * timeout_count, or key_busy_count. See as_metrics_namespace_snapshot.
  */

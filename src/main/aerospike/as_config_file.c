@@ -5091,7 +5091,7 @@ as_config_file_read(
 			as_strncpy(metrics->report_dir, ".", sizeof(metrics->report_dir));
 		}
 		else if (!file_selected && as_field_is_set(bitmap, AS_METRICS_ENABLE)) {
-			// The file owns the metrics state and did not ask for a file. See
+			// Dynamic configuration owns the metrics state and did not ask for a metrics log. See
 			// as_metrics_policy.report_dir.
 			metrics->report_dir[0] = '\0';
 		}
@@ -5489,7 +5489,7 @@ as_cluster_update_metrics(
 		as_strncpy(trg->report_dir, dir, sizeof(trg->report_dir));
 	}
 	else if (as_field_is_set(bitmap, AS_METRICS_ENABLE)) {
-		// The file owns the metrics state and did not ask for a file. See
+		// Dynamic configuration owns the metrics state and did not ask for a metrics log. See
 		// as_metrics_policy.report_dir.
 		trg->report_dir[0] = '\0';
 	}

@@ -636,8 +636,8 @@ typedef struct as_metrics_policy_s {
 	 *   exporter. An empty report_dir uses ".".
 	 * - metrics.exporter none or custom: does not install the file exporter.
 	 * - metrics.enabled set, with neither metrics.report_dir nor metrics.exporter file:
-	 *   the file owns the metrics state, so report_dir is empty and no file exporter
-	 *   is installed. A policy passed to aerospike_enable_metrics() keeps its report_dir.
+	 *   dynamic configuration owns the metrics state, so report_dir is empty and no file
+	 *   exporter is installed. A policy passed to aerospike_enable_metrics() keeps its report_dir.
 	 * - No metrics.exporter key: installs the file exporter when report_dir is not
 	 *   empty. When exporters were added, they are called too, and the default
 	 *   report_dir installs no file exporter unless it was set with

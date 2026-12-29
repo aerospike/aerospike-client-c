@@ -4497,7 +4497,7 @@ TEST(metrics_dynamic_restart_keeps_exporters, "a dynamic config restart keeps ad
 		"    enabled: true\n"
 		"    export_interval: 50ms\n"));
 
-	// The application directory would have received the file before this change.
+	// The application directory would have received a metrics log before this change.
 	as_config config;
 	as_config_init(&config);
 	as_metrics_policy_set_report_dir(&config.policies.metrics, dir);

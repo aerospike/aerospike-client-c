@@ -954,16 +954,19 @@ as_cluster_sample_operational(as_cluster* cluster)
 
 as_status
 as_cluster_enable_metrics(
-	as_error* err, as_cluster* cluster, const as_metrics_policy* policy, bool final_export
+	as_error* err, as_cluster* cluster, const as_metrics_policy* policy,
+	bool final_client_owned_export
 	)
 {
-	return as_metrics_runtime_enable(err, cluster, policy, final_export);
+	return as_metrics_runtime_enable(err, cluster, policy, final_client_owned_export);
 }
 
 as_status
-as_cluster_disable_metrics(as_error* err, as_cluster* cluster, bool final_export)
+as_cluster_disable_metrics(
+	as_error* err, as_cluster* cluster, bool final_client_owned_export
+	)
 {
-	return as_metrics_runtime_disable(err, cluster, final_export);
+	return as_metrics_runtime_disable(err, cluster, final_client_owned_export);
 }
 
 void

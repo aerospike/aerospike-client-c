@@ -498,7 +498,9 @@ struct as_metrics_runtime_s {
 	bool thread_running;
 };
 
-static as_status as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool final_export, as_error* err);
+static as_status as_metrics_runtime_export(
+	as_cluster* cluster, as_metrics_runtime* rt, bool final_client_owned_export, as_error* err
+	);
 static void as_metrics_runtime_free(as_metrics_runtime* rt);
 static void as_metrics_snapshot_clone_nodes_departed(const as_cluster* cluster, as_metrics_snapshot* snap);
 static void as_metrics_node_snapshot_merge(as_metrics_node_snapshot* snap, const as_metrics_node_snapshot* prev);
@@ -1569,7 +1571,7 @@ as_metrics_departed_drain(as_cluster* cluster, as_metrics_runtime* rt)
 static void
 as_metrics_export_slots(
 	as_metrics_runtime* rt, as_metrics_snapshot* snap, const uint64_t* seqs, uint64_t export_seq,
-	bool final_export
+	bool final_client_owned_export
 	)
 {
 	// Each exporter gets the departed entries it has not exported, so an exporter
@@ -1588,11 +1590,11 @@ as_metrics_export_slots(
 		// The final export on disable goes only to the client-owned file exporter,
 		// even when it is suspended, so the log ends with a final cluster line.
 		// Exporters the application added are not called once metrics are disabled.
-		if (final_export && !slot->owned) {
+		if (final_client_owned_export && !slot->owned) {
 			continue;
 		}
 
-		if (!final_export && slot->suspend_remaining > 0) {
+		if (!final_client_owned_export && slot->suspend_remaining > 0) {
 			slot->suspend_remaining--;
 			continue;
 		}
@@ -1721,7 +1723,9 @@ as_metrics_export_finish(
 
 // Exports one snapshot with cluster->metrics_lock held throughout.
 static as_status
-as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool final_export, as_error* err)
+as_metrics_runtime_export(
+	as_cluster* cluster, as_metrics_runtime* rt, bool final_client_owned_export, as_error* err
+	)
 {
 	as_metrics_snapshot* snap = NULL;
 	uint64_t* seqs = NULL;
@@ -1732,7 +1736,7 @@ as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool fina
 		return status;
 	}
 
-	as_metrics_export_slots(rt, snap, seqs, export_seq, final_export);
+	as_metrics_export_slots(rt, snap, seqs, export_seq, final_client_owned_export);
 	as_metrics_export_finish(cluster, rt, snap, seqs);
 	return AEROSPIKE_OK;
 }
@@ -1956,7 +1960,8 @@ as_metrics_latency_layout_valid(const as_metrics_policy* policy)
 
 as_status
 as_metrics_runtime_enable(
-	as_error* err, as_cluster* cluster, const as_metrics_policy* policy, bool final_export
+	as_error* err, as_cluster* cluster, const as_metrics_policy* policy,
+	bool final_client_owned_export
 	)
 {
 	bool custom_listener = policy->metrics_listeners.enable_listener != NULL;
@@ -1999,7 +2004,7 @@ as_metrics_runtime_enable(
 	bool turning_on = !cluster->metrics_enabled;
 
 	if (cluster->metrics_enabled || cluster->metrics_runtime) {
-		as_status status = as_metrics_runtime_disable(err, cluster, final_export);
+		as_status status = as_metrics_runtime_disable(err, cluster, final_client_owned_export);
 
 		if (status != AEROSPIKE_OK) {
 			as_log_warn("Metrics disable error: %s %s", as_error_string(status), err->message);
@@ -2120,7 +2125,9 @@ as_metrics_runtime_enable(
 }
 
 as_status
-as_metrics_runtime_disable(as_error* err, as_cluster* cluster, bool final_export)
+as_metrics_runtime_disable(
+	as_error* err, as_cluster* cluster, bool final_client_owned_export
+	)
 {
 	as_metrics_runtime* rt = cluster->metrics_runtime;
 	bool was_enabled = cluster->metrics_enabled;
@@ -2143,7 +2150,7 @@ as_metrics_runtime_disable(as_error* err, as_cluster* cluster, bool final_export
 
 	// Only the client-owned file exporter gets a final export. See
 	// as_metrics_export_slots().
-	if (final_export && rt && as_metrics_runtime_has_owned_exporter(rt)) {
+	if (final_client_owned_export && rt && as_metrics_runtime_has_owned_exporter(rt)) {
 		status = as_metrics_runtime_export(cluster, rt, true, &export_err);
 	}
 

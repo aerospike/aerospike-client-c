@@ -2487,7 +2487,6 @@ TEST(metrics_add_exporter_rejects_invalid, "add_metrics_exporter rejects a missi
 
 	as_config config;
 	as_config_init(&config);
-	as_config_add_hosts(&config, g_host, (uint16_t)g_port);
 	aerospike client;
 	aerospike_init(&client, &config);
 

@@ -3697,8 +3697,8 @@ metrics_read_mixed_stats(const char* other_ns, metrics_mixed_stats* stats)
 // Each namespace of the batch gets request and response bytes and a batch latency sample. Before
 // the split, a mixed namespace sub-batch recorded all of them under the empty namespace. That
 // namespace is not checked, because user info requests also record bytes under it. With one
-// node, every key is in one mixed sub-batch, which adds the same number of samples to both
-// namespaces.
+// node, every key is in one mixed sub-batch, which adds the same number of batch latency
+// samples to both namespaces.
 static bool
 metrics_mixed_stats_split(const metrics_mixed_stats* before, const metrics_mixed_stats* after)
 {

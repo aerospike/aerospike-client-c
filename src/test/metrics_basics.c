@@ -3693,18 +3693,16 @@ metrics_pool_refusal_callback(const as_val* val, void* udata)
 
 	as_policy_read read_policy;
 	as_policy_read_init(&read_policy);
-	// Each retry finds the pool full again.
+	// Each retry finds the pool full again. The scan reads from the master, so stay on it.
 	read_policy.base.max_retries = 3;
 	read_policy.base.sleep_between_retries = 0;
+	read_policy.replica = AS_POLICY_REPLICA_MASTER;
 
-	as_key key;
-	as_key_init_str(&key, "test", "metrics", "metrics-pool-refusal");
-
+	as_record* scanned = as_record_fromval(val);
 	as_error err;
 	as_record* rec = NULL;
-	refusal->get_status = aerospike_key_get(refusal->client, &err, &read_policy, &key, &rec);
+	refusal->get_status = aerospike_key_get(refusal->client, &err, &read_policy, &scanned->key, &rec);
 	as_record_destroy(rec);
-	as_key_destroy(&key);
 	return true;
 }
 
@@ -3782,13 +3780,8 @@ TEST(metrics_pool_refusal_once, "a full connection pool counts one namespace err
 	assert_int_eq(enable_status, AEROSPIKE_OK);
 	assert_int_eq(scan_status, AEROSPIKE_OK);
 	assert_true(refusal.get_done);
+	assert_int_eq(refusal.get_status, AEROSPIKE_ERR_NO_MORE_CONNECTIONS);
 	assert_true(before_ok && after_ok);
-
-	// With more than one node, the key can be on a node the scan is not using.
-	if (refusal.get_status != AEROSPIKE_ERR_NO_MORE_CONNECTIONS) {
-		info("Skip because the key's node had a free connection");
-		return;
-	}
 	assert_int_eq(after - before, 1);
 }
 

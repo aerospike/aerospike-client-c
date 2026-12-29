@@ -3639,20 +3639,20 @@ typedef struct metrics_namespace_stats_s {
 	uint64_t batch_samples;
 } metrics_namespace_stats;
 
-typedef struct metrics_mixed_bytes_s {
+typedef struct metrics_mixed_stats_s {
 	metrics_namespace_stats test;
 	metrics_namespace_stats other;
 	uint32_t nodes_count;
-} metrics_mixed_bytes;
+} metrics_mixed_stats;
 
 static void
-metrics_add_namespace_bytes(
-	const as_metrics_snapshot* metrics_snapshot, const char* ns, metrics_namespace_stats* bytes
+metrics_add_namespace_stats(
+	const as_metrics_snapshot* metrics_snapshot, const char* ns, metrics_namespace_stats* stats
 	)
 {
-	bytes->bytes_in = 0;
-	bytes->bytes_out = 0;
-	bytes->batch_samples = 0;
+	stats->bytes_in = 0;
+	stats->bytes_out = 0;
+	stats->batch_samples = 0;
 
 	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
 		as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
@@ -3664,21 +3664,21 @@ metrics_add_namespace_bytes(
 				continue;
 			}
 
-			bytes->bytes_in += namespace_snapshot->bytes_in;
-			bytes->bytes_out += namespace_snapshot->bytes_out;
+			stats->bytes_in += namespace_snapshot->bytes_in;
+			stats->bytes_out += namespace_snapshot->bytes_out;
 
 			as_metrics_latency_snapshot* latency_snapshot =
 				&namespace_snapshot->latencies[AS_LATENCY_TYPE_BATCH];
 
 			for (uint8_t k = 0; k < latency_snapshot->bucket_count; k++) {
-				bytes->batch_samples += latency_snapshot->buckets[k];
+				stats->batch_samples += latency_snapshot->buckets[k];
 			}
 		}
 	}
 }
 
 static bool
-metrics_read_mixed_bytes(const char* other_ns, metrics_mixed_bytes* bytes)
+metrics_read_mixed_stats(const char* other_ns, metrics_mixed_stats* stats)
 {
 	as_error err;
 	as_metrics_snapshot* metrics_snapshot = NULL;
@@ -3687,9 +3687,9 @@ metrics_read_mixed_bytes(const char* other_ns, metrics_mixed_bytes* bytes)
 		return false;
 	}
 
-	metrics_add_namespace_bytes(metrics_snapshot, "test", &bytes->test);
-	metrics_add_namespace_bytes(metrics_snapshot, other_ns, &bytes->other);
-	bytes->nodes_count = metrics_snapshot->nodes_count;
+	metrics_add_namespace_stats(metrics_snapshot, "test", &stats->test);
+	metrics_add_namespace_stats(metrics_snapshot, other_ns, &stats->other);
+	stats->nodes_count = metrics_snapshot->nodes_count;
 	as_metrics_snapshot_destroy(metrics_snapshot);
 	return true;
 }
@@ -3700,7 +3700,7 @@ metrics_read_mixed_bytes(const char* other_ns, metrics_mixed_bytes* bytes)
 // node, every key is in one mixed sub-batch, which adds the same number of samples to both
 // namespaces.
 static bool
-metrics_mixed_bytes_split(const metrics_mixed_bytes* before, const metrics_mixed_bytes* after)
+metrics_mixed_stats_split(const metrics_mixed_stats* before, const metrics_mixed_stats* after)
 {
 	uint64_t test_samples = after->test.batch_samples - before->test.batch_samples;
 	uint64_t other_samples = after->other.batch_samples - before->other.batch_samples;
@@ -3736,8 +3736,8 @@ TEST(metrics_batch_mixed_namespace_bytes, "a batch across two namespaces splits 
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
 	assert_int_eq(metrics_put_mixed(&err, other_ns), AEROSPIKE_OK);
 
-	metrics_mixed_bytes before;
-	assert_true(metrics_read_mixed_bytes(other_ns, &before));
+	metrics_mixed_stats before;
+	assert_true(metrics_read_mixed_stats(other_ns, &before));
 
 	as_batch_records records;
 	as_batch_records_inita(&records, METRICS_MIXED_KEYS * 2);
@@ -3745,15 +3745,15 @@ TEST(metrics_batch_mixed_namespace_bytes, "a batch across two namespaces splits 
 	as_status batch_status = aerospike_batch_read(as, &err, NULL, &records);
 	as_batch_records_destroy(&records);
 
-	metrics_mixed_bytes after;
-	bool bytes_ok = metrics_read_mixed_bytes(other_ns, &after);
+	metrics_mixed_stats after;
+	bool stats_ok = metrics_read_mixed_stats(other_ns, &after);
 
 	metrics_disable();
 	as_metrics_policy_destroy(&policy);
 
 	assert_int_eq(batch_status, AEROSPIKE_OK);
-	assert_true(bytes_ok);
-	assert_true(metrics_mixed_bytes_split(&before, &after));
+	assert_true(stats_ok);
+	assert_true(metrics_mixed_stats_split(&before, &after));
 }
 
 TEST(metrics_async_batch_mixed_namespace_bytes, "an async batch across two namespaces splits its bytes and adds a latency sample to each namespace")
@@ -3778,8 +3778,8 @@ TEST(metrics_async_batch_mixed_namespace_bytes, "an async batch across two names
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
 	assert_int_eq(metrics_put_mixed(&err, other_ns), AEROSPIKE_OK);
 
-	metrics_mixed_bytes before;
-	assert_true(metrics_read_mixed_bytes(other_ns, &before));
+	metrics_mixed_stats before;
+	assert_true(metrics_read_mixed_stats(other_ns, &before));
 
 	as_monitor monitor;
 	as_monitor_init(&monitor);
@@ -3796,15 +3796,15 @@ TEST(metrics_async_batch_mixed_namespace_bytes, "an async batch across two names
 	}
 	as_monitor_destroy(&monitor);
 
-	metrics_mixed_bytes after;
-	bool bytes_ok = metrics_read_mixed_bytes(other_ns, &after);
+	metrics_mixed_stats after;
+	bool stats_ok = metrics_read_mixed_stats(other_ns, &after);
 
 	metrics_disable();
 	as_metrics_policy_destroy(&policy);
 
 	assert_int_eq(batch_status, AEROSPIKE_OK);
-	assert_true(bytes_ok);
-	assert_true(metrics_mixed_bytes_split(&before, &after));
+	assert_true(stats_ok);
+	assert_true(metrics_mixed_stats_split(&before, &after));
 }
 
 static bool
@@ -3831,8 +3831,8 @@ TEST(metrics_batch_keys_mixed_namespace_bytes, "a key batch across two namespace
 	assert_int_eq(metrics_enable(&policy, &err), AEROSPIKE_OK);
 	assert_int_eq(metrics_put_mixed(&err, other_ns), AEROSPIKE_OK);
 
-	metrics_mixed_bytes before;
-	assert_true(metrics_read_mixed_bytes(other_ns, &before));
+	metrics_mixed_stats before;
+	assert_true(metrics_read_mixed_stats(other_ns, &before));
 
 	as_batch batch;
 	as_batch_inita(&batch, METRICS_MIXED_KEYS * 2);
@@ -3845,15 +3845,15 @@ TEST(metrics_batch_keys_mixed_namespace_bytes, "a key batch across two namespace
 	as_status batch_status = aerospike_batch_exists(as, &err, NULL, &batch, metrics_batch_exists_callback, NULL);
 	as_batch_destroy(&batch);
 
-	metrics_mixed_bytes after;
-	bool bytes_ok = metrics_read_mixed_bytes(other_ns, &after);
+	metrics_mixed_stats after;
+	bool stats_ok = metrics_read_mixed_stats(other_ns, &after);
 
 	metrics_disable();
 	as_metrics_policy_destroy(&policy);
 
 	assert_int_eq(batch_status, AEROSPIKE_OK);
-	assert_true(bytes_ok);
-	assert_true(metrics_mixed_bytes_split(&before, &after));
+	assert_true(stats_ok);
+	assert_true(metrics_mixed_stats_split(&before, &after));
 }
 
 // Copy into entry the first namespace entry named ns, and return whether there is one.

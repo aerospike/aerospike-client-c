@@ -1101,8 +1101,9 @@ as_metrics_departed_move_to_prior(struct as_cluster_s* cluster, struct as_node_s
  * metrics.enabled defaults to false there. While such a file is in use, this function
  * and aerospike_disable_metrics() log a warning, change nothing and return AEROSPIKE_OK.
  * The policy is not used either, so register exporters with
- * aerospike_add_metrics_exporter(). A file without a metrics section does not affect
- * metrics.
+ * aerospike_add_metrics_exporter(). Other metrics keys that the section leaves out keep
+ * the application's values, except report_dir. See as_metrics_policy.report_dir. A file
+ * without a metrics section does not affect metrics.
  */
 AS_EXTERN as_status
 aerospike_enable_metrics(struct aerospike_s* as, as_error* err, const as_metrics_policy* policy);

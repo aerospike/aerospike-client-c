@@ -450,7 +450,8 @@ typedef struct as_config_provider_s {
 	/**
 	 * Dynamic configuration file path. If set, cluster policies will be read from the yaml file at cluster
 	 * initialization and whenever the file changes. The policies fields in the file
-	 * override all command policies.
+	 * override all command policies. Fields that are not in the file keep the application's
+	 * values, except whether metrics are enabled. See aerospike_enable_metrics().
 	 *
 	 * Use as_config_provider_set_path() to set this field.
 	 * Default: NULL

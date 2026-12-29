@@ -299,7 +299,6 @@ typedef struct as_metrics_node_snapshot_s {
 	/**
 	 * Failed attempts to open a connection, including timeouts and TLS and auth
 	 * failures. Cumulative and not sampler-gated.
-	 * Operational connection failure counter (CM-8).
 	 * Zero unless operational metrics are enabled.
 	 */
 	uint32_t conn_open_failures;
@@ -307,7 +306,6 @@ typedef struct as_metrics_node_snapshot_s {
 	/**
 	 * Failed TLS handshakes. Also included in conn_open_failures.
 	 * Cumulative and not sampler-gated.
-	 * Operational connection failure counter (CM-8).
 	 * Zero unless operational metrics are enabled.
 	 */
 	uint32_t conn_tls_handshake_failures;
@@ -315,7 +313,6 @@ typedef struct as_metrics_node_snapshot_s {
 	/**
 	 * Failed authentications. Also included in conn_open_failures.
 	 * Cumulative and not sampler-gated.
-	 * Operational connection failure counter (CM-8).
 	 * Zero unless operational metrics are enabled.
 	 */
 	uint32_t conn_auth_failures;

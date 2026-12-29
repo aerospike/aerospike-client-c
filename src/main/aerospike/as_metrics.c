@@ -187,7 +187,7 @@ as_metrics_policy_merge(aerospike* as, const as_metrics_policy* src, as_metrics_
 
 // Keep a copy of the application's policy. See as_cluster.metrics_app_policy.
 static void
-as_metrics_app_policy_set(as_cluster* cluster, const as_metrics_policy* policy)
+as_metrics_app_policy_set(as_cluster* cluster, const as_metrics_policy* policy, bool exporters_only)
 {
 	as_metrics_app_policy_clear(cluster);
 
@@ -205,6 +205,35 @@ as_metrics_app_policy_set(as_cluster* cluster, const as_metrics_policy* policy)
 		}
 	}
 	cluster->metrics_app_policy = copy;
+	cluster->metrics_app_exporters_only = exporters_only;
+}
+
+// List the exporters in kept, then those in added that are not in kept. added can be NULL.
+static as_vector*
+as_metrics_exporters_join(as_vector* kept, as_vector* added)
+{
+	as_vector* joined = as_vector_create(sizeof(as_metrics_exporter*), kept->size + 1);
+
+	for (uint32_t i = 0; i < kept->size; i++) {
+		as_metrics_exporter* exporter = as_vector_get_ptr(kept, i);
+		as_vector_append(joined, &exporter);
+	}
+
+	uint32_t added_size = added ? added->size : 0;
+
+	for (uint32_t i = 0; i < added_size; i++) {
+		as_metrics_exporter* exporter = as_vector_get_ptr(added, i);
+		bool found = false;
+
+		for (uint32_t j = 0; j < kept->size && !found; j++) {
+			found = as_vector_get_ptr(kept, j) == exporter;
+		}
+
+		if (!found) {
+			as_vector_append(joined, &exporter);
+		}
+	}
+	return joined;
 }
 
 //---------------------------------
@@ -226,6 +255,7 @@ as_metrics_app_policy_clear(as_cluster* cluster)
 	}
 	cf_free(policy);
 	cluster->metrics_app_policy = NULL;
+	cluster->metrics_app_exporters_only = false;
 }
 
 void
@@ -239,9 +269,18 @@ as_metrics_app_policy_merge(aerospike* as, as_metrics_policy* policy)
 		return;
 	}
 
-	// Same merge as aerospike_enable_metrics().
+	// Same policy as aerospike_enable_metrics().
 	as_metrics_policy merged;
-	const as_metrics_policy* effective = as_metrics_policy_merge(as, app_policy, &merged);
+	const as_metrics_policy* effective = &merged;
+
+	if (as->cluster->metrics_app_exporters_only) {
+		as_config* config = aerospike_load_config(as);
+		merged = config->policies.metrics;
+		merged.exporters = app_policy->exporters;
+	}
+	else {
+		effective = as_metrics_policy_merge(as, app_policy, &merged);
+	}
 	*policy = *effective;
 	policy->operational_enabled = as_metrics_operational_resolve(as, effective);
 }
@@ -265,12 +304,33 @@ aerospike_enable_metrics(aerospike* as, as_error* err, const as_metrics_policy* 
 	policy = as_metrics_policy_merge(as, policy, &merged);
 
 	as_metrics_policy resolved = *policy;
-	resolved.operational_enabled = as_metrics_operational_resolve(as, policy);
+	as_metrics_policy* prev_policy = cluster->metrics_app_policy;
+	as_vector* joined = NULL;
+
+	// Without a policy, keep the exporters of an earlier one. See as_metrics_policy.exporters.
+	if (!app_policy && prev_policy && prev_policy->exporters) {
+		joined = as_metrics_exporters_join(prev_policy->exporters, policy->exporters);
+		resolved.exporters = joined;
+	}
+	resolved.operational_enabled = as_metrics_operational_resolve(as, &resolved);
 
 	as_status status = as_cluster_enable_metrics(err, cluster, &resolved, true);
 
-	if (status == AEROSPIKE_OK && app_policy) {
-		as_metrics_app_policy_set(cluster, app_policy);
+	if (status == AEROSPIKE_OK) {
+		if (app_policy) {
+			as_metrics_app_policy_set(cluster, app_policy, false);
+		}
+		else if (joined) {
+			as_metrics_app_policy_set(cluster, &resolved, true);
+		}
+		else {
+			// The settings of an earlier policy no longer apply.
+			as_metrics_app_policy_clear(cluster);
+		}
+	}
+
+	if (joined) {
+		as_vector_destroy(joined);
 	}
 	pthread_mutex_unlock(&cluster->metrics_lock);
 	return status;

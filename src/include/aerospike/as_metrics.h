@@ -812,9 +812,10 @@ typedef struct as_metrics_policy_s {
 	 * Exporters appended with as_metrics_policy_add_exporter(). The application
 	 * owns these exporters. aerospike_enable_metrics() keeps them registered until
 	 * aerospike_disable_metrics() or aerospike_close(), so a dynamic configuration
-	 * restart keeps calling them. Destroy them only after that. When dynamic
-	 * configuration has a metrics section, aerospike_disable_metrics() is ignored, so
-	 * destroy them only after aerospike_close().
+	 * restart keeps calling them. Destroy them only after that. Enabling again without
+	 * a policy also keeps them. Enabling again with another policy replaces them. When
+	 * dynamic configuration has a metrics section, aerospike_disable_metrics() is
+	 * ignored, so destroy them only after aerospike_close().
 	 *
 	 * They join the exporters registered with aerospike_add_metrics_exporter(), and
 	 * are called when dynamic configuration metrics.exporter is custom, and when
@@ -1090,6 +1091,8 @@ as_metrics_departed_move_to_prior(struct as_cluster_s* cluster, struct as_node_s
  * Operational metrics are on with the learn-metrics file exporter or deprecated
  * listeners, and otherwise follow the policy. See as_metrics_policy.operational_enabled.
  * Usage metrics stay off unless the policy enables them.
+ * A NULL policy uses the client config's metrics policy. See as_metrics_policy.exporters
+ * for the exporters it keeps from an earlier call.
  *
  * A dynamic configuration file with a metrics section owns the metrics enable state, and
  * metrics.enabled defaults to false there. While such a file is in use, this function

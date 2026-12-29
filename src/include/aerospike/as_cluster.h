@@ -624,6 +624,13 @@ typedef struct as_cluster_s {
 
 	/**
 	 * @private
+	 * The last aerospike_enable_metrics() call had no policy. Only the exporters of
+	 * metrics_app_policy still apply, and the client config supplies the rest.
+	 */
+	bool metrics_app_exporters_only;
+
+	/**
+	 * @private
 	 * Labels of the last enable, kept after disable for on-demand snapshots. Valid when
 	 * metrics_labels_set is true. NULL is a valid list with no labels.
 	 */

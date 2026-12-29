@@ -69,36 +69,27 @@ as_metrics_config_is_set(aerospike* as, uint32_t field)
 	return as && as->config_bitmap && as_field_is_set(as->config_bitmap, field);
 }
 
-// Does the periodic export call added exporters. See as_metrics_policy.exporters.
-static bool
-as_metrics_calls_exporters(aerospike* as)
+static as_metrics_builtin_exporter
+as_metrics_exporter_mode(aerospike* as, const as_metrics_policy* policy)
 {
-	return !as_metrics_config_is_set(as, AS_METRICS_EXPORTER) ||
-		as->config.policies.metrics.metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_CUSTOM;
-}
-
-// Does the periodic export use the built-in file writer. See as_metrics_policy.report_dir.
-static bool
-as_metrics_uses_file_writer(aerospike* as, const as_metrics_policy* policy)
-{
-	if (policy->report_dir[0] == '\0') {
-		return false;
-	}
-
-	if (as_metrics_config_is_set(as, AS_METRICS_EXPORTER)) {
-		return as->config.policies.metrics.metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE;
-	}
-
+	// metrics.exporter is dynamic configuration only. Without that key, added
+	// exporters are called and the file writer is used when nothing else exports.
+	// The file writer needs a report_dir.
+	as_metrics_builtin_exporter mode = AS_METRICS_BUILTIN_EXPORTER_FILE;
 	as_vector* registered = (as && as->cluster) ? as->cluster->metrics_exporters : NULL;
 
-	if ((!policy->exporters || policy->exporters->size == 0) &&
-		(!registered || registered->size == 0)) {
-		return true;
+	if (as_metrics_config_is_set(as, AS_METRICS_EXPORTER)) {
+		mode = as->config.policies.metrics.metrics_exporter;
+	}
+	else if ((policy->exporters && policy->exporters->size > 0) ||
+		(registered && registered->size > 0)) {
+		mode = AS_METRICS_BUILTIN_EXPORTER_CUSTOM;
 	}
 
-	// Beside added exporters, the default report_dir does not ask for a file.
-	return as_metrics_config_is_set(as, AS_METRICS_REPORT_DIR) || policy->report_dir_set ||
-		strcmp(policy->report_dir, AS_METRICS_REPORT_DIR_DEFAULT) != 0;
+	if (mode == AS_METRICS_BUILTIN_EXPORTER_FILE && policy->report_dir[0] == '\0') {
+		return AS_METRICS_BUILTIN_EXPORTER_NONE;
+	}
+	return mode;
 }
 
 static bool
@@ -128,7 +119,7 @@ as_metrics_operational_resolve(aerospike* as, const as_metrics_policy* policy)
 		return true;
 	}
 
-	if (as_metrics_uses_file_writer(as, policy)) {
+	if (as_metrics_exporter_mode(as, policy) == AS_METRICS_BUILTIN_EXPORTER_FILE) {
 		return true;
 	}
 	return policy->operational_enabled;
@@ -160,7 +151,6 @@ as_metrics_policy_merge(aerospike* as, const as_metrics_policy* src, as_metrics_
 		as_strncpy(mrg->report_dir,
 			as_field_is_set(bitmap, AS_METRICS_REPORT_DIR) ? cfg->report_dir : src->report_dir,
 			sizeof(mrg->report_dir));
-		mrg->report_dir_set = src->report_dir_set;
 		mrg->report_size_limit = as_field_is_set(bitmap, AS_METRICS_REPORT_SIZE_LIMIT) ?
 			cfg->report_size_limit : src->report_size_limit;
 		mrg->interval = src->interval;
@@ -175,7 +165,7 @@ as_metrics_policy_merge(aerospike* as, const as_metrics_policy* src, as_metrics_
 				!as_field_is_set(bitmap, AS_METRICS_REPORT_DIR) &&
 				cfg->metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE &&
 				mrg->report_dir[0] == '\0') {
-			as_strncpy(mrg->report_dir, AS_METRICS_REPORT_DIR_DEFAULT, sizeof(mrg->report_dir));
+			as_strncpy(mrg->report_dir, ".", sizeof(mrg->report_dir));
 		}
 
 		mrg->latency_unit = as_field_is_set(bitmap, AS_METRICS_LATENCY_UNIT) ?
@@ -370,8 +360,7 @@ as_metrics_policy_init(as_metrics_policy* policy)
 {
 	policy->labels = NULL;
 	policy->report_size_limit = 0;
-	as_strncpy(policy->report_dir, AS_METRICS_REPORT_DIR_DEFAULT, sizeof(policy->report_dir));
-	policy->report_dir_set = false;
+	as_strncpy(policy->report_dir, ".", sizeof(policy->report_dir));
 	policy->interval = 30;
 	policy->export_interval[0] = '\0';
 	policy->latency_columns = 7;
@@ -2144,14 +2133,14 @@ as_metrics_runtime_enable(
 	pthread_mutex_init(&rt->lock, NULL);
 	pthread_cond_init(&rt->cond, NULL);
 
-	if (as_metrics_calls_exporters(cluster->as)) {
+	as_metrics_builtin_exporter mode = as_metrics_exporter_mode(cluster->as, policy);
+
+	if (mode == AS_METRICS_BUILTIN_EXPORTER_CUSTOM) {
 		as_metrics_runtime_add_slots(rt, policy->exporters);
 		as_metrics_runtime_add_slots(rt, cluster->metrics_exporters);
 	}
 
-	// An added file exporter already writes the log, usually to this report_dir.
-	if (as_metrics_uses_file_writer(cluster->as, policy) && !custom_listener &&
-		!as_metrics_runtime_has_file_exporter(rt)) {
+	if (mode == AS_METRICS_BUILTIN_EXPORTER_FILE && !custom_listener) {
 		as_metrics_exporter* file_exporter = NULL;
 		as_status status = as_metrics_file_exporter_create(err, policy, &file_exporter);
 

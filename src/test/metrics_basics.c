@@ -2331,7 +2331,7 @@ TEST(metrics_empty_report_dir, "empty report_dir does not install the file expor
 	assert_int_eq(logs, 0);
 }
 
-TEST(metrics_exporter_beside_file, "an added exporter is called and an explicit report_dir also gets a log")
+TEST(metrics_exporter_suppresses_file, "a registered exporter receives the snapshot and skips report_dir")
 {
 	char dir[256];
 	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
@@ -2361,90 +2361,7 @@ TEST(metrics_exporter_beside_file, "an added exporter is called and an explicit 
 
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_true(calls >= 1);
-	assert_int_eq(logs, 1);
-}
-
-// Enable and disable with one added exporter in an empty working directory, and return
-// the number of logs there. -1 means a setup or enable failure. An added file exporter
-// writes to the policy's report_dir.
-static int
-metrics_count_default_dir_logs(bool set_report_dir, bool file_exporter)
-{
-	char dir[256];
-	char previous[1024];
-
-	if (!metrics_create_temp_dir_path(dir, sizeof(dir))) {
-		return -1;
-	}
-
-#if defined(_MSC_VER)
-	bool moved = GetCurrentDirectoryA(sizeof(previous), previous) > 0 && SetCurrentDirectoryA(dir);
-#else
-	bool moved = getcwd(previous, sizeof(previous)) != NULL && chdir(dir) == 0;
-#endif
-
-	if (!moved) {
-		metrics_remove_dir(dir);
-		return -1;
-	}
-
-	as_metrics_policy policy;
-	as_metrics_policy_init(&policy);
-	strcpy(policy.export_interval, "50ms");
-
-	if (set_report_dir) {
-		as_metrics_policy_set_report_dir(&policy, ".");
-	}
-
-	as_error err;
-	as_status status = AEROSPIKE_OK;
-	metrics_test_exporter* exporter = metrics_exporter_new(false);
-	as_metrics_exporter* added = &exporter->base;
-
-	if (file_exporter) {
-		status = as_metrics_file_exporter_create(&err, &policy, &added);
-	}
-
-	if (status == AEROSPIKE_OK) {
-		as_metrics_policy_add_exporter(&policy, added);
-		status = metrics_enable(&policy, &err);
-		as_sleep(200);
-		metrics_disable();
-
-		if (file_exporter) {
-			as_metrics_file_exporter_destroy(added);
-		}
-	}
-
-	int logs = status == AEROSPIKE_OK ? metrics_count_logs(".") : -1;
-	as_metrics_policy_destroy(&policy);
-	cf_free(exporter);
-
-#if defined(_MSC_VER)
-	SetCurrentDirectoryA(previous);
-#else
-	if (chdir(previous) != 0) {
-		logs = -1;
-	}
-#endif
-	metrics_remove_dir(dir);
-	return logs;
-}
-
-TEST(metrics_exporter_default_report_dir, "beside an added exporter, the default report_dir gets a log only when it was set")
-{
-	int unset_logs = metrics_count_default_dir_logs(false, false);
-	int set_logs = metrics_count_default_dir_logs(true, false);
-
-	assert_int_eq(unset_logs, 0);
-	assert_int_eq(set_logs, 1);
-}
-
-TEST(metrics_added_file_exporter_single_log, "an added file exporter with the same report_dir writes the only log")
-{
-	int logs = metrics_count_default_dir_logs(true, true);
-
-	assert_int_eq(logs, 1);
+	assert_int_eq(logs, 0);
 }
 
 static void
@@ -5264,9 +5181,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_file_writes_node_conn_latency);
 	suite_add(metrics_file_omits_usage_columns);
 	suite_add(metrics_empty_report_dir);
-	suite_add(metrics_exporter_beside_file);
-	suite_add(metrics_exporter_default_report_dir);
-	suite_add(metrics_added_file_exporter_single_log);
+	suite_add(metrics_exporter_suppresses_file);
 	suite_add(metrics_add_exporter_survives_disable);
 	suite_add(metrics_add_exporter_while_enabled);
 	suite_add(metrics_add_exporter_joins_policy_exporters);

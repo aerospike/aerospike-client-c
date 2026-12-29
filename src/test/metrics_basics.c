@@ -52,6 +52,9 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__)
+#include "discovery_fake_node.h"
+#endif
 #include "test.h"
 
 /******************************************************************************
@@ -3905,9 +3908,9 @@ metrics_pool_refusal_callback(const as_val* val, void* udata)
 	return true;
 }
 
-// Namespace errors of "test", summed over the nodes of client.
+// Failed attempts of namespace "test", errors and timeouts, summed over the nodes of client.
 static bool
-metrics_read_test_errors(aerospike* client, uint64_t* errors)
+metrics_read_test_failures(aerospike* client, uint64_t* failures)
 {
 	as_error err;
 	as_metrics_snapshot* metrics_snapshot = NULL;
@@ -3916,7 +3919,7 @@ metrics_read_test_errors(aerospike* client, uint64_t* errors)
 		return false;
 	}
 
-	*errors = 0;
+	*failures = 0;
 
 	for (uint32_t i = 0; i < metrics_snapshot->nodes_count; i++) {
 		as_metrics_node_snapshot* node_snapshot = metrics_snapshot->nodes[i];
@@ -3925,7 +3928,8 @@ metrics_read_test_errors(aerospike* client, uint64_t* errors)
 			as_metrics_namespace_snapshot* namespace_snapshot = &node_snapshot->namespaces[j];
 
 			if (namespace_snapshot->name && strcmp(namespace_snapshot->name, "test") == 0) {
-				*errors += namespace_snapshot->errors;
+				*failures += namespace_snapshot->errors + namespace_snapshot->client_timeouts +
+					namespace_snapshot->server_timeouts;
 			}
 		}
 	}
@@ -3952,7 +3956,7 @@ TEST(metrics_pool_refusal_once, "a full connection pool counts one namespace err
 	as_metrics_policy_destroy(&policy);
 
 	uint64_t before = 0;
-	bool before_ok = metrics_read_test_errors(client, &before);
+	bool before_ok = metrics_read_test_failures(client, &before);
 
 	as_policy_scan scan_policy;
 	as_policy_scan_init(&scan_policy);
@@ -3971,7 +3975,7 @@ TEST(metrics_pool_refusal_once, "a full connection pool counts one namespace err
 	as_scan_destroy(&scan);
 
 	uint64_t after = 0;
-	bool after_ok = metrics_read_test_errors(client, &after);
+	bool after_ok = metrics_read_test_failures(client, &after);
 	aerospike_close(client, &err);
 	aerospike_destroy(client);
 
@@ -3995,7 +3999,7 @@ typedef struct metrics_async_status_s {
 } metrics_async_status;
 
 static void
-metrics_async_pool_refusal_listener(
+metrics_async_status_listener(
 	as_error* err, as_record* record, void* udata, as_event_loop* event_loop
 	)
 {
@@ -4026,7 +4030,7 @@ TEST(metrics_async_pool_refusal_once, "an async call refused by a full connectio
 	as_metrics_policy_destroy(&policy);
 
 	uint64_t before = 0;
-	bool before_ok = metrics_read_test_errors(client, &before);
+	bool before_ok = metrics_read_test_failures(client, &before);
 
 	as_policy_read read_policy;
 	as_policy_read_init(&read_policy);
@@ -4043,7 +4047,7 @@ TEST(metrics_async_pool_refusal_once, "an async call refused by a full connectio
 	metrics_async_status result = {.monitor = &monitor, .status = AEROSPIKE_OK};
 	as_monitor_begin(&monitor);
 	as_status get_status = aerospike_key_get_async(client, &err, &read_policy, &key,
-		metrics_async_pool_refusal_listener, &result, NULL, NULL);
+		metrics_async_status_listener, &result, NULL, NULL);
 
 	if (get_status == AEROSPIKE_OK) {
 		as_monitor_wait(&monitor);
@@ -4052,7 +4056,7 @@ TEST(metrics_async_pool_refusal_once, "an async call refused by a full connectio
 	as_key_destroy(&key);
 
 	uint64_t after = 0;
-	bool after_ok = metrics_read_test_errors(client, &after);
+	bool after_ok = metrics_read_test_failures(client, &after);
 	aerospike_close(client, &err);
 	aerospike_destroy(client);
 
@@ -4061,6 +4065,162 @@ TEST(metrics_async_pool_refusal_once, "an async call refused by a full connectio
 	assert_int_eq(result.status, AEROSPIKE_ERR_NO_MORE_CONNECTIONS);
 	assert_true(before_ok && after_ok);
 	assert_int_eq(after - before, 1);
+}
+
+typedef struct metrics_unopened_result_s {
+	as_status enable_status;
+	as_status sync_status;
+	as_status async_status;
+	uint64_t attempt_failures;
+	uint32_t sync_conn_failures;
+	uint32_t async_conn_failures;
+	bool snapshot_ok;
+} metrics_unopened_result;
+
+// Send new connections of the client's nodes to a loopback port. Tend keeps using the
+// connections it has open.
+static void
+metrics_redirect_nodes(aerospike* client, uint16_t port)
+{
+	as_nodes* nodes = as_nodes_reserve(client->cluster);
+
+	for (uint32_t i = 0; i < nodes->size; i++) {
+		as_node* node = nodes->array[i];
+
+		for (uint32_t j = 0; j < node->address4_size; j++) {
+			struct sockaddr_in* addr = (struct sockaddr_in*)&node->addresses[j].addr;
+			addr->sin_addr.s_addr = cf_swap_to_be32(INADDR_LOOPBACK);
+			addr->sin_port = cf_swap_to_be16(port);
+		}
+
+		for (uint32_t j = 0; j < node->address6_size; j++) {
+			struct sockaddr_in6* addr =
+				(struct sockaddr_in6*)&node->addresses[AS_ADDRESS4_MAX + j].addr;
+			addr->sin6_addr = in6addr_loopback;
+			addr->sin6_port = cf_swap_to_be16(port);
+		}
+	}
+	as_nodes_release(nodes);
+}
+
+// Failed connection opens, summed over the nodes of client.
+static uint32_t
+metrics_read_conn_open_failures(aerospike* client)
+{
+	as_nodes* nodes = as_nodes_reserve(client->cluster);
+	uint32_t total = 0;
+
+	for (uint32_t i = 0; i < nodes->size; i++) {
+		total += as_load_uint32(&nodes->array[i]->conn_open_failures);
+	}
+	as_nodes_release(nodes);
+	return total;
+}
+
+// Read a key, sync and then async, on a new client whose new connections go to port.
+static bool
+metrics_read_unopened(uint16_t port, uint32_t total_timeout, metrics_unopened_result* result)
+{
+	as_config config;
+	as_config_init(&config);
+	aerospike* client = metrics_connect_client(&config);
+
+	if (!client) {
+		return false;
+	}
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+	as_error err;
+	result->enable_status = aerospike_enable_metrics(client, &err, &policy);
+	as_metrics_policy_destroy(&policy);
+	metrics_redirect_nodes(client, port);
+
+	as_policy_read read_policy;
+	as_policy_read_init(&read_policy);
+	read_policy.base.total_timeout = total_timeout;
+	read_policy.base.socket_timeout = 0;
+	read_policy.base.max_retries = 0;
+
+	as_key key;
+	as_key_init_str(&key, "test", "metrics", "metrics-unopened");
+
+	as_record* rec = NULL;
+	result->sync_status = aerospike_key_get(client, &err, &read_policy, &key, &rec);
+	as_record_destroy(rec);
+	result->sync_conn_failures = metrics_read_conn_open_failures(client);
+
+	metrics_async_status async_result = {.monitor = NULL, .status = AEROSPIKE_OK};
+
+	if (as_event_loop_size > 0) {
+		as_monitor monitor;
+		as_monitor_init(&monitor);
+		async_result.monitor = &monitor;
+		as_monitor_begin(&monitor);
+		as_status status = aerospike_key_get_async(client, &err, &read_policy, &key,
+			metrics_async_status_listener, &async_result, NULL, NULL);
+
+		if (status == AEROSPIKE_OK) {
+			as_monitor_wait(&monitor);
+		}
+		as_monitor_destroy(&monitor);
+	}
+	as_key_destroy(&key);
+
+	result->async_status = async_result.status;
+	result->async_conn_failures = metrics_read_conn_open_failures(client) - result->sync_conn_failures;
+	result->attempt_failures = 0;
+	result->snapshot_ok = metrics_read_test_failures(client, &result->attempt_failures);
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+	return true;
+}
+
+TEST(metrics_refused_connection_no_attempt, "a refused connection counts on the node and not on the namespace")
+{
+	// Nothing listens on port 1.
+	metrics_unopened_result result;
+	assert_true(metrics_read_unopened(1, 30000, &result));
+
+	assert_int_eq(result.enable_status, AEROSPIKE_OK);
+	assert_true(result.sync_status != AEROSPIKE_OK);
+	assert_true(result.sync_conn_failures >= 1);
+	assert_true(result.snapshot_ok);
+	assert_int_eq(result.attempt_failures, 0);
+
+	if (as_event_loop_size > 0) {
+		assert_true(result.async_status != AEROSPIKE_OK);
+		assert_true(result.async_conn_failures >= 1);
+	}
+}
+
+TEST(metrics_connect_timeout_no_attempt, "a connection that times out while opening counts on the node and not on the namespace")
+{
+#if defined(__linux__)
+	// See fnode_set_silent().
+	fnode hung;
+	bool started = fnode_start(&hung, "BB9D0000000000C1");
+	bool silent = started && fnode_set_silent(&hung, true);
+	metrics_unopened_result result;
+	bool ran = silent && metrics_read_unopened(hung.port, 300, &result);
+	fnode_stop(&hung);
+
+	assert_true(silent);
+	assert_true(ran);
+	assert_int_eq(result.enable_status, AEROSPIKE_OK);
+	assert_int_eq(result.sync_status, AEROSPIKE_ERR_TIMEOUT);
+	assert_true(result.sync_conn_failures >= 1);
+	assert_true(result.snapshot_ok);
+	assert_int_eq(result.attempt_failures, 0);
+
+	if (as_event_loop_size > 0) {
+		assert_int_eq(result.async_status, AEROSPIKE_ERR_TIMEOUT);
+		assert_true(result.async_conn_failures >= 1);
+	}
+#else
+	info("Skip because only Linux drops connects to a full accept backlog");
+#endif
 }
 
 TEST(metrics_scan_query_sample_once, "scan and query node commands reuse the user-call sampler decision")
@@ -4941,6 +5101,8 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_enable_clears_namespaces);
 	suite_add(metrics_pool_refusal_once);
 	suite_add(metrics_async_pool_refusal_once);
+	suite_add(metrics_refused_connection_no_attempt);
+	suite_add(metrics_connect_timeout_no_attempt);
 	suite_add(metrics_scan_query_sample_once);
 	suite_add(metrics_async_scan_query_sample_once);
 	suite_add(metrics_attempt_failure_split);

@@ -286,7 +286,8 @@ as_event_conn_begin(as_event_command* cmd)
  * path for the same attempt does not count it again. as_event_command_begin()
  * sets it for the next attempt. A full connection pool counts once per command,
  * including when the error callback of a command that runs out of retries passes
- * it again. See as_node_add_attempt_failure().
+ * it again. A connection that fails to open does not count. See
+ * as_node_add_attempt_failure().
  */
 static inline void
 as_event_add_attempt_failure(as_event_command* cmd, as_status status, bool server_timeout)
@@ -299,6 +300,10 @@ as_event_add_attempt_failure(as_event_command* cmd, as_status status, bool serve
 			return;
 		}
 		cmd->metrics_pool_refused = true;
+	}
+	else if (cmd->state >= AS_ASYNC_STATE_CONNECT && cmd->state <= AS_ASYNC_STATE_AUTH_READ_BODY) {
+		// The connection was still opening.
+		return;
 	}
 	as_node_add_attempt_failure(metrics, status, server_timeout);
 }
@@ -348,6 +353,16 @@ as_event_total_timeout(as_event_command* cmd);
 
 bool
 as_event_socket_retry(as_event_command* cmd);
+
+#if defined(AS_USE_LIBEV) || defined(AS_USE_LIBEVENT)
+/**
+ * @private
+ * Return whether the TCP connect of a clear text command connection succeeded. If it failed, retry
+ * the command or make its callback. Do not use cmd after this returns false.
+ */
+bool
+as_event_connect_succeeded(as_event_command* cmd);
+#endif
 
 /**
  * @private

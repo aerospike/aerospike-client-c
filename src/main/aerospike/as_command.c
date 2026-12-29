@@ -862,12 +862,10 @@ as_command_execute_sample(as_command* cmd, as_error* err, bool inherit_sample, b
 		status = as_node_get_connection(err, node, cmd, cmd->deadline_ms, &socket, &ctx);
 
 		if (status != AEROSPIKE_OK) {
-			// A full pool counts once per call. A connection timeout is a client timeout.
-			if (status != AEROSPIKE_ERR_NO_MORE_CONNECTIONS || !pool_refused) {
+			// A full pool counts once per call. A connection that fails to open is not an
+			// attempt. See as_node_add_attempt_failure().
+			if (status == AEROSPIKE_ERR_NO_MORE_CONNECTIONS && !pool_refused) {
 				as_node_add_attempt_failure(metrics, status, false);
-			}
-
-			if (status == AEROSPIKE_ERR_NO_MORE_CONNECTIONS) {
 				pool_refused = true;
 			}
 

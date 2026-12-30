@@ -852,6 +852,24 @@ as_lookup_node(
 		alternate_missing, as_socket_deadline(cluster->conn_timeout_ms), false);
 }
 
+// Keep the server's cluster-name for metrics snapshots. See as_cluster.server_cluster_name.
+static void
+as_lookup_set_server_cluster_name(as_cluster* cluster, const char* name)
+{
+	// The server returns "null" when it has no name.
+	if (cluster->cluster_name || *name == 0 || strcmp(name, "null") == 0) {
+		return;
+	}
+
+	pthread_mutex_lock(&cluster->metrics_lock);
+
+	if (!cluster->server_cluster_name || strcmp(cluster->server_cluster_name, name) != 0) {
+		cf_free(cluster->server_cluster_name);
+		cluster->server_cluster_name = cf_strdup(name);
+	}
+	pthread_mutex_unlock(&cluster->metrics_lock);
+}
+
 // Validate the node on the connected node_info->socket. Every failure closes the socket. Unless
 // login_until_deadline, a login replaces deadline with login_timeout_ms for the login and the
 // info requests after it.
@@ -915,13 +933,8 @@ as_lookup_node_validate(
 
 	as_string_builder sb;
 	as_string_builder_inita(&sb, 256, false);
-	as_string_builder_append(&sb, "node\npartition-generation\nbuild\n");
-	uint32_t args = 3;
-
-	if (cluster->cluster_name) {
-		as_string_builder_append(&sb, "cluster-name\n");
-		args++;
-	}
+	as_string_builder_append(&sb, "node\npartition-generation\ncluster-name\nbuild\n");
+	uint32_t args = 4;
 
 	if (detect_load_balancer && as_address_is_local(addr)) {
 		// localhost is never a load balancer.
@@ -989,6 +1002,9 @@ as_lookup_node_validate(
 		return AEROSPIKE_ERR_CLIENT;
 	}
 
+	nv = as_vector_get(&values, args++);
+	const char* cluster_name = nv->value;
+
 	// Process server build version.
 	nv = as_vector_get(&values, args++);
 
@@ -1050,14 +1066,12 @@ as_lookup_node_validate(
 
 	// Process cluster name.
 	if (cluster->cluster_name) {
-		nv = as_vector_get(&values, args++);
-		
-		if (strcmp(cluster->cluster_name, nv->value) != 0) {
+		if (strcmp(cluster->cluster_name, cluster_name) != 0) {
 			char addr_name[AS_IP_ADDRESS_SIZE];
 			as_address_name((struct sockaddr*)&node_info->addr, addr_name, sizeof(addr_name));
 			as_error_update(err, AEROSPIKE_ERR_CLIENT,
 					"Invalid node %s %s Expected cluster name '%s' Received '%s'",
-					node_info->name, addr_name, cluster->cluster_name, nv->value);
+					node_info->name, addr_name, cluster->cluster_name, cluster_name);
 			cf_free(response);
 			as_node_info_destroy(node_info);
 			return AEROSPIKE_ERR_CLIENT;
@@ -1101,6 +1115,7 @@ as_lookup_node_validate(
 		}
 	}
 
+	as_lookup_set_server_cluster_name(cluster, cluster_name);
 	cf_free(response);
 	return AEROSPIKE_OK;
 	

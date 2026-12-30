@@ -1888,7 +1888,6 @@ as_node_add_attempt_failure(as_ns_metrics* metrics, as_status status, bool serve
 	switch (status) {
 	case AEROSPIKE_OK:
 	case AEROSPIKE_ERR_RECORD_NOT_FOUND:
-	case AEROSPIKE_MAX_ERROR_RATE:
 	case AEROSPIKE_ERR_INVALID_NODE:
 		break;
 

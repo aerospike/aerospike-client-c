@@ -814,6 +814,25 @@ as_metrics_localtime(const time_t* now, struct tm* out)
 #endif
 }
 
+// Write the UTC time. See as_metrics_snapshot.timestamp.
+static void
+as_metrics_timestamp_utc(char* str, size_t str_size)
+{
+	time_t now = time(NULL);
+	struct tm utc;
+#if defined(_MSC_VER)
+	bool ok = gmtime_s(&utc, &now) == 0;
+#else
+	bool ok = gmtime_r(&now, &utc) != NULL;
+#endif
+
+	if (!ok) {
+		snprintf(str, str_size, "0000-00-00T00:00:00Z");
+		return;
+	}
+	strftime(str, str_size, "%Y-%m-%dT%H:%M:%SZ", &utc);
+}
+
 void
 as_metrics_timestamp(char* str, size_t str_size)
 {
@@ -1154,11 +1173,12 @@ as_metrics_snapshot_create_impl(
 	}
 
 	as_metrics_snapshot* snap = cf_calloc(1, sizeof(as_metrics_snapshot));
-	as_metrics_timestamp(snap->timestamp, sizeof(snap->timestamp));
+	as_metrics_timestamp_utc(snap->timestamp, sizeof(snap->timestamp));
 	snap->metrics_enabled = cluster->metrics_enabled;
 	snap->operational_metrics_enabled = operational;
 	snap->usage_metrics_enabled = cluster->metrics_enabled && cluster->metrics_usage_enabled;
-	snap->cluster_name = as_metrics_strdup_or_empty(cluster->cluster_name);
+	snap->cluster_name = as_metrics_strdup_or_empty(
+		cluster->cluster_name ? cluster->cluster_name : cluster->server_cluster_name);
 	snap->client_type = as_metrics_strdup_or_empty(aerospike_client_language);
 	snap->client_version = as_metrics_strdup_or_empty(aerospike_client_version);
 	snap->app_id = as_metrics_strdup_or_empty(cluster->app_id);
@@ -1501,12 +1521,23 @@ as_metrics_node_snapshot_merge(as_metrics_node_snapshot* snap, const as_metrics_
 	}
 }
 
+// The pools of a node that left close when the node is destroyed, after its final values are
+// copied, so count their connections as closed now.
+static void
+as_metrics_conn_close_pooled(as_metrics_conn_snapshot* conn)
+{
+	conn->closed += conn->in_pool;
+	conn->in_pool = 0;
+}
+
 // Caller holds cluster->metrics_lock.
 static void
 as_metrics_departed_add(as_cluster* cluster, as_node* node)
 {
 	as_metrics_node_snapshot* snap = NULL;
 	as_metrics_node_snapshot_create(node, &snap);
+	as_metrics_conn_close_pooled(&snap->sync);
+	as_metrics_conn_close_pooled(&snap->async);
 
 	if (!cluster->metrics_nodes_departed) {
 		cluster->metrics_nodes_departed = as_vector_create(sizeof(as_metrics_departed), 4);
@@ -1515,11 +1546,13 @@ as_metrics_departed_add(as_cluster* cluster, as_node* node)
 	as_vector* departed = cluster->metrics_nodes_departed;
 
 	if (departed->size >= AS_METRICS_NODES_DEPARTED_MAX) {
+		as_metrics_departed* oldest = as_vector_get(departed, 0);
+
 		as_log_warn(
 			"Metrics nodes_departed is full (%u entries); dropping final metrics for departed node %s",
-			AS_METRICS_NODES_DEPARTED_MAX, snap->name);
-		as_metrics_node_snapshot_destroy(snap);
-		return;
+			AS_METRICS_NODES_DEPARTED_MAX, oldest->snap->name);
+		as_metrics_node_snapshot_destroy(oldest->snap);
+		as_vector_remove(departed, 0);
 	}
 
 	as_metrics_departed entry = {

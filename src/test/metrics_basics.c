@@ -597,9 +597,10 @@ metrics_identity_ok(const as_metrics_snapshot* metrics_snapshot)
 		return false;
 	}
 
-	// Local timestamp is "YYYY-MM-DD HH:MM:SS".
-	if (strlen(metrics_snapshot->timestamp) != 19 || metrics_snapshot->timestamp[4] != '-' || metrics_snapshot->timestamp[7] != '-' ||
-			metrics_snapshot->timestamp[10] != ' ' || metrics_snapshot->timestamp[13] != ':' || metrics_snapshot->timestamp[16] != ':') {
+	// UTC timestamp is "YYYY-MM-DDTHH:MM:SSZ".
+	if (strlen(metrics_snapshot->timestamp) != 20 || metrics_snapshot->timestamp[4] != '-' || metrics_snapshot->timestamp[7] != '-' ||
+			metrics_snapshot->timestamp[10] != 'T' || metrics_snapshot->timestamp[13] != ':' || metrics_snapshot->timestamp[16] != ':' ||
+			metrics_snapshot->timestamp[19] != 'Z') {
 		return false;
 	}
 
@@ -1744,6 +1745,126 @@ metrics_dynamic_enable_operational(const char* yaml_body, bool file_exporter, bo
 	aerospike_destroy(client);
 	metrics_remove_dir(dir);
 	return status == AEROSPIKE_OK;
+}
+
+TEST(metrics_departed_keeps_newest, "nodes_departed drops its oldest entry at the cap and counts pooled connections as closed")
+{
+	as_config config;
+	as_config_init(&config);
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	policy.operational_enabled = true;
+	as_error err;
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	as_metrics_policy_destroy(&policy);
+
+	// Leave a connection in the pool of the node that holds the key.
+	as_key key;
+	as_key_init_str(&key, "test", "metrics", "metrics-departed-cap");
+	as_record* rec = NULL;
+	aerospike_key_exists(client, &err, NULL, &key, &rec);
+	as_record_destroy(rec);
+	as_key_destroy(&key);
+
+	as_cluster* cluster = client->cluster;
+	as_nodes* nodes = as_nodes_reserve(cluster);
+	as_node* node = NULL;
+
+	for (uint32_t i = 0; i < nodes->size; i++) {
+		if (as_node_get_sync_conns_opened(nodes->array[i]) > 0) {
+			node = nodes->array[i];
+			break;
+		}
+	}
+
+	// This simulates only the metrics side of nodes leaving. See
+	// metrics_rejoin_leaves_nodes_departed. The failure count tells the entries apart.
+	const uint32_t cap = 256;
+	bool node_found = node != NULL;
+
+	for (uint32_t i = 0; node_found && i <= cap; i++) {
+		as_store_uint32(&node->conn_open_failures, i);
+		pthread_mutex_lock(&cluster->metrics_lock);
+		as_metrics_runtime_node_close(&err, cluster, node);
+		pthread_mutex_unlock(&cluster->metrics_lock);
+	}
+	as_nodes_release(nodes);
+
+	as_metrics_snapshot* metrics_snapshot = NULL;
+	as_status snapshot_status = aerospike_get_metrics_snapshot(client, &err, &metrics_snapshot);
+	uint32_t count = 0;
+	uint32_t oldest = 0;
+	uint32_t newest = 0;
+	uint32_t in_pool = UINT32_MAX;
+	uint32_t closed = 0;
+	bool truncated = false;
+
+	if (snapshot_status == AEROSPIKE_OK) {
+		count = metrics_snapshot->nodes_departed_count;
+		truncated = metrics_snapshot->nodes_departed_possibly_truncated;
+
+		if (count > 0) {
+			as_metrics_node_snapshot* last = metrics_snapshot->nodes_departed[count - 1];
+			oldest = metrics_snapshot->nodes_departed[0]->conn_open_failures;
+			newest = last->conn_open_failures;
+			in_pool = last->sync.in_pool;
+			closed = last->sync.closed;
+		}
+		as_metrics_snapshot_destroy(metrics_snapshot);
+	}
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_true(node_found);
+	assert_int_eq(snapshot_status, AEROSPIKE_OK);
+	assert_int_eq(count, cap);
+	assert_true(truncated);
+	assert_int_eq(oldest, 1);
+	assert_int_eq(newest, cap);
+	assert_int_eq(in_pool, 0);
+	assert_true(closed > 0);
+}
+
+TEST(metrics_server_cluster_name, "the snapshot has the server's cluster-name when the config sets none")
+{
+	as_error err;
+	char* response = NULL;
+	assert_int_eq(aerospike_info_any(as, &err, NULL, "cluster-name", &response), AEROSPIKE_OK);
+
+	char expected[128];
+	const char* value = strchr(response, '\t');
+	snprintf(expected, sizeof(expected), "%s", value ? value + 1 : "");
+	expected[strcspn(expected, "\n")] = 0;
+	cf_free(response);
+
+	// The server returns "null" when it has no name.
+	if (strcmp(expected, "null") == 0) {
+		expected[0] = 0;
+	}
+
+	as_config config;
+	as_config_init(&config);
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	char actual[128];
+	actual[0] = 0;
+	as_metrics_snapshot* metrics_snapshot = NULL;
+	as_status status = aerospike_get_metrics_snapshot(client, &err, &metrics_snapshot);
+
+	if (status == AEROSPIKE_OK) {
+		snprintf(actual, sizeof(actual), "%s", metrics_snapshot->cluster_name);
+		as_metrics_snapshot_destroy(metrics_snapshot);
+	}
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_string_eq(actual, expected);
 }
 
 TEST(metrics_async_conn_latency, "an async connection open records connection latency")
@@ -3827,12 +3948,28 @@ metrics_read_conn_open_failures(aerospike* client)
 	return total;
 }
 
-// Read a key, sync and then async, on a new client whose new connections go to port.
+// Make the circuit breaker of every node refuse commands.
+static void
+metrics_trip_circuit_breaker(aerospike* client)
+{
+	as_nodes* nodes = as_nodes_reserve(client->cluster);
+
+	for (uint32_t i = 0; i < nodes->size; i++) {
+		as_node* node = nodes->array[i];
+		as_store_uint32(&node->error_rate, node->max_error_rate + 1);
+	}
+	as_nodes_release(nodes);
+}
+
+// Read a key, sync and then async, on a new client whose new connections go to port. If port is
+// zero, the circuit breaker refuses the reads instead.
 static bool
 metrics_read_unopened(uint16_t port, uint32_t total_timeout, metrics_unopened_result* result)
 {
 	as_config config;
 	as_config_init(&config);
+	// Keep tend from resetting the circuit breaker during the test.
+	config.error_rate_window = 1000;
 	aerospike* client = metrics_connect_client(&config);
 
 	if (!client) {
@@ -3845,7 +3982,13 @@ metrics_read_unopened(uint16_t port, uint32_t total_timeout, metrics_unopened_re
 	as_error err;
 	result->enable_status = aerospike_enable_metrics(client, &err, &policy);
 	as_metrics_policy_destroy(&policy);
-	metrics_redirect_nodes(client, port);
+
+	if (port == 0) {
+		metrics_trip_circuit_breaker(client);
+	}
+	else {
+		metrics_redirect_nodes(client, port);
+	}
 
 	as_policy_read read_policy;
 	as_policy_read_init(&read_policy);
@@ -3887,7 +4030,7 @@ metrics_read_unopened(uint16_t port, uint32_t total_timeout, metrics_unopened_re
 	return true;
 }
 
-TEST(metrics_refused_connection_no_attempt, "a refused connection counts on the node and not on the namespace")
+TEST(metrics_refused_connection_attempt, "a refused connection counts on the node and as one namespace error per attempt")
 {
 	// Nothing listens on port 1.
 	metrics_unopened_result result;
@@ -3897,7 +4040,8 @@ TEST(metrics_refused_connection_no_attempt, "a refused connection counts on the 
 	assert_true(result.sync_status != AEROSPIKE_OK);
 	assert_true(result.sync_conn_failures >= 1);
 	assert_true(result.snapshot_ok);
-	assert_int_eq(result.attempt_failures, 0);
+	// One sync attempt and one async attempt.
+	assert_int_eq(result.attempt_failures, as_event_loop_size > 0 ? 2 : 1);
 
 	if (as_event_loop_size > 0) {
 		assert_true(result.async_status != AEROSPIKE_OK);
@@ -3905,7 +4049,7 @@ TEST(metrics_refused_connection_no_attempt, "a refused connection counts on the 
 	}
 }
 
-TEST(metrics_connect_timeout_no_attempt, "a connection that times out while opening counts on the node and not on the namespace")
+TEST(metrics_connect_timeout_attempt, "a connection that times out while opening counts on the node and as one namespace timeout per attempt")
 {
 #if defined(__linux__)
 	// See fnode_set_silent().
@@ -3922,7 +4066,8 @@ TEST(metrics_connect_timeout_no_attempt, "a connection that times out while open
 	assert_int_eq(result.sync_status, AEROSPIKE_ERR_TIMEOUT);
 	assert_true(result.sync_conn_failures >= 1);
 	assert_true(result.snapshot_ok);
-	assert_int_eq(result.attempt_failures, 0);
+	// One sync attempt and one async attempt.
+	assert_int_eq(result.attempt_failures, as_event_loop_size > 0 ? 2 : 1);
 
 	if (as_event_loop_size > 0) {
 		assert_int_eq(result.async_status, AEROSPIKE_ERR_TIMEOUT);
@@ -3931,6 +4076,24 @@ TEST(metrics_connect_timeout_no_attempt, "a connection that times out while open
 #else
 	info("Skip because only Linux drops connects to a full accept backlog");
 #endif
+}
+
+TEST(metrics_circuit_breaker_attempt, "a command refused by the circuit breaker counts one namespace error per attempt")
+{
+	metrics_unopened_result result;
+	assert_true(metrics_read_unopened(0, 30000, &result));
+
+	assert_int_eq(result.enable_status, AEROSPIKE_OK);
+	assert_int_eq(result.sync_status, AEROSPIKE_MAX_ERROR_RATE);
+	assert_int_eq(result.sync_conn_failures, 0);
+	assert_true(result.snapshot_ok);
+	// One sync attempt and one async attempt.
+	assert_int_eq(result.attempt_failures, as_event_loop_size > 0 ? 2 : 1);
+
+	if (as_event_loop_size > 0) {
+		assert_int_eq(result.async_status, AEROSPIKE_MAX_ERROR_RATE);
+		assert_int_eq(result.async_conn_failures, 0);
+	}
 }
 
 TEST(metrics_scan_query_sample_once, "scan and query node commands reuse the user-call sampler decision")
@@ -4085,11 +4248,11 @@ TEST(metrics_attempt_failure_split, "each failed attempt increments one namespac
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_ASYNC_CONNECTION, false);
 	// The caller passes a full pool once per command.
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_NO_MORE_CONNECTIONS, false);
+	as_node_add_attempt_failure(&metrics, AEROSPIKE_MAX_ERROR_RATE, false);
 
 	// Not failures on the node.
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_OK, false);
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_RECORD_NOT_FOUND, false);
-	as_node_add_attempt_failure(&metrics, AEROSPIKE_MAX_ERROR_RATE, false);
 	as_node_add_attempt_failure(&metrics, AEROSPIKE_ERR_INVALID_NODE, false);
 
 	// An unsampled command has no metrics.
@@ -4100,7 +4263,7 @@ TEST(metrics_attempt_failure_split, "each failed attempt increments one namespac
 	assert_int_eq(metrics.snapshot_key_busy_count, 1);
 	assert_int_eq(metrics.record_too_big_count, 1);
 	assert_int_eq(metrics.device_overload_count, 1);
-	assert_int_eq(metrics.snapshot_error_count, 3);
+	assert_int_eq(metrics.snapshot_error_count, 4);
 
 	// as_node_stats counters are recorded separately.
 	assert_int_eq(metrics.error_count, 0);
@@ -4843,6 +5006,8 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_rejoin_leaves_nodes_departed);
 	suite_add(metrics_rejoin_after_enable_drops_old_counts);
 	suite_add(metrics_departed_per_exporter);
+	suite_add(metrics_departed_keeps_newest);
+	suite_add(metrics_server_cluster_name);
 	suite_add(metrics_disable_skips_added_exporters);
 	suite_add(metrics_async_conn_latency);
 	suite_add(metrics_latency_unit_microseconds);
@@ -4886,8 +5051,9 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_enable_clears_namespaces);
 	suite_add(metrics_pool_refusal_once);
 	suite_add(metrics_async_pool_refusal_once);
-	suite_add(metrics_refused_connection_no_attempt);
-	suite_add(metrics_connect_timeout_no_attempt);
+	suite_add(metrics_refused_connection_attempt);
+	suite_add(metrics_connect_timeout_attempt);
+	suite_add(metrics_circuit_breaker_attempt);
 	suite_add(metrics_scan_query_sample_once);
 	suite_add(metrics_async_scan_query_sample_once);
 	suite_add(metrics_attempt_failure_split);

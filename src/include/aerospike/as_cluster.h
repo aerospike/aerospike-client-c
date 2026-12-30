@@ -216,7 +216,15 @@ typedef struct as_cluster_s {
 	 * Expected cluster name for all nodes.  May be null.
 	 */
 	char* cluster_name;
-	
+
+	/**
+	 * @private
+	 * The server's cluster-name, for metrics snapshots. Set when a node is validated and
+	 * cluster_name is null. Null until then, or when the server has no name. Protected by
+	 * metrics_lock.
+	 */
+	char* server_cluster_name;
+
 	/**
 	 * Application identifier. as_config.app_id when set, otherwise the user name,
 	 * otherwise "not-set". See as_cluster_set_app_id().

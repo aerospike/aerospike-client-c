@@ -1900,10 +1900,13 @@ TEST(metrics_server_cluster_name, "the snapshot has the server's cluster-name wh
 }
 
 #if !defined(_MSC_VER)
-// Connect a client to a fake node with the given cluster-name reply, and copy the name in its
-// snapshot to name. Return the connect status.
+// Connect a client through host to a fake node with the given cluster-name reply, and copy the name
+// in its snapshot to name. The node advertises the address service unless it is NULL. Return the
+// connect status.
 static as_status
-metrics_read_fake_cluster_name(const char* reply, char* name, size_t size)
+metrics_read_fake_cluster_name(
+	const char* host, const char* service, const char* reply, char* name, size_t size
+	)
 {
 	name[0] = 0;
 
@@ -1916,9 +1919,13 @@ metrics_read_fake_cluster_name(const char* reply, char* name, size_t size)
 	fnode_set_partitions(&node, true);
 	fnode_set_cluster_name(&node, reply);
 
+	if (service) {
+		fnode_set_service_std(&node, service);
+	}
+
 	as_config config;
 	as_config_init(&config);
-	as_config_add_host(&config, "127.0.0.1", node.port);
+	as_config_add_host(&config, host, node.port);
 
 	aerospike* client = aerospike_new(&config);
 	as_error err;
@@ -1943,13 +1950,43 @@ TEST(metrics_server_cluster_name_error, "an error reply to cluster-name does not
 {
 #if !defined(_MSC_VER)
 	char name[128];
-	as_status status = metrics_read_fake_cluster_name("fake-cluster", name, sizeof(name));
+	as_status status = metrics_read_fake_cluster_name("127.0.0.1", NULL, "fake-cluster", name,
+		sizeof(name));
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_string_eq(name, "fake-cluster");
 
-	status = metrics_read_fake_cluster_name("ERROR:4:unrecognized command", name, sizeof(name));
+	status = metrics_read_fake_cluster_name("127.0.0.1", NULL, "ERROR:4:unrecognized command", name,
+		sizeof(name));
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_string_eq(name, "");
+#else
+	info("Skip because the fake node does not run on Windows");
+#endif
+}
+
+TEST(metrics_server_cluster_name_unreachable_service, "a node whose advertised address does not answer still joins and reports its cluster-name")
+{
+#if !defined(_MSC_VER)
+	// See fnode_set_mute().
+	fnode hung;
+	bool started = fnode_start(&hung, "BB9D0000000000C3");
+	fnode_set_mute(&hung, true);
+
+	char service[64];
+	snprintf(service, sizeof(service), "127.0.0.1:%u", hung.port);
+
+	// The client does not try the advertised address of a loopback seed. An IPv4-mapped address is
+	// not taken for loopback. See as_address_is_local().
+	char name[128];
+	as_status status = metrics_read_fake_cluster_name("::ffff:127.0.0.1", service, "fake-cluster",
+		name, sizeof(name));
+	uint32_t hung_accepts = fnode_get(&hung, &hung.accepts);
+	fnode_stop(&hung);
+
+	assert_true(started);
+	assert_true(hung_accepts > 0);
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_string_eq(name, "fake-cluster");
 #else
 	info("Skip because the fake node does not run on Windows");
 #endif
@@ -4771,6 +4808,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_departed_closes_pooled);
 	suite_add(metrics_server_cluster_name);
 	suite_add(metrics_server_cluster_name_error);
+	suite_add(metrics_server_cluster_name_unreachable_service);
 	suite_add(metrics_disable_exports_operational_latencies);
 	suite_add(metrics_async_conn_latency);
 	suite_add(metrics_latency_unit_microseconds);

@@ -1437,12 +1437,21 @@ TEST(translation_alt_empty_service_no_fail, "N-14 without fail_if_not_connected 
 	format(failed, sizeof(failed), "Seed 127.0.0.1 %u failed:", s.port);
 
 	assert_int_eq(status, AEROSPIKE_OK);
-	assert_int_eq(node_count(c.as), 0);
-	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "use_services_alternate", NULL), 1);
-	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, failed, "use_services_alternate", NULL), 1);
+	uint32_t nodes = node_count(c.as);
+
+	// Stop the tend thread before the checks. It re-seeds as soon as it starts, so the seed
+	// warning can be logged more than once.
+	fake_client_close(&c);
+
+	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN, "use_services_alternate", NULL);
+	uint32_t seed_warnings = log_capture_count(AS_LOG_LEVEL_WARN, failed, "use_services_alternate",
+		NULL);
+
+	assert_int_eq(nodes, 0);
+	assert_true(seed_warnings >= 1);
+	assert_int_eq(warnings, seed_warnings);
 	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Cluster seed(s) failed", NULL), 1);
 	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
-	fake_client_close(&c);
 
 	fake_node_stop(&s);
 }
@@ -2818,45 +2827,46 @@ run_known_translated(bool d_first)
 		return "cannot set the port-map translator";
 	}
 
-	char warning[192], stopped[256];
+	char warning[192], stopped[256], shared[192], at_b[64];
 	format(warning, sizeof(warning), "Address translator port-map gave peer D the address %s, "
 		"which answers as node B. The peer skips it", target);
 	format(stopped, sizeof(stopped), "Address translator port-map left node D with no address of "
 		"its own: %s is used by B. Not tried: 127.0.0.1:%u. Give each node its own reachable "
 		"address or mapping", target, d.port);
+	format(shared, sizeof(shared), "Address translator port-map gave peer D the address %s of "
+		"node B. The peer uses its other addresses", target);
+	format(at_b, sizeof(at_b), "Add node D %s", target);
 	const char* result = NULL;
+	bool joined = false;
 	log_capture_start();
 	as_status status = fake_client_connect(&c, &config);
+
+	// The tend thread runs the next tend as soon as it starts, so with B first one capture covers
+	// both tends.
+	if (status == AEROSPIKE_OK && !d_first) {
+		joined = wait_for_nodes(c.as, 3, 5000);
+	}
 	log_capture_stop();
 
 	if (status != AEROSPIKE_OK) {
 		result = "unexpected connect status";
 	}
 	else if (!d_first) {
-		if (node_count(c.as) != 2 || !has_node(c.as, "B") || has_node(c.as, "D")) {
-			result = "D was created at B's socket, or B was not created";
+		if (log_capture_count(AS_LOG_LEVEL_INFO, at_b, NULL) > 0) {
+			result = "D was created at B's socket";
+		}
+		else if (!joined || !has_node(c.as, "D") || node_port(c.as, "D") != d.port) {
+			result = "D did not join at its own address on a later tend";
 		}
 		else if (log_capture_count(AS_LOG_LEVEL_WARN, stopped, NULL) == 0) {
 			result = "D's -26 does not name port-map, B and the untried own address";
 		}
-		else if (log_capture_count(AS_LOG_LEVEL_WARN, "gave peer D", NULL) > 0 ||
+		else if (log_capture_count(AS_LOG_LEVEL_WARN, warning, NULL) > 0 ||
 			log_capture_count(AS_LOG_LEVEL_INFO, "skips address", NULL) > 0) {
 			result = "the collided address was logged as a skip";
 		}
-		else {
-			char shared[192];
-			format(shared, sizeof(shared), "Address translator port-map gave peer D the address "
-				"%s of node B. The peer uses its other addresses", target);
-			log_capture_start();
-			bool joined = wait_for_nodes(c.as, 3, 5000);
-			log_capture_stop();
-
-			if (!joined || !has_node(c.as, "D") || node_port(c.as, "D") != d.port) {
-				result = "D did not join at its own address on a later tend";
-			}
-			else if (log_capture_count(AS_LOG_LEVEL_WARN, shared, NULL) == 0) {
-				result = "the address shared with the cluster node B is not logged as a warning";
-			}
+		else if (log_capture_count(AS_LOG_LEVEL_WARN, shared, NULL) == 0) {
+			result = "the address shared with the cluster node B is not logged as a warning";
 		}
 	}
 	else if (node_count(c.as) != 3 || !has_node(c.as, "B") || !has_node(c.as, "D")) {

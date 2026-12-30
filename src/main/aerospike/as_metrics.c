@@ -150,15 +150,6 @@ as_metrics_policy_merge(aerospike* as, const as_metrics_policy* src, as_metrics_
 				cfg->export_interval : src->export_interval,
 			sizeof(mrg->export_interval));
 
-		// metrics.exporter file overrides an application report_dir that is empty
-		// only when metrics.report_dir is absent. An explicit "" stays empty.
-		if (as_field_is_set(bitmap, AS_METRICS_EXPORTER) &&
-				!as_field_is_set(bitmap, AS_METRICS_REPORT_DIR) &&
-				cfg->metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE &&
-				mrg->report_dir[0] == '\0') {
-			as_strncpy(mrg->report_dir, ".", sizeof(mrg->report_dir));
-		}
-
 		mrg->latency_unit = as_field_is_set(bitmap, AS_METRICS_LATENCY_UNIT) ?
 			cfg->latency_unit : src->latency_unit;
 		mrg->operational_enabled = as_field_is_set(bitmap, AS_METRICS_OPERATIONAL) ?
@@ -176,9 +167,105 @@ as_metrics_policy_merge(aerospike* as, const as_metrics_policy* src, as_metrics_
 	}
 }
 
+// Keep a copy of the application's policy. See as_cluster.metrics_app_policy.
+static void
+as_metrics_app_policy_set(as_cluster* cluster, const as_metrics_policy* policy, bool exporters_only)
+{
+	as_metrics_app_policy_clear(cluster);
+
+	as_metrics_policy* copy = cf_malloc(sizeof(as_metrics_policy));
+	*copy = *policy;
+	copy->labels = as_metrics_labels_copy(policy->labels);
+	copy->exporters = NULL;
+
+	if (policy->exporters && policy->exporters->size > 0) {
+		copy->exporters = as_vector_create(sizeof(as_metrics_exporter*), policy->exporters->size);
+
+		for (uint32_t i = 0; i < policy->exporters->size; i++) {
+			as_metrics_exporter* exporter = as_vector_get_ptr(policy->exporters, i);
+			as_vector_append(copy->exporters, &exporter);
+		}
+	}
+	cluster->metrics_app_policy = copy;
+	cluster->metrics_app_exporters_only = exporters_only;
+}
+
+// List the exporters in kept, then those in added that are not in kept. added can be NULL.
+static as_vector*
+as_metrics_exporters_join(as_vector* kept, as_vector* added)
+{
+	as_vector* joined = as_vector_create(sizeof(as_metrics_exporter*), kept->size + 1);
+
+	for (uint32_t i = 0; i < kept->size; i++) {
+		as_metrics_exporter* exporter = as_vector_get_ptr(kept, i);
+		as_vector_append(joined, &exporter);
+	}
+
+	uint32_t added_size = added ? added->size : 0;
+
+	for (uint32_t i = 0; i < added_size; i++) {
+		as_metrics_exporter* exporter = as_vector_get_ptr(added, i);
+		bool found = false;
+
+		for (uint32_t j = 0; j < kept->size && !found; j++) {
+			found = as_vector_get_ptr(kept, j) == exporter;
+		}
+
+		if (!found) {
+			as_vector_append(joined, &exporter);
+		}
+	}
+	return joined;
+}
+
 //---------------------------------
 // Functions
 //---------------------------------
+
+void
+as_metrics_app_policy_clear(as_cluster* cluster)
+{
+	as_metrics_policy* policy = cluster->metrics_app_policy;
+
+	if (!policy) {
+		return;
+	}
+	as_metrics_labels_destroy(policy->labels);
+
+	if (policy->exporters) {
+		as_vector_destroy(policy->exporters);
+	}
+	cf_free(policy);
+	cluster->metrics_app_policy = NULL;
+	cluster->metrics_app_exporters_only = false;
+}
+
+void
+as_metrics_app_policy_merge(aerospike* as, as_metrics_policy* policy)
+{
+	const as_metrics_policy* app_policy = as->cluster->metrics_app_policy;
+
+	if (!app_policy) {
+		as_config* config = aerospike_load_config(as);
+		*policy = config->policies.metrics;
+		return;
+	}
+
+	// Same policy as aerospike_enable_metrics().
+	as_metrics_policy merged;
+	const as_metrics_policy* effective = &merged;
+
+	if (as->cluster->metrics_app_exporters_only) {
+		as_config* config = aerospike_load_config(as);
+		merged = config->policies.metrics;
+		merged.exporters = app_policy->exporters;
+	}
+	else {
+		effective = as_metrics_policy_merge(as, app_policy, &merged);
+	}
+	*policy = *effective;
+	policy->operational_enabled = as_metrics_operational_resolve(as, effective);
+}
 
 as_status
 aerospike_enable_metrics(aerospike* as, as_error* err, const as_metrics_policy* policy)
@@ -195,14 +282,39 @@ aerospike_enable_metrics(aerospike* as, as_error* err, const as_metrics_policy* 
 			"Metrics can not be enabled by this function when metrics is disabled by dynamic configuration");
 	}
 
+	const as_metrics_policy* app_policy = policy;
 	as_metrics_policy merged;
 	policy = as_metrics_policy_merge(as, policy, &merged);
 
 	as_metrics_policy resolved = *policy;
-	resolved.operational_enabled = as_metrics_operational_resolve(as, policy);
+	as_metrics_policy* prev_policy = cluster->metrics_app_policy;
+	as_vector* joined = NULL;
 
-	as_status status = as_cluster_enable_metrics(err, cluster, &resolved);
+	// Without a policy, keep the exporters of an earlier one. See as_metrics_policy.exporters.
+	if (!app_policy && prev_policy && prev_policy->exporters) {
+		joined = as_metrics_exporters_join(prev_policy->exporters, policy->exporters);
+		resolved.exporters = joined;
+	}
+	resolved.operational_enabled = as_metrics_operational_resolve(as, &resolved);
 
+	as_status status = as_cluster_enable_metrics(err, cluster, &resolved, true);
+
+	if (status == AEROSPIKE_OK) {
+		if (app_policy) {
+			as_metrics_app_policy_set(cluster, app_policy, false);
+		}
+		else if (joined) {
+			as_metrics_app_policy_set(cluster, &resolved, true);
+		}
+		else {
+			// The settings of an earlier policy no longer apply.
+			as_metrics_app_policy_clear(cluster);
+		}
+	}
+
+	if (joined) {
+		as_vector_destroy(joined);
+	}
 	pthread_mutex_unlock(&cluster->metrics_lock);
 	return status;
 }
@@ -222,7 +334,10 @@ aerospike_disable_metrics(aerospike* as, as_error* err)
 			"Metrics can not be disabled by this function when metrics is enabled by dynamic configuration");
 	}
 
-	as_status status = as_cluster_disable_metrics(err, cluster);
+	as_status status = as_cluster_disable_metrics(err, cluster, true);
+
+	// The application may now destroy its exporters.
+	as_metrics_app_policy_clear(cluster);
 	pthread_mutex_unlock(&cluster->metrics_lock);
 	return status;
 }
@@ -434,7 +549,9 @@ struct as_metrics_runtime_s {
 	bool thread_running;
 };
 
-static as_status as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool force, as_error* err);
+static as_status as_metrics_runtime_export(
+	as_cluster* cluster, as_metrics_runtime* rt, bool final_client_owned_export, as_error* err
+	);
 static void as_metrics_runtime_free(as_metrics_runtime* rt);
 static void as_metrics_snapshot_clone_nodes_departed(const as_cluster* cluster, as_metrics_snapshot* snap);
 static void as_metrics_node_snapshot_merge(as_metrics_node_snapshot* snap, const as_metrics_node_snapshot* prev);
@@ -1168,6 +1285,9 @@ aerospike_get_metrics_snapshot(aerospike* as, as_error* err, as_metrics_snapshot
 		labels = rt->labels;
 		cpu = rt->cpu;
 	}
+	else if (cluster->metrics_labels_set) {
+		labels = cluster->metrics_labels;
+	}
 	else {
 		as_config* config = aerospike_load_config(as);
 		labels = config->policies.metrics.labels;
@@ -1531,7 +1651,9 @@ as_metrics_departed_drain(as_cluster* cluster, as_metrics_runtime* rt)
 }
 
 static void
-as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_snapshot* snap, bool force)
+as_metrics_export_slots(
+	as_cluster* cluster, as_metrics_runtime* rt, as_metrics_snapshot* snap, bool final_client_owned_export
+	)
 {
 	// Each exporter gets the departed entries it has not exported, so an exporter
 	// that fails or is suspended still gets a departed node's final sample later.
@@ -1546,7 +1668,14 @@ as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_
 	for (uint32_t i = 0; i < rt->slots->size; i++) {
 		as_metrics_exporter_slot* slot = as_vector_get(rt->slots, i);
 
-		if (!force && slot->suspend_remaining > 0) {
+		// The final export on disable goes only to the client-owned file exporter,
+		// even when it is suspended, so the log ends with a final cluster line.
+		// Exporters the application added are not called once metrics are disabled.
+		if (final_client_owned_export && !slot->owned) {
+			continue;
+		}
+
+		if (!final_client_owned_export && slot->suspend_remaining > 0) {
 			slot->suspend_remaining--;
 			continue;
 		}
@@ -1607,6 +1736,23 @@ as_metrics_export_slots(as_cluster* cluster, as_metrics_runtime* rt, as_metrics_
 }
 
 static bool
+as_metrics_runtime_has_owned_exporter(as_metrics_runtime* rt)
+{
+	if (!rt->slots) {
+		return false;
+	}
+
+	for (uint32_t i = 0; i < rt->slots->size; i++) {
+		as_metrics_exporter_slot* slot = as_vector_get(rt->slots, i);
+
+		if (slot->owned) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
 as_metrics_runtime_has_file_exporter(as_metrics_runtime* rt)
 {
 	if (!rt->slots) {
@@ -1624,7 +1770,9 @@ as_metrics_runtime_has_file_exporter(as_metrics_runtime* rt)
 }
 
 static as_status
-as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool force, as_error* err)
+as_metrics_runtime_export(
+	as_cluster* cluster, as_metrics_runtime* rt, bool final_client_owned_export, as_error* err
+	)
 {
 	as_metrics_snapshot* snap = NULL;
 	// One snapshot is shared by every exporter. When the file exporter is present,
@@ -1643,7 +1791,7 @@ as_metrics_runtime_export(as_cluster* cluster, as_metrics_runtime* rt, bool forc
 	}
 
 	as_metrics_snapshot_clone_nodes_departed(cluster, snap);
-	as_metrics_export_slots(cluster, rt, snap, force);
+	as_metrics_export_slots(cluster, rt, snap, final_client_owned_export);
 	as_metrics_departed_drain(cluster, rt);
 	as_metrics_snapshot_destroy(snap);
 	return AEROSPIKE_OK;
@@ -1855,7 +2003,10 @@ as_metrics_latency_layout_valid(const as_metrics_policy* policy)
 }
 
 as_status
-as_metrics_runtime_enable(as_error* err, as_cluster* cluster, const as_metrics_policy* policy)
+as_metrics_runtime_enable(
+	as_error* err, as_cluster* cluster, const as_metrics_policy* policy,
+	bool final_client_owned_export
+	)
 {
 	bool custom_listener = policy->metrics_listeners.enable_listener != NULL;
 
@@ -1897,7 +2048,7 @@ as_metrics_runtime_enable(as_error* err, as_cluster* cluster, const as_metrics_p
 	bool turning_on = !cluster->metrics_enabled;
 
 	if (cluster->metrics_enabled || cluster->metrics_runtime) {
-		as_status status = as_metrics_runtime_disable(err, cluster);
+		as_status status = as_metrics_runtime_disable(err, cluster, final_client_owned_export);
 
 		if (status != AEROSPIKE_OK) {
 			as_log_warn("Metrics disable error: %s %s", as_error_string(status), err->message);
@@ -1981,6 +2132,12 @@ as_metrics_runtime_enable(as_error* err, as_cluster* cluster, const as_metrics_p
 		cluster->metrics_listeners.snapshot_listener == as_metrics_writer_snapshot;
 	cluster->metrics_enabled = true;
 
+	// The header(2) file has no latency unit, so shippers read its buckets as milliseconds.
+	if (cluster->metrics_file_writer && policy->latency_unit != AS_METRICS_LATENCY_MILLISECONDS) {
+		as_log_warn("Metrics latency_unit is not milliseconds. The metrics log file does not "
+			"record the unit, so readers that expect milliseconds misread its latency buckets");
+	}
+
 	if (rt->slots->size > 0 || cluster->metrics_listeners.snapshot_listener) {
 		pthread_mutex_lock(&rt->lock);
 
@@ -2012,7 +2169,9 @@ as_metrics_runtime_enable(as_error* err, as_cluster* cluster, const as_metrics_p
 }
 
 as_status
-as_metrics_runtime_disable(as_error* err, as_cluster* cluster)
+as_metrics_runtime_disable(
+	as_error* err, as_cluster* cluster, bool final_client_owned_export
+	)
 {
 	as_metrics_runtime* rt = cluster->metrics_runtime;
 	bool was_enabled = cluster->metrics_enabled;
@@ -2033,7 +2192,9 @@ as_metrics_runtime_disable(as_error* err, as_cluster* cluster)
 	as_error export_err;
 	as_error_reset(&export_err);
 
-	if (rt && rt->slots && rt->slots->size > 0) {
+	// Only the client-owned file exporter gets a final export. See
+	// as_metrics_export_slots().
+	if (final_client_owned_export && rt && as_metrics_runtime_has_owned_exporter(rt)) {
 		status = as_metrics_runtime_export(cluster, rt, true, &export_err);
 	}
 
@@ -2057,6 +2218,12 @@ as_metrics_runtime_disable(as_error* err, as_cluster* cluster)
 	cluster->metrics_file_writer = false;
 
 	if (rt) {
+		// Keep the labels for on-demand snapshots. See aerospike_get_metrics_snapshot().
+		as_metrics_labels_destroy(cluster->metrics_labels);
+		cluster->metrics_labels = rt->labels;
+		cluster->metrics_labels_set = true;
+		rt->labels = NULL;
+
 		as_metrics_runtime_free(rt);
 		cluster->metrics_runtime = NULL;
 	}

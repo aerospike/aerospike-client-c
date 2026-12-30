@@ -638,8 +638,11 @@ typedef struct as_metrics_policy_s {
 	 * - metrics.report_dir set: replaces report_dir. An empty value installs no
 	 *   file exporter.
 	 * - metrics.exporter file with no metrics.report_dir: installs the file
-	 *   exporter. An empty report_dir uses ".".
+	 *   exporter when report_dir is not empty.
 	 * - metrics.exporter none or custom: does not install the file exporter.
+	 * - metrics.enabled set, with neither metrics.report_dir nor metrics.exporter file:
+	 *   dynamic configuration owns the metrics state, so report_dir is empty and no file
+	 *   exporter is installed. A policy passed to aerospike_enable_metrics() keeps its report_dir.
 	 * - No metrics.exporter key: installs the file exporter when report_dir is not
 	 *   empty and no exporters were added. Added exporters are called instead.
 	 *
@@ -717,6 +720,10 @@ typedef struct as_metrics_policy_s {
 	 * Bucket unit for latency histograms. Elapsed time truncates to this unit, so a
 	 * sample shorter than one unit records 0 in the first bucket.
 	 *
+	 * The learn-metrics log file writes its buckets in this unit, but its header(2) has no
+	 * unit field, and existing readers assume milliseconds. Enable logs a warning when a
+	 * file writer is installed with another unit.
+	 *
 	 * Default: AS_METRICS_LATENCY_MILLISECONDS
 	 */
 	as_metrics_latency_unit latency_unit;
@@ -783,7 +790,10 @@ typedef struct as_metrics_policy_s {
 
 	/**
 	 * Exporters appended with as_metrics_policy_add_exporter(). The application
-	 * owns these exporters.
+	 * owns these exporters. aerospike_enable_metrics() keeps them registered until
+	 * aerospike_disable_metrics() or aerospike_close(), so a dynamic configuration
+	 * restart keeps calling them. Destroy them only after that. Enabling again without
+	 * a policy also keeps them. Enabling again with another policy replaces them.
 	 *
 	 * They are called when dynamic configuration metrics.exporter is custom, and
 	 * when that key is not set. file uses the built-in writer instead. none does
@@ -869,6 +879,8 @@ as_metrics_policy_set_report_dir(as_metrics_policy* policy, const char* report_d
 /**
  * Append an exporter. The application owns `exporter` and destroys it after
  * metrics are disabled. The snapshot passed to export_fn is valid only for that call.
+ * The exporter is called only by the periodic export. Disabling metrics stops
+ * those calls and does not call the exporter again.
  */
 static inline void
 as_metrics_policy_add_exporter(as_metrics_policy* policy, as_metrics_exporter* exporter)
@@ -995,18 +1007,48 @@ as_metrics_counters_reset(struct as_cluster_s* cluster);
 /**
  * @private
  * Install exporters, keep deprecated listeners, and start the metrics thread.
+ * Running metrics are disabled first. See as_metrics_runtime_disable() for
+ * final_client_owned_export.
  * Called with cluster->metrics_lock held.
  */
 AS_EXTERN as_status
-as_metrics_runtime_enable(as_error* err, struct as_cluster_s* cluster, const as_metrics_policy* policy);
+as_metrics_runtime_enable(
+	as_error* err, struct as_cluster_s* cluster, const as_metrics_policy* policy,
+	bool final_client_owned_export
+	);
 
 /**
  * @private
- * Stop the metrics thread, push a final snapshot, and release client-owned exporters.
+ * Stop the metrics thread and release the exporters. When final_client_owned_export is
+ * true, first write a final snapshot to the client-owned file exporter. Exporters the
+ * application added are not called. A dynamic configuration change passes false, because it is
+ * applied on the tend thread, where no export may run.
  * Called with cluster->metrics_lock held. May drop and reacquire that lock to join the thread.
  */
 AS_EXTERN as_status
-as_metrics_runtime_disable(as_error* err, struct as_cluster_s* cluster);
+as_metrics_runtime_disable(
+	as_error* err, struct as_cluster_s* cluster, bool final_client_owned_export
+	);
+
+/**
+ * @private
+ * Fill policy with what a dynamic configuration change enables: the application policy
+ * kept by aerospike_enable_metrics() merged with the configuration, so its exporters,
+ * listeners and labels stay registered, or the configuration policy when there is none.
+ * The labels, exporters and listeners still belong to the source policy.
+ * Reads the configuration bitmap, so call it after the new bitmap is installed.
+ * Called with cluster->metrics_lock held.
+ */
+void
+as_metrics_app_policy_merge(struct aerospike_s* as, as_metrics_policy* policy);
+
+/**
+ * @private
+ * Release the application policy kept by aerospike_enable_metrics(). See
+ * as_cluster.metrics_app_policy.
+ */
+void
+as_metrics_app_policy_clear(struct as_cluster_s* cluster);
 
 /**
  * @private
@@ -1038,6 +1080,8 @@ as_metrics_departed_move_to_prior(struct as_cluster_s* cluster, struct as_node_s
  * Operational metrics are on with the learn-metrics file exporter or deprecated
  * listeners, and otherwise follow the policy. See as_metrics_policy.operational_enabled.
  * Usage metrics stay off unless the policy enables them.
+ * A NULL policy uses the client config's metrics policy. See as_metrics_policy.exporters
+ * for the exporters it keeps from an earlier call.
  */
 AS_EXTERN as_status
 aerospike_enable_metrics(struct aerospike_s* as, as_error* err, const as_metrics_policy* policy);
@@ -1053,6 +1097,9 @@ aerospike_get_metrics_snapshot(struct aerospike_s* as, as_error* err, as_metrics
 
 /**
  * Disable extended periodic cluster and node latency metrics.
+ * Stops collection and periodic export. Exporters added with
+ * as_metrics_policy_add_exporter() are not called again. The file exporter that
+ * enable installed from report_dir writes a final cluster line and closes its file.
  */
 AS_EXTERN as_status
 aerospike_disable_metrics(struct aerospike_s* as, as_error* err);

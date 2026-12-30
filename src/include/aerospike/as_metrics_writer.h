@@ -64,11 +64,14 @@ typedef as_metrics_file_exporter as_metrics_writer;
  * Destroy it after metrics are disabled. Do not destroy an exporter that enable
  * installed itself from report_dir; disable destroys that instance.
  *
- * The metrics log file is not created until the first Export, or the first
- * Export after each re-enable. That Export creates
- * report_dir/metrics-YYYYMMDDHHMMSS.log and writes the header. Disable closes
- * it and does not append to that file later.
- * Later exports append a cluster line and one node line per nodes_departed entry.
+ * The metrics log file is not created until the first Export. That Export creates
+ * report_dir/metrics-YYYYMMDDHHMMSS.log, with a -N suffix when that name is taken, and
+ * writes the header. Later exports append a cluster line and one node line per
+ * nodes_departed entry.
+ *
+ * Disable destroys only the exporter that enable installed from report_dir, which
+ * closes its file. A file exporter the application added keeps its file open across
+ * disable and re-enable until the application destroys it.
  */
 AS_EXTERN as_status
 as_metrics_file_exporter_create(

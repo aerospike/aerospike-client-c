@@ -1437,12 +1437,21 @@ TEST(translation_alt_empty_service_no_fail, "N-14 without fail_if_not_connected 
 	format(failed, sizeof(failed), "Seed 127.0.0.1 %u failed:", s.port);
 
 	assert_int_eq(status, AEROSPIKE_OK);
-	assert_int_eq(node_count(c.as), 0);
-	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "use_services_alternate", NULL), 1);
-	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, failed, "use_services_alternate", NULL), 1);
+	uint32_t nodes = node_count(c.as);
+
+	// Stop the tend thread before the checks. It re-seeds as soon as it starts, so the seed
+	// warning can be logged more than once.
+	fake_client_close(&c);
+
+	uint32_t warnings = log_capture_count(AS_LOG_LEVEL_WARN, "use_services_alternate", NULL);
+	uint32_t seed_warnings = log_capture_count(AS_LOG_LEVEL_WARN, failed, "use_services_alternate",
+		NULL);
+
+	assert_int_eq(nodes, 0);
+	assert_true(seed_warnings >= 1);
+	assert_int_eq(warnings, seed_warnings);
 	assert_int_eq(log_capture_count(AS_LOG_LEVEL_WARN, "Cluster seed(s) failed", NULL), 1);
 	assert_int_eq(log_capture_count(AS_LOG_LEVEL_ERROR, "use_services_alternate", NULL), 0);
-	fake_client_close(&c);
 
 	fake_node_stop(&s);
 }

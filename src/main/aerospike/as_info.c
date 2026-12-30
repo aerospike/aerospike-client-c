@@ -95,7 +95,11 @@ as_info_parse_error(char* begin, char** message)
 	return rc;
 }
 
-static bool
+//---------------------------------
+// Functions
+//---------------------------------
+
+bool
 as_info_keep_connection(as_status status)
 {
 	switch (status) {
@@ -111,10 +115,6 @@ as_info_keep_connection(as_status status)
 			return true;
 	}
 }
-
-//---------------------------------
-// Functions
-//---------------------------------
 
 static as_status
 as_info_command_impl(

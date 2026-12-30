@@ -2827,45 +2827,46 @@ run_known_translated(bool d_first)
 		return "cannot set the port-map translator";
 	}
 
-	char warning[192], stopped[256];
+	char warning[192], stopped[256], shared[192], at_b[64];
 	format(warning, sizeof(warning), "Address translator port-map gave peer D the address %s, "
 		"which answers as node B. The peer skips it", target);
 	format(stopped, sizeof(stopped), "Address translator port-map left node D with no address of "
 		"its own: %s is used by B. Not tried: 127.0.0.1:%u. Give each node its own reachable "
 		"address or mapping", target, d.port);
+	format(shared, sizeof(shared), "Address translator port-map gave peer D the address %s of "
+		"node B. The peer uses its other addresses", target);
+	format(at_b, sizeof(at_b), "Add node D %s", target);
 	const char* result = NULL;
+	bool joined = false;
 	log_capture_start();
 	as_status status = fake_client_connect(&c, &config);
+
+	// The tend thread runs the next tend as soon as it starts, so with B first one capture covers
+	// both tends.
+	if (status == AEROSPIKE_OK && !d_first) {
+		joined = wait_for_nodes(c.as, 3, 5000);
+	}
 	log_capture_stop();
 
 	if (status != AEROSPIKE_OK) {
 		result = "unexpected connect status";
 	}
 	else if (!d_first) {
-		if (node_count(c.as) != 2 || !has_node(c.as, "B") || has_node(c.as, "D")) {
-			result = "D was created at B's socket, or B was not created";
+		if (log_capture_count(AS_LOG_LEVEL_INFO, at_b, NULL) > 0) {
+			result = "D was created at B's socket";
+		}
+		else if (!joined || !has_node(c.as, "D") || node_port(c.as, "D") != d.port) {
+			result = "D did not join at its own address on a later tend";
 		}
 		else if (log_capture_count(AS_LOG_LEVEL_WARN, stopped, NULL) == 0) {
 			result = "D's -26 does not name port-map, B and the untried own address";
 		}
-		else if (log_capture_count(AS_LOG_LEVEL_WARN, "gave peer D", NULL) > 0 ||
+		else if (log_capture_count(AS_LOG_LEVEL_WARN, warning, NULL) > 0 ||
 			log_capture_count(AS_LOG_LEVEL_INFO, "skips address", NULL) > 0) {
 			result = "the collided address was logged as a skip";
 		}
-		else {
-			char shared[192];
-			format(shared, sizeof(shared), "Address translator port-map gave peer D the address "
-				"%s of node B. The peer uses its other addresses", target);
-			log_capture_start();
-			bool joined = wait_for_nodes(c.as, 3, 5000);
-			log_capture_stop();
-
-			if (!joined || !has_node(c.as, "D") || node_port(c.as, "D") != d.port) {
-				result = "D did not join at its own address on a later tend";
-			}
-			else if (log_capture_count(AS_LOG_LEVEL_WARN, shared, NULL) == 0) {
-				result = "the address shared with the cluster node B is not logged as a warning";
-			}
+		else if (log_capture_count(AS_LOG_LEVEL_WARN, shared, NULL) == 0) {
+			result = "the address shared with the cluster node B is not logged as a warning";
 		}
 	}
 	else if (node_count(c.as) != 3 || !has_node(c.as, "B") || !has_node(c.as, "D")) {

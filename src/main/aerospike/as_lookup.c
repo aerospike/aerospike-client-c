@@ -1106,6 +1106,17 @@ as_lookup_node_validate(
 		}
 	}
 
+	// Ask before as_set_node_address(), which can use up the deadline on an address that this
+	// client cannot reach.
+	status = as_lookup_server_cluster_name(cluster, err, node_info, deadline);
+
+	if (status != AEROSPIKE_OK) {
+		as_socket_error_append(err, (struct sockaddr*)&node_info->addr);
+		cf_free(response);
+		as_node_info_destroy(node_info);
+		return status;
+	}
+
 	if (service) {
 		char* service_value = (args < values.size) ? ((as_name_value*)as_vector_get(&values, args++))->value : NULL;
 
@@ -1144,13 +1155,6 @@ as_lookup_node_validate(
 	}
 
 	cf_free(response);
-	status = as_lookup_server_cluster_name(cluster, err, node_info, deadline);
-
-	if (status != AEROSPIKE_OK) {
-		as_socket_error_append(err, (struct sockaddr*)&node_info->addr);
-		as_node_info_destroy(node_info);
-		return status;
-	}
 	return AEROSPIKE_OK;
 	
 Error: {

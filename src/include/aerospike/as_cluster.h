@@ -220,8 +220,8 @@ typedef struct as_cluster_s {
 	/**
 	 * @private
 	 * The server's cluster-name, for metrics snapshots. Set when a node is validated and
-	 * cluster_name is null. Null until then, or when the server has no name. Protected by
-	 * metrics_lock.
+	 * cluster_name is null. Null until then, or when the server has no name. Written under
+	 * metrics_lock by the thread that validates nodes; other threads read it under metrics_lock.
 	 */
 	char* server_cluster_name;
 

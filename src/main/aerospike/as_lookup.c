@@ -860,15 +860,8 @@ as_lookup_server_cluster_name(
 	as_cluster* cluster, as_error* err, as_node_info* node_info, uint64_t deadline
 	)
 {
-	if (cluster->cluster_name) {
-		return AEROSPIKE_OK;
-	}
-
-	pthread_mutex_lock(&cluster->metrics_lock);
-	bool known = cluster->server_cluster_name != NULL;
-	pthread_mutex_unlock(&cluster->metrics_lock);
-
-	if (known) {
+	// Only the thread that validates nodes sets the name, so it can check it without the lock.
+	if (cluster->cluster_name || cluster->server_cluster_name) {
 		return AEROSPIKE_OK;
 	}
 
@@ -894,10 +887,7 @@ as_lookup_server_cluster_name(
 	// The server returns "null" when it has no name.
 	if (name && status == AEROSPIKE_OK && *name && strcmp(name, "null") != 0) {
 		pthread_mutex_lock(&cluster->metrics_lock);
-
-		if (!cluster->server_cluster_name) {
-			cluster->server_cluster_name = cf_strdup(name);
-		}
+		cluster->server_cluster_name = cf_strdup(name);
 		pthread_mutex_unlock(&cluster->metrics_lock);
 	}
 	cf_free(response);

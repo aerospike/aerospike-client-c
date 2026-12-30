@@ -1927,10 +1927,10 @@ TEST(metrics_departed_keeps_newest, "nodes_departed drops its oldest entry at th
 
 	// This simulates only the metrics side of nodes leaving. See
 	// metrics_rejoin_leaves_nodes_departed. The failure count tells the entries apart.
-	const uint32_t cap = 256;
+	const uint32_t max_departed = 256;
 	bool node_found = node != NULL;
 
-	for (uint32_t i = 0; node_found && i <= cap; i++) {
+	for (uint32_t i = 0; node_found && i <= max_departed; i++) {
 		as_store_uint32(&node->conn_open_failures, i);
 		pthread_mutex_lock(&cluster->metrics_lock);
 		as_metrics_runtime_node_close(&err, cluster, node);
@@ -1940,23 +1940,23 @@ TEST(metrics_departed_keeps_newest, "nodes_departed drops its oldest entry at th
 
 	as_metrics_snapshot* metrics_snapshot = NULL;
 	as_status snapshot_status = aerospike_get_metrics_snapshot(client, &err, &metrics_snapshot);
-	uint32_t count = 0;
-	uint32_t oldest = 0;
-	uint32_t newest = 0;
-	uint32_t in_pool = UINT32_MAX;
-	uint32_t closed = 0;
-	bool truncated = false;
+	uint32_t departed_count = 0;
+	uint32_t oldest_open_failures = 0;
+	uint32_t newest_open_failures = 0;
+	uint32_t newest_in_pool = UINT32_MAX;
+	uint32_t newest_closed = 0;
+	bool possibly_truncated = false;
 
 	if (snapshot_status == AEROSPIKE_OK) {
-		count = metrics_snapshot->nodes_departed_count;
-		truncated = metrics_snapshot->nodes_departed_possibly_truncated;
+		departed_count = metrics_snapshot->nodes_departed_count;
+		possibly_truncated = metrics_snapshot->nodes_departed_possibly_truncated;
 
-		if (count > 0) {
-			as_metrics_node_snapshot* last = metrics_snapshot->nodes_departed[count - 1];
-			oldest = metrics_snapshot->nodes_departed[0]->conn_open_failures;
-			newest = last->conn_open_failures;
-			in_pool = last->sync.in_pool;
-			closed = last->sync.closed;
+		if (departed_count > 0) {
+			as_metrics_node_snapshot* newest_node = metrics_snapshot->nodes_departed[departed_count - 1];
+			oldest_open_failures = metrics_snapshot->nodes_departed[0]->conn_open_failures;
+			newest_open_failures = newest_node->conn_open_failures;
+			newest_in_pool = newest_node->sync.in_pool;
+			newest_closed = newest_node->sync.closed;
 		}
 		as_metrics_snapshot_destroy(metrics_snapshot);
 	}
@@ -1966,12 +1966,12 @@ TEST(metrics_departed_keeps_newest, "nodes_departed drops its oldest entry at th
 	assert_int_eq(enable_status, AEROSPIKE_OK);
 	assert_true(node_found);
 	assert_int_eq(snapshot_status, AEROSPIKE_OK);
-	assert_int_eq(count, cap);
-	assert_true(truncated);
-	assert_int_eq(oldest, 1);
-	assert_int_eq(newest, cap);
-	assert_int_eq(in_pool, 0);
-	assert_true(closed > 0);
+	assert_int_eq(departed_count, max_departed);
+	assert_true(possibly_truncated);
+	assert_int_eq(oldest_open_failures, 1);
+	assert_int_eq(newest_open_failures, max_departed);
+	assert_int_eq(newest_in_pool, 0);
+	assert_true(newest_closed > 0);
 }
 
 TEST(metrics_server_cluster_name, "the snapshot has the server's cluster-name when the config sets none")

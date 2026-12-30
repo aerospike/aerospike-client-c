@@ -1704,7 +1704,7 @@ as_metrics_departed_drain(as_cluster* cluster, as_metrics_runtime* rt)
 // export_seq come from as_metrics_export_prepare().
 static void
 as_metrics_export_slots(
-	as_metrics_runtime* rt, as_metrics_snapshot* snap, const uint64_t* seqs, uint64_t export_seq,
+	as_vector* slots, as_metrics_snapshot* snap, const uint64_t* seqs, uint64_t export_seq,
 	bool final_client_owned_export
 	)
 {
@@ -1718,8 +1718,8 @@ as_metrics_export_slots(
 		subset = cf_malloc(sizeof(as_metrics_node_snapshot*) * all_count);
 	}
 
-	for (uint32_t i = 0; i < rt->slots->size; i++) {
-		as_metrics_exporter_slot* slot = as_vector_get(rt->slots, i);
+	for (uint32_t i = 0; i < slots->size; i++) {
+		as_metrics_exporter_slot* slot = as_vector_get(slots, i);
 
 		// The final export on disable goes only to the client-owned file exporter,
 		// even when it is suspended, so the log ends with a final cluster line.
@@ -1870,7 +1870,7 @@ as_metrics_runtime_export(
 		return status;
 	}
 
-	as_metrics_export_slots(rt, snap, seqs, export_seq, final_client_owned_export);
+	as_metrics_export_slots(rt->slots, snap, seqs, export_seq, final_client_owned_export);
 	as_metrics_export_finish(cluster, rt, snap, seqs);
 	return AEROSPIKE_OK;
 }
@@ -1902,7 +1902,7 @@ as_metrics_runtime_notify(as_cluster* cluster)
 			// exporter cannot stall tend. Only this thread uses rt->slots while it
 			// runs, and disable joins this thread before it frees rt.
 			pthread_mutex_unlock(&cluster->metrics_lock);
-			as_metrics_export_slots(rt, snap, seqs, export_seq, false);
+			as_metrics_export_slots(rt->slots, snap, seqs, export_seq, false);
 			pthread_mutex_lock(&cluster->metrics_lock);
 			as_metrics_export_finish(cluster, rt, snap, seqs);
 		}

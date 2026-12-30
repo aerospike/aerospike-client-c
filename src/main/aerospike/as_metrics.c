@@ -1580,8 +1580,9 @@ as_metrics_node_snapshot_merge(as_metrics_node_snapshot* snap, const as_metrics_
 	}
 }
 
-// The pools of a node that left close when the node is destroyed, after its final values are
-// copied, so count their connections as closed now.
+// Count the idle connections in a departed node's final snapshot as closed. The client closes them
+// when it destroys the node, which is too late for the snapshot to include. This changes only the
+// snapshot.
 static void
 as_metrics_conn_close_pooled(as_metrics_conn_snapshot* conn)
 {

@@ -852,6 +852,48 @@ as_lookup_node(
 		alternate_missing, as_socket_deadline(cluster->conn_timeout_ms), false);
 }
 
+// Ask for the server's cluster-name, for metrics snapshots only. This is a separate request
+// because an error reply fails the whole request, and the name must not keep a node out of the
+// cluster. Return an error only when the socket can no longer be used.
+static as_status
+as_lookup_server_cluster_name(
+	as_cluster* cluster, as_error* err, as_node_info* node_info, uint64_t deadline
+	)
+{
+	// Only the thread that validates nodes sets the name, so it can check it without the lock.
+	if (cluster->cluster_name || cluster->server_cluster_name) {
+		return AEROSPIKE_OK;
+	}
+
+	char* response = NULL;
+	as_status status = as_info_command(err, &node_info->socket, NULL, "cluster-name", true, deadline,
+		0, &response);
+
+	if (status != AEROSPIKE_OK) {
+		if (! as_info_keep_connection(status)) {
+			return status;
+		}
+		// The server replied with an error.
+		as_error_reset(err);
+		return AEROSPIKE_OK;
+	}
+
+	char* name = NULL;
+
+	if (response) {
+		status = as_info_parse_single_response(response, &name);
+	}
+
+	// The server returns "null" when it has no name.
+	if (name && status == AEROSPIKE_OK && *name && strcmp(name, "null") != 0) {
+		pthread_mutex_lock(&cluster->metrics_lock);
+		cluster->server_cluster_name = cf_strdup(name);
+		pthread_mutex_unlock(&cluster->metrics_lock);
+	}
+	cf_free(response);
+	return AEROSPIKE_OK;
+}
+
 // Validate the node on the connected node_info->socket. Every failure closes the socket. Unless
 // login_until_deadline, a login replaces deadline with login_timeout_ms for the login and the
 // info requests after it.
@@ -1102,6 +1144,13 @@ as_lookup_node_validate(
 	}
 
 	cf_free(response);
+	status = as_lookup_server_cluster_name(cluster, err, node_info, deadline);
+
+	if (status != AEROSPIKE_OK) {
+		as_socket_error_append(err, (struct sockaddr*)&node_info->addr);
+		as_node_info_destroy(node_info);
+		return status;
+	}
 	return AEROSPIKE_OK;
 	
 Error: {

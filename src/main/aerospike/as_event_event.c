@@ -729,7 +729,9 @@ static void
 as_event_callback_common(as_event_command* cmd, as_event_connection* conn) {
 	switch (cmd->state) {
 	case AS_ASYNC_STATE_CONNECT:
-		as_event_connect_complete(cmd);
+		if (as_event_connect_succeeded(cmd)) {
+			as_event_connect_complete(cmd);
+		}
 		break;
 
 	case AS_ASYNC_STATE_TLS_CONNECT:

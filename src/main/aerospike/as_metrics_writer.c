@@ -390,9 +390,12 @@ as_metrics_write_node_snapshot(as_string_builder* sb, const as_metrics_node_snap
 static as_status
 as_metrics_write_cluster_line(as_error* err, as_metrics_file_exporter* mw, const as_metrics_snapshot* snapshot)
 {
+	char now_str[128];
+	as_metrics_timestamp(now_str, sizeof(now_str));
+
 	as_string_builder sb;
 	as_string_builder_inita(&sb, 16384, true);
-	as_string_builder_append(&sb, snapshot->timestamp);
+	as_string_builder_append(&sb, now_str);
 	as_string_builder_append(&sb, " cluster[");
 	as_string_builder_append(&sb, snapshot->cluster_name ? snapshot->cluster_name : "");
 	as_string_builder_append_char(&sb, ',');
@@ -461,10 +464,13 @@ as_metrics_write_cluster_line(as_error* err, as_metrics_file_exporter* mw, const
 static as_status
 as_metrics_write_departed(as_error* err, as_metrics_file_exporter* mw, const as_metrics_snapshot* snapshot)
 {
+	char now_str[128];
+	as_metrics_timestamp(now_str, sizeof(now_str));
+
 	for (uint32_t i = 0; i < snapshot->nodes_departed_count; i++) {
 		as_string_builder sb;
 		as_string_builder_inita(&sb, 16384, true);
-		as_string_builder_append(&sb, snapshot->timestamp);
+		as_string_builder_append(&sb, now_str);
 		as_string_builder_append_char(&sb, ' ');
 		as_metrics_write_node_snapshot(&sb, snapshot->nodes_departed[i]);
 		as_string_builder_append_newline(&sb);

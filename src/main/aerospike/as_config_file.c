@@ -5616,7 +5616,7 @@ as_cluster_update(
 			pthread_mutex_lock(&cluster->metrics_lock);
 			char* old = config->app_id;
 			config->app_id = src->app_id;
-			cluster->app_id = config->app_id;
+			as_cluster_set_app_id(cluster, config->app_id);
 			cf_free(old);
 			pthread_mutex_unlock(&cluster->metrics_lock);
 		}
@@ -5629,7 +5629,7 @@ as_cluster_update(
 			pthread_mutex_lock(&cluster->metrics_lock);
 			char* old = config->app_id;
 			config->app_id = orig->app_id ? cf_strdup(orig->app_id) : NULL;
-			cluster->app_id = config->app_id;
+			as_cluster_set_app_id(cluster, config->app_id);
 			cf_free(old);
 			pthread_mutex_unlock(&cluster->metrics_lock);
 		}

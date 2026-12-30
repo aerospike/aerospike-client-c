@@ -256,12 +256,10 @@ typedef struct as_command_s {
 	uint32_t partition_id;
 	as_policy_replica replica;
 	// Monotonic nanoseconds from cf_getns() at the start of this command.
-	// 0 when the v3 command latency sample is not taken.
+	// AS_LATENCY_NOT_STARTED when the v3 command latency sample is not taken.
 	// Elapsed time is cf_getns() minus this value and includes retries.
 	// A successful command records that elapsed time as v3 command latency
 	// when metrics_whole_call is true.
-	// Namespace latency starts here only for a batch sub-batch.
-	// See as_node_rpc_latency_begin().
 	uint64_t command_begin;
 	uint64_t deadline_ms;
 	uint32_t socket_timeout;

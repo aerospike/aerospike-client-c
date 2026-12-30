@@ -321,7 +321,8 @@ destroy_versions(uint64_t* versions)
 // needed. A node command whose keys are in one namespace (ns is set) records its bytes
 // under that namespace. A sampled node command whose keys are in more than one namespace
 // (ns is NULL) splits its bytes between those namespaces in proportion to the bytes of their
-// rows. See as_batch_ns_bytes_record().
+// rows, and adds its latency sample to each of them. See as_batch_ns_bytes_record() and
+// as_batch_ns_bytes_add_latency().
 static inline as_vector*
 as_batch_ns_bytes_create(bool sampled, const char* ns)
 {
@@ -444,6 +445,22 @@ as_batch_ns_bytes_record(
 		}
 	}
 	as_batch_ns_bytes_clear_in(row_bytes_by_ns);
+}
+
+// Add one latency sample, with the same duration, to each namespace of a node command's rows.
+static void
+as_batch_ns_bytes_add_latency(
+	as_cluster* cluster, as_node* node, as_vector* row_bytes_by_ns, as_latency_type latency_type,
+	uint64_t elapsed_nanos
+	)
+{
+	for (uint32_t i = 0; i < row_bytes_by_ns->size; i++) {
+		as_batch_ns_bytes* entry = as_vector_get(row_bytes_by_ns, i);
+		// Must use global namespace due to reference equality logic in as_node_find_namespace().
+		const char* ns = as_partition_tables_get_ns(cluster, entry->ns);
+		as_ns_metrics* ns_metrics = as_node_prepare_metrics(node, ns);
+		as_node_add_rpc_latency(ns_metrics, latency_type, elapsed_nanos);
+	}
 }
 
 static inline void
@@ -942,6 +959,21 @@ as_batch_add_ns_bytes(as_command* cmd, as_node* node, as_ns_metrics* metrics, ui
 	return true;
 }
 
+// Latency version of as_batch_add_ns_bytes().
+bool
+as_batch_add_ns_latency(as_command* cmd, as_node* node, uint64_t elapsed_nanos)
+{
+	as_batch_task* task = cmd->udata;
+
+	if (! task->row_bytes_by_ns) {
+		return false;
+	}
+
+	as_batch_ns_bytes_add_latency(cmd->cluster, node, task->row_bytes_by_ns, cmd->latency_type,
+		elapsed_nanos);
+	return true;
+}
+
 // Forget the response rows of the previous attempt of a sync node command. Only a successful
 // attempt is recorded by as_batch_add_ns_bytes().
 void
@@ -966,6 +998,21 @@ as_batch_async_add_ns_bytes(as_event_command* cmd)
 
 	as_batch_ns_bytes_record(cmd->cluster, cmd->node, cmd->metrics, bc->row_bytes_by_ns, cmd->bytes_out,
 		cmd->bytes_in);
+	return true;
+}
+
+// Async version of as_batch_add_ns_latency().
+bool
+as_batch_async_add_ns_latency(as_event_command* cmd, uint64_t elapsed_nanos)
+{
+	as_async_batch_command* bc = (as_async_batch_command*)cmd;
+
+	if (! bc->row_bytes_by_ns) {
+		return false;
+	}
+
+	as_batch_ns_bytes_add_latency(cmd->cluster, cmd->node, bc->row_bytes_by_ns, cmd->latency_type,
+		elapsed_nanos);
 	return true;
 }
 
@@ -2471,9 +2518,9 @@ as_batch_key_ns(as_vector* records, as_key* keys, uint32_t offset)
 }
 
 // Namespace of the keys in one node sub-batch, used for its namespace metrics.
-// A sub-batch with keys from more than one namespace records its latency, errors, and timeouts
-// under the empty namespace and splits its bytes between the namespaces of its keys. See
-// as_batch_ns_bytes_create(). A split retry keeps the namespace of the sub-batch it came from.
+// A sub-batch with keys from more than one namespace records its errors and timeouts under the
+// empty namespace, splits its bytes between the namespaces of its keys, and adds its latency
+// sample to each of them. See as_batch_ns_bytes_create(). A split retry keeps the namespace of the sub-batch it came from.
 // See as_node_prepare_metrics().
 static const char*
 as_batch_offsets_ns(as_cluster* cluster, as_vector* offsets, as_vector* records, as_key* keys)
@@ -4412,7 +4459,7 @@ as_batch_records_execute(
 	)
 {
 	as_cluster* cluster = as->cluster;
-	uint64_t call_begin = 0;
+	uint64_t call_begin = AS_LATENCY_NOT_STARTED;
 	bool sampled = false;
 
 	// The async entry point already counted this user batch.

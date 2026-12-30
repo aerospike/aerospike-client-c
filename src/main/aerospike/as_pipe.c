@@ -404,6 +404,7 @@ as_pipe_get_connection(as_event_command* cmd)
 	}
 
 	cmd->event_loop->errors++;
+	as_event_add_attempt_failure(cmd, AEROSPIKE_ERR_NO_MORE_CONNECTIONS, false);
 
 	// AEROSPIKE_ERR_NO_MORE_CONNECTIONS should be handled as timeout (true) because
 	// it's not an indicator of impending data migration.  This retry is recursive.

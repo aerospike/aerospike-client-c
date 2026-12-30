@@ -147,6 +147,9 @@ fnode_reply(fnode* n, const char* name, char* body, char* out, size_t cap)
 		else if (strcmp(line, "service-clear-std") == 0) {
 			value = n->service_std;
 		}
+		else if (strcmp(line, "cluster-name") == 0) {
+			value = n->cluster_name;
+		}
 		else if (strcmp(line, "replicas") == 0 && n->partitions) {
 			fnode_replicas(replicas, sizeof(replicas));
 			value = replicas;
@@ -584,6 +587,14 @@ fnode_set_service_std(fnode* n, const char* service)
 {
 	pthread_mutex_lock(&n->lock);
 	snprintf(n->service_std, sizeof(n->service_std), "%s", service);
+	pthread_mutex_unlock(&n->lock);
+}
+
+void
+fnode_set_cluster_name(fnode* n, const char* name)
+{
+	pthread_mutex_lock(&n->lock);
+	snprintf(n->cluster_name, sizeof(n->cluster_name), "%s", name);
 	pthread_mutex_unlock(&n->lock);
 }
 

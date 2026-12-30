@@ -852,22 +852,56 @@ as_lookup_node(
 		alternate_missing, as_socket_deadline(cluster->conn_timeout_ms), false);
 }
 
-// Keep the server's cluster-name for metrics snapshots. See as_cluster.server_cluster_name.
-static void
-as_lookup_set_server_cluster_name(as_cluster* cluster, const char* name)
+// Ask for the server's cluster-name, for metrics snapshots only. This is a separate request
+// because an error reply fails the whole request, and the name must not keep a node out of the
+// cluster. Return an error only when the socket can no longer be used.
+static as_status
+as_lookup_server_cluster_name(
+	as_cluster* cluster, as_error* err, as_node_info* node_info, uint64_t deadline
+	)
 {
-	// The server returns "null" when it has no name.
-	if (cluster->cluster_name || *name == 0 || strcmp(name, "null") == 0) {
-		return;
+	if (cluster->cluster_name) {
+		return AEROSPIKE_OK;
 	}
 
 	pthread_mutex_lock(&cluster->metrics_lock);
-
-	if (!cluster->server_cluster_name || strcmp(cluster->server_cluster_name, name) != 0) {
-		cf_free(cluster->server_cluster_name);
-		cluster->server_cluster_name = cf_strdup(name);
-	}
+	bool known = cluster->server_cluster_name != NULL;
 	pthread_mutex_unlock(&cluster->metrics_lock);
+
+	if (known) {
+		return AEROSPIKE_OK;
+	}
+
+	char* response = NULL;
+	as_status status = as_info_command(err, &node_info->socket, NULL, "cluster-name", true, deadline,
+		0, &response);
+
+	if (status != AEROSPIKE_OK) {
+		if (! as_info_keep_connection(status)) {
+			return status;
+		}
+		// The server replied with an error.
+		as_error_reset(err);
+		return AEROSPIKE_OK;
+	}
+
+	char* name = NULL;
+
+	if (response) {
+		status = as_info_parse_single_response(response, &name);
+	}
+
+	// The server returns "null" when it has no name.
+	if (name && status == AEROSPIKE_OK && *name && strcmp(name, "null") != 0) {
+		pthread_mutex_lock(&cluster->metrics_lock);
+
+		if (!cluster->server_cluster_name) {
+			cluster->server_cluster_name = cf_strdup(name);
+		}
+		pthread_mutex_unlock(&cluster->metrics_lock);
+	}
+	cf_free(response);
+	return AEROSPIKE_OK;
 }
 
 // Validate the node on the connected node_info->socket. Every failure closes the socket. Unless
@@ -933,8 +967,13 @@ as_lookup_node_validate(
 
 	as_string_builder sb;
 	as_string_builder_inita(&sb, 256, false);
-	as_string_builder_append(&sb, "node\npartition-generation\ncluster-name\nbuild\n");
-	uint32_t args = 4;
+	as_string_builder_append(&sb, "node\npartition-generation\nbuild\n");
+	uint32_t args = 3;
+
+	if (cluster->cluster_name) {
+		as_string_builder_append(&sb, "cluster-name\n");
+		args++;
+	}
 
 	if (detect_load_balancer && as_address_is_local(addr)) {
 		// localhost is never a load balancer.
@@ -1002,9 +1041,6 @@ as_lookup_node_validate(
 		return AEROSPIKE_ERR_CLIENT;
 	}
 
-	nv = as_vector_get(&values, args++);
-	const char* cluster_name = nv->value;
-
 	// Process server build version.
 	nv = as_vector_get(&values, args++);
 
@@ -1066,12 +1102,14 @@ as_lookup_node_validate(
 
 	// Process cluster name.
 	if (cluster->cluster_name) {
-		if (strcmp(cluster->cluster_name, cluster_name) != 0) {
+		nv = as_vector_get(&values, args++);
+		
+		if (strcmp(cluster->cluster_name, nv->value) != 0) {
 			char addr_name[AS_IP_ADDRESS_SIZE];
 			as_address_name((struct sockaddr*)&node_info->addr, addr_name, sizeof(addr_name));
 			as_error_update(err, AEROSPIKE_ERR_CLIENT,
 					"Invalid node %s %s Expected cluster name '%s' Received '%s'",
-					node_info->name, addr_name, cluster->cluster_name, cluster_name);
+					node_info->name, addr_name, cluster->cluster_name, nv->value);
 			cf_free(response);
 			as_node_info_destroy(node_info);
 			return AEROSPIKE_ERR_CLIENT;
@@ -1115,8 +1153,14 @@ as_lookup_node_validate(
 		}
 	}
 
-	as_lookup_set_server_cluster_name(cluster, cluster_name);
 	cf_free(response);
+	status = as_lookup_server_cluster_name(cluster, err, node_info, deadline);
+
+	if (status != AEROSPIKE_OK) {
+		as_socket_error_append(err, (struct sockaddr*)&node_info->addr);
+		as_node_info_destroy(node_info);
+		return status;
+	}
 	return AEROSPIKE_OK;
 	
 Error: {

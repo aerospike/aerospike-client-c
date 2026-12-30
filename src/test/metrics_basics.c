@@ -52,7 +52,7 @@
 #include <unistd.h>
 #endif
 
-#if defined(__linux__)
+#if !defined(_MSC_VER)
 #include "discovery_fake_node.h"
 #endif
 #include "test.h"
@@ -1865,6 +1865,62 @@ TEST(metrics_server_cluster_name, "the snapshot has the server's cluster-name wh
 
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_string_eq(actual, expected);
+}
+
+#if !defined(_MSC_VER)
+// Connect a client to a fake node with the given cluster-name reply, and copy the name in its
+// snapshot to name. Return the connect status.
+static as_status
+metrics_read_fake_cluster_name(const char* reply, char* name, size_t size)
+{
+	name[0] = 0;
+
+	fnode node;
+
+	if (!fnode_start(&node, "BB9D0000000000C2")) {
+		fnode_stop(&node);
+		return AEROSPIKE_ERR_CLIENT;
+	}
+	fnode_set_partitions(&node, true);
+	fnode_set_cluster_name(&node, reply);
+
+	as_config config;
+	as_config_init(&config);
+	as_config_add_host(&config, "127.0.0.1", node.port);
+
+	aerospike* client = aerospike_new(&config);
+	as_error err;
+	as_status status = aerospike_connect(client, &err);
+
+	if (status == AEROSPIKE_OK) {
+		as_metrics_snapshot* metrics_snapshot = NULL;
+
+		if (aerospike_get_metrics_snapshot(client, &err, &metrics_snapshot) == AEROSPIKE_OK) {
+			snprintf(name, size, "%s", metrics_snapshot->cluster_name);
+			as_metrics_snapshot_destroy(metrics_snapshot);
+		}
+		aerospike_close(client, &err);
+	}
+	aerospike_destroy(client);
+	fnode_stop(&node);
+	return status;
+}
+#endif
+
+TEST(metrics_server_cluster_name_error, "an error reply to cluster-name does not keep a node out of the cluster")
+{
+#if !defined(_MSC_VER)
+	char name[128];
+	as_status status = metrics_read_fake_cluster_name("fake-cluster", name, sizeof(name));
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_string_eq(name, "fake-cluster");
+
+	status = metrics_read_fake_cluster_name("ERROR:4:unrecognized command", name, sizeof(name));
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_string_eq(name, "");
+#else
+	info("Skip because the fake node does not run on Windows");
+#endif
 }
 
 TEST(metrics_async_conn_latency, "an async connection open records connection latency")
@@ -5008,6 +5064,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_departed_per_exporter);
 	suite_add(metrics_departed_keeps_newest);
 	suite_add(metrics_server_cluster_name);
+	suite_add(metrics_server_cluster_name_error);
 	suite_add(metrics_disable_skips_added_exporters);
 	suite_add(metrics_async_conn_latency);
 	suite_add(metrics_latency_unit_microseconds);

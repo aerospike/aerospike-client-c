@@ -2065,10 +2065,13 @@ TEST(metrics_server_cluster_name, "the snapshot has the server's cluster-name wh
 }
 
 #if !defined(_MSC_VER)
-// Connect a client to a fake node with the given cluster-name reply, and copy the name in its
-// snapshot to name. Return the connect status.
+// Connect a client through host to a fake node with the given cluster-name reply, and copy the name
+// in its snapshot to name. The node advertises the address service unless it is NULL. Return the
+// connect status.
 static as_status
-metrics_read_fake_cluster_name(const char* reply, char* name, size_t size)
+metrics_read_fake_cluster_name(
+	const char* host, const char* service, const char* reply, char* name, size_t size
+	)
 {
 	name[0] = 0;
 
@@ -2081,9 +2084,13 @@ metrics_read_fake_cluster_name(const char* reply, char* name, size_t size)
 	fnode_set_partitions(&node, true);
 	fnode_set_cluster_name(&node, reply);
 
+	if (service) {
+		fnode_set_service_std(&node, service);
+	}
+
 	as_config config;
 	as_config_init(&config);
-	as_config_add_host(&config, "127.0.0.1", node.port);
+	as_config_add_host(&config, host, node.port);
 
 	aerospike* client = aerospike_new(&config);
 	as_error err;
@@ -2108,13 +2115,43 @@ TEST(metrics_server_cluster_name_error, "an error reply to cluster-name does not
 {
 #if !defined(_MSC_VER)
 	char name[128];
-	as_status status = metrics_read_fake_cluster_name("fake-cluster", name, sizeof(name));
+	as_status status = metrics_read_fake_cluster_name("127.0.0.1", NULL, "fake-cluster", name,
+		sizeof(name));
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_string_eq(name, "fake-cluster");
 
-	status = metrics_read_fake_cluster_name("ERROR:4:unrecognized command", name, sizeof(name));
+	status = metrics_read_fake_cluster_name("127.0.0.1", NULL, "ERROR:4:unrecognized command", name,
+		sizeof(name));
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_string_eq(name, "");
+#else
+	info("Skip because the fake node does not run on Windows");
+#endif
+}
+
+TEST(metrics_server_cluster_name_unreachable_service, "a node whose advertised address does not answer still joins and reports its cluster-name")
+{
+#if !defined(_MSC_VER)
+	// See fnode_set_mute().
+	fnode hung;
+	bool started = fnode_start(&hung, "BB9D0000000000C3");
+	fnode_set_mute(&hung, true);
+
+	char service[64];
+	snprintf(service, sizeof(service), "127.0.0.1:%u", hung.port);
+
+	// The client does not try the advertised address of a loopback seed. An IPv4-mapped address is
+	// not taken for loopback. See as_address_is_local().
+	char name[128];
+	as_status status = metrics_read_fake_cluster_name("::ffff:127.0.0.1", service, "fake-cluster",
+		name, sizeof(name));
+	uint32_t hung_accepts = fnode_get(&hung, &hung.accepts);
+	fnode_stop(&hung);
+
+	assert_true(started);
+	assert_true(hung_accepts > 0);
+	assert_int_eq(status, AEROSPIKE_OK);
+	assert_string_eq(name, "fake-cluster");
 #else
 	info("Skip because the fake node does not run on Windows");
 #endif
@@ -2561,7 +2598,7 @@ TEST(metrics_empty_report_dir, "empty report_dir does not install the file expor
 	assert_int_eq(logs, 0);
 }
 
-TEST(metrics_exporter_suppresses_file, "a registered exporter receives the snapshot and skips report_dir")
+TEST(metrics_exporter_beside_file, "an added exporter is called and an explicit report_dir also gets a log")
 {
 	char dir[256];
 	assert_true(metrics_create_temp_dir_path(dir, sizeof(dir)));
@@ -2591,7 +2628,90 @@ TEST(metrics_exporter_suppresses_file, "a registered exporter receives the snaps
 
 	assert_int_eq(status, AEROSPIKE_OK);
 	assert_true(calls >= 1);
-	assert_int_eq(logs, 0);
+	assert_int_eq(logs, 1);
+}
+
+// Enable and disable with one added exporter in an empty working directory, and return
+// the number of logs there. -1 means a setup or enable failure. An added file exporter
+// writes to the policy's report_dir.
+static int
+metrics_count_default_dir_logs(bool set_report_dir, bool file_exporter)
+{
+	char dir[256];
+	char previous[1024];
+
+	if (!metrics_create_temp_dir_path(dir, sizeof(dir))) {
+		return -1;
+	}
+
+#if defined(_MSC_VER)
+	bool moved = GetCurrentDirectoryA(sizeof(previous), previous) > 0 && SetCurrentDirectoryA(dir);
+#else
+	bool moved = getcwd(previous, sizeof(previous)) != NULL && chdir(dir) == 0;
+#endif
+
+	if (!moved) {
+		metrics_remove_dir(dir);
+		return -1;
+	}
+
+	as_metrics_policy policy;
+	as_metrics_policy_init(&policy);
+	strcpy(policy.export_interval, "50ms");
+
+	if (set_report_dir) {
+		as_metrics_policy_set_report_dir(&policy, ".");
+	}
+
+	as_error err;
+	as_status status = AEROSPIKE_OK;
+	metrics_test_exporter* exporter = metrics_exporter_new(false);
+	as_metrics_exporter* added = &exporter->base;
+
+	if (file_exporter) {
+		status = as_metrics_file_exporter_create(&err, &policy, &added);
+	}
+
+	if (status == AEROSPIKE_OK) {
+		as_metrics_policy_add_exporter(&policy, added);
+		status = metrics_enable(&policy, &err);
+		as_sleep(200);
+		metrics_disable();
+
+		if (file_exporter) {
+			as_metrics_file_exporter_destroy(added);
+		}
+	}
+
+	int logs = status == AEROSPIKE_OK ? metrics_count_logs(".") : -1;
+	as_metrics_policy_destroy(&policy);
+	cf_free(exporter);
+
+#if defined(_MSC_VER)
+	SetCurrentDirectoryA(previous);
+#else
+	if (chdir(previous) != 0) {
+		logs = -1;
+	}
+#endif
+	metrics_remove_dir(dir);
+	return logs;
+}
+
+TEST(metrics_exporter_default_report_dir, "beside an added exporter, the default report_dir gets a log only when it was set")
+{
+	int unset_logs = metrics_count_default_dir_logs(false, false);
+	int set_logs = metrics_count_default_dir_logs(true, false);
+
+	assert_int_eq(unset_logs, 0);
+	assert_int_eq(set_logs, 1);
+}
+
+TEST(metrics_added_file_exporter_single_log, "an added file exporter with the same report_dir writes the only log")
+{
+	int logs = metrics_count_default_dir_logs(true, true);
+
+	assert_int_eq(logs, 1);
 }
 
 static void
@@ -5577,6 +5697,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_departed_closes_pooled);
 	suite_add(metrics_server_cluster_name);
 	suite_add(metrics_server_cluster_name_error);
+	suite_add(metrics_server_cluster_name_unreachable_service);
 	suite_add(metrics_export_outside_lock);
 	suite_add(metrics_file_exporter_keeps_command_latency);
 	suite_add(metrics_disable_skips_added_exporters);
@@ -5592,7 +5713,9 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_file_writes_node_conn_latency);
 	suite_add(metrics_file_omits_usage_columns);
 	suite_add(metrics_empty_report_dir);
-	suite_add(metrics_exporter_suppresses_file);
+	suite_add(metrics_exporter_beside_file);
+	suite_add(metrics_exporter_default_report_dir);
+	suite_add(metrics_added_file_exporter_single_log);
 	suite_add(metrics_add_exporter_survives_disable);
 	suite_add(metrics_add_exporter_while_enabled);
 	suite_add(metrics_add_exporter_joins_policy_exporters);

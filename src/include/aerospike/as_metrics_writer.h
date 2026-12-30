@@ -89,8 +89,7 @@ as_metrics_file_exporter_destroy(as_metrics_exporter* exporter);
  * @deprecated
  * Create the file writer and install it as a four-callback listener.
  * Prefer as_metrics_file_exporter_create() and as_metrics_policy_add_exporter().
- * A non-empty report_dir already installs this exporter when no listeners or
- * exporters are set.
+ * Enable already installs this exporter from report_dir. See as_metrics_policy.report_dir.
  */
 AS_EXTERN as_status
 as_metrics_writer_create(as_error* err, const as_metrics_policy* policy, as_metrics_listeners* listeners);

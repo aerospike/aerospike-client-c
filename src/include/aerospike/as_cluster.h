@@ -318,7 +318,15 @@ typedef struct as_cluster_s {
 	
 	/**
 	 * @private
-	 * Lock for metrics operations.
+	 * Protects the metrics setup: the enable state and settings, metrics_runtime, the
+	 * departed node samples, and app_id, which snapshots read. Also taken to add a
+	 * namespace or connection latency entry to a node, and to build a snapshot.
+	 *
+	 * Commands do not take it to update counters and latency buckets, which are atomic,
+	 * or to check metrics_enabled.
+	 *
+	 * A periodic export releases it while the exporters run, so a slow exporter does not
+	 * block tend. Disable releases it while it joins the metrics thread, which can need it.
 	 */
 	pthread_mutex_t metrics_lock;
 

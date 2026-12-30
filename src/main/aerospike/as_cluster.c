@@ -1950,6 +1950,7 @@ as_cluster_create(aerospike* as, as_error* err)
 	// Heap allocated cluster_name/app_id continue to be owned by as->config.
 	// Make a reference copy here.
 	cluster->cluster_name = config->cluster_name;
+	cluster->server_cluster_name = NULL;
 	as_cluster_set_app_id(cluster, config->app_id);
 
 	cluster->event_callback = config->event_callback;
@@ -2308,6 +2309,7 @@ as_cluster_destroy(as_cluster* cluster)
 
 	// Do not free cluster name because as->config owns it.
 	// cf_free(cluster->cluster_name);
+	cf_free(cluster->server_cluster_name);
 
 	// Do not free app_id because as->config owns it.
 	// cf_free(cluster->app_id);

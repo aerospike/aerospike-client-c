@@ -53,6 +53,14 @@ as_info_command_node(
 
 /**
  * @private
+ * Return true if an info request that failed with status left its connection usable, as when
+ * the server replied with an error.
+ */
+bool
+as_info_keep_connection(as_status status);
+
+/**
+ * @private
  * as_info_command_node() for tend. Adds no bytes to namespace metrics. See
  * as_info_command_tend().
  */

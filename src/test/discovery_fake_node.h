@@ -81,6 +81,9 @@ struct fnode_s {
 	// Reply to service-clear-std. Empty, the default, lets the client detect no load balancer.
 	char service_std[64];
 
+	// Reply to cluster-name.
+	char cluster_name[64];
+
 	// Reply to peers-generation.
 	uint32_t peers_gen;
 
@@ -179,6 +182,10 @@ fnode_set_empty_alt(fnode* n, bool empty_alt);
 // loopback looks like a load balancer in front of that address.
 void
 fnode_set_service_std(fnode* n, const char* service);
+
+// Set the cluster-name reply, for example "ERROR:4:unrecognized command".
+void
+fnode_set_cluster_name(fnode* n, const char* name);
 
 // Increment the peers-generation reply, so a client refreshes the peers of n.
 void

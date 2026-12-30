@@ -722,13 +722,16 @@ r17_check_auth_path(atf_test_result* __result__, bool async)
 	assert_not_null(strstr(r.message, "rejected"));
 	assert_not_null(strstr(r.message, "certificate_required"));
 
-	assert_true(r17_wait_rejected(&e, &before, 1));
-	uint32_t attempts = tnode_count(&e.node, TNODE_REJECTED) - before.rejected;
-
 	r17_counts after;
 	r17_read(&e, &after);
-	assert_true(attempts >= 1);
-	assert_int_eq(after.tls_failures - before.tls_failures, attempts);
+	uint32_t tls_failures = after.tls_failures - before.tls_failures;
+	assert_true(tls_failures >= 1);
+
+	// The node counts a rejection after it sends the alert, so its last count can come after the put
+	// returns.
+	assert_true(r17_wait_rejected(&e, &before, tls_failures));
+	uint32_t attempts = tnode_count(&e.node, TNODE_REJECTED) - before.rejected;
+	assert_int_eq(tls_failures, attempts);
 	assert_int_eq(after.auth_failures - before.auth_failures, 0);
 }
 

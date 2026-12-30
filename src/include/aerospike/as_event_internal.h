@@ -286,8 +286,7 @@ as_event_conn_begin(as_event_command* cmd)
  * path for the same attempt does not count it again. as_event_command_begin()
  * sets it for the next attempt. A full connection pool counts once per command,
  * including when the error callback of a command that runs out of retries passes
- * it again. A connection that fails to open does not count. See
- * as_node_add_attempt_failure().
+ * it again. See as_node_add_attempt_failure().
  */
 static inline void
 as_event_add_attempt_failure(as_event_command* cmd, as_status status, bool server_timeout)
@@ -300,10 +299,6 @@ as_event_add_attempt_failure(as_event_command* cmd, as_status status, bool serve
 			return;
 		}
 		cmd->metrics_pool_refused = true;
-	}
-	else if (cmd->state >= AS_ASYNC_STATE_CONNECT && cmd->state <= AS_ASYNC_STATE_AUTH_READ_BODY) {
-		// The connection was still opening.
-		return;
 	}
 	as_node_add_attempt_failure(metrics, status, server_timeout);
 }

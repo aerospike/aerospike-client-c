@@ -1066,15 +1066,17 @@ as_node_add_error(as_node* node, const char* ns, as_ns_metrics* metrics);
  * Record one failed attempt of a sampled command in the namespace snapshot
  * counters. Each failed attempt increments one counter, including an attempt
  * that a later retry recovers. metrics is NULL when the command was not
- * sampled, and nothing is recorded. Record not found and failures that never
- * reached the node (max error rate, invalid node) are not counted. A connection
- * pool's refusal at its connection limit (AEROSPIKE_ERR_NO_MORE_CONNECTIONS) is
- * an attempt, but the caller passes it only once per command, however many times
- * the pool refuses that command. A connection that fails to open or times out
- * while opening is not an attempt, because the command was not sent. The caller
- * does not pass it, and the node's connection failure counters count it. See
- * as_node_add_conn_open_failure(). server_timeout applies only to
- * AEROSPIKE_ERR_TIMEOUT. These counters do not change as_node_stats.error_count,
+ * sampled, and nothing is recorded. Record not found and a partition without a
+ * node (invalid node) are not counted. An attempt fails even if the command was
+ * not sent:
+ * - A connection opened for it fails or times out. The node's connection failure
+ *   counters count it too. See as_node_add_conn_open_failure().
+ * - The circuit breaker refuses it (AEROSPIKE_MAX_ERROR_RATE).
+ * - The connection pool refuses it at its connection limit
+ *   (AEROSPIKE_ERR_NO_MORE_CONNECTIONS). The caller passes this only once per
+ *   command, however many times the pool refuses that command.
+ *
+ * server_timeout applies only to AEROSPIKE_ERR_TIMEOUT. These counters do not change as_node_stats.error_count,
  * timeout_count, or key_busy_count. See as_metrics_namespace_snapshot.
  */
 AS_EXTERN void

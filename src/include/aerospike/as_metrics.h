@@ -157,8 +157,10 @@ typedef struct as_metrics_namespace_snapshot_s {
 	 * Command errors for this namespace since metrics were turned on.
 	 * Counted on each failed attempt of a sampled command. A node connection pool
 	 * that refuses a command at its connection limit counts once per command,
-	 * however many times it refuses it. A connection that fails to open is not
-	 * included. See as_metrics_node_snapshot.conn_open_failures.
+	 * however many times it refuses it. A connection opened for a command that is
+	 * refused or fails TLS or auth counts here and in
+	 * as_metrics_node_snapshot.conn_open_failures. A command refused because the
+	 * node reached as_config.max_error_rate counts here too.
 	 * Remainder after the split counters below. Timeouts, key busy, record too big,
 	 * and device overload are not included.
 	 * Not `as_ns_metrics.error_count`. See as_node_stats.error_count.
@@ -166,10 +168,9 @@ typedef struct as_metrics_namespace_snapshot_s {
 	uint64_t errors;
 
 	/**
-	 * Client timeouts (socket or total) since metrics were turned on.
-	 * Counted on each client timeout attempt of a sampled command. A connection
-	 * that times out while opening is not included. See
-	 * as_metrics_node_snapshot.conn_open_failures.
+	 * Client timeouts (connect, socket, or total) since metrics were turned on.
+	 * Counted on each client timeout attempt of a sampled command. A connect
+	 * timeout also counts in as_metrics_node_snapshot.conn_open_failures.
 	 * Not included in errors or server_timeouts.
 	 */
 	uint64_t client_timeouts;
@@ -363,7 +364,8 @@ typedef struct as_metrics_event_loop_snapshot_s {
  */
 typedef struct as_metrics_snapshot_s {
 	/**
-	 * Local timestamp, "YYYY-MM-DD HH:MM:SS". Same clock as the learn-metrics log.
+	 * UTC timestamp in ISO-8601 format, "YYYY-MM-DDTHH:MM:SSZ". The learn-metrics
+	 * log keeps local time.
 	 */
 	char timestamp[128];
 
@@ -390,7 +392,9 @@ typedef struct as_metrics_snapshot_s {
 	bool usage_metrics_enabled;
 
 	/**
-	 * Cluster name. Empty string when the cluster has no name.
+	 * Cluster name. as_config.cluster_name when set, otherwise the server's
+	 * cluster-name. Empty string when neither is set. With as_config.use_shm, only
+	 * the process that tends the cluster knows the server's name.
 	 */
 	char* cluster_name;
 
@@ -544,9 +548,8 @@ typedef struct as_metrics_snapshot_s {
 	uint32_t nodes_departed_count;
 
 	/**
-	 * True when `nodes_departed` has reached its cap of 256 entries. Nodes that
-	 * departed after that, before every exporter exported the earlier entries,
-	 * may be missing from the list.
+	 * True when `nodes_departed` has reached its cap of 256 entries. The list
+	 * keeps the most recent departures, so earlier ones may be missing.
 	 */
 	bool nodes_departed_possibly_truncated;
 
@@ -635,7 +638,7 @@ typedef struct as_metrics_policy_s {
 	 * - metrics.report_dir set: replaces report_dir. An empty value installs no
 	 *   file exporter.
 	 * - metrics.exporter file with no metrics.report_dir: installs the file
-	 *   exporter. An empty report_dir uses ".".
+	 *   exporter when report_dir is not empty.
 	 * - metrics.exporter none or custom: does not install the file exporter.
 	 * - metrics.enabled set, with neither metrics.report_dir nor metrics.exporter file:
 	 *   dynamic configuration owns the metrics state, so report_dir is empty and no file

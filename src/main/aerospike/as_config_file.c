@@ -5078,23 +5078,16 @@ as_config_file_read(
 			path, yaml.err.message);
 	}
 
-	// metrics.exporter file overrides an empty application report_dir only when
-	// metrics.report_dir is absent. An explicit empty metrics.report_dir stays
-	// empty and does not install the file writer.
 	as_metrics_policy* metrics = &config->policies.metrics;
 
 	bool file_selected = as_field_is_set(bitmap, AS_METRICS_EXPORTER) &&
 		metrics->metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE;
 
-	if (!as_field_is_set(bitmap, AS_METRICS_REPORT_DIR)) {
-		if (file_selected && metrics->report_dir[0] == '\0') {
-			as_strncpy(metrics->report_dir, ".", sizeof(metrics->report_dir));
-		}
-		else if (!file_selected && as_field_is_set(bitmap, AS_METRICS_ENABLE)) {
-			// Dynamic configuration owns the metrics state and did not ask for a metrics log. See
-			// as_metrics_policy.report_dir.
-			metrics->report_dir[0] = '\0';
-		}
+	if (!as_field_is_set(bitmap, AS_METRICS_REPORT_DIR) && !file_selected &&
+			as_field_is_set(bitmap, AS_METRICS_ENABLE)) {
+		// Dynamic configuration owns the metrics state and did not ask for a metrics log. See
+		// as_metrics_policy.report_dir.
+		metrics->report_dir[0] = '\0';
 	}
 
 	return AEROSPIKE_OK;
@@ -5479,14 +5472,9 @@ as_cluster_update_metrics(
 	if (as_field_is_set(bitmap, AS_METRICS_REPORT_DIR)) {
 		as_strncpy(trg->report_dir, src->report_dir, sizeof(trg->report_dir));
 	}
-	else if (as_field_is_set(bitmap, AS_METRICS_EXPORTER) &&
-			trg->metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE) {
-		// The file selected the writer and did not set metrics.report_dir.
-		// An explicit empty metrics.report_dir is copied above and installs nothing.
-		const char* dir = orig->report_dir[0] ? orig->report_dir : ".";
-		as_strncpy(trg->report_dir, dir, sizeof(trg->report_dir));
-	}
-	else if (as_field_is_set(bitmap, AS_METRICS_ENABLE)) {
+	else if (as_field_is_set(bitmap, AS_METRICS_ENABLE) &&
+			!(as_field_is_set(bitmap, AS_METRICS_EXPORTER) &&
+				trg->metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE)) {
 		// Dynamic configuration owns the metrics state and did not ask for a metrics log. See
 		// as_metrics_policy.report_dir.
 		trg->report_dir[0] = '\0';

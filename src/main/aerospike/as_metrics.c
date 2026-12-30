@@ -688,6 +688,25 @@ as_metrics_localtime(const time_t* now, struct tm* out)
 #endif
 }
 
+// Write the UTC time. See as_metrics_snapshot.timestamp.
+static void
+as_metrics_timestamp_utc(char* str, size_t str_size)
+{
+	time_t now = time(NULL);
+	struct tm utc;
+#if defined(_MSC_VER)
+	bool ok = gmtime_s(&utc, &now) == 0;
+#else
+	bool ok = gmtime_r(&now, &utc) != NULL;
+#endif
+
+	if (!ok) {
+		snprintf(str, str_size, "0000-00-00T00:00:00Z");
+		return;
+	}
+	strftime(str, str_size, "%Y-%m-%dT%H:%M:%SZ", &utc);
+}
+
 void
 as_metrics_timestamp(char* str, size_t str_size)
 {
@@ -1028,7 +1047,7 @@ as_metrics_snapshot_create_impl(
 	}
 
 	as_metrics_snapshot* snap = cf_calloc(1, sizeof(as_metrics_snapshot));
-	as_metrics_timestamp(snap->timestamp, sizeof(snap->timestamp));
+	as_metrics_timestamp_utc(snap->timestamp, sizeof(snap->timestamp));
 	snap->metrics_enabled = cluster->metrics_enabled;
 	snap->operational_metrics_enabled = operational;
 	snap->usage_metrics_enabled = cluster->metrics_enabled && cluster->metrics_usage_enabled;

@@ -364,7 +364,8 @@ typedef struct as_metrics_event_loop_snapshot_s {
  */
 typedef struct as_metrics_snapshot_s {
 	/**
-	 * Local timestamp, "YYYY-MM-DD HH:MM:SS". Same clock as the learn-metrics log.
+	 * UTC timestamp in ISO-8601 format, "YYYY-MM-DDTHH:MM:SSZ". The learn-metrics
+	 * log keeps local time.
 	 */
 	char timestamp[128];
 

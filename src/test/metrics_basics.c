@@ -580,9 +580,10 @@ metrics_identity_ok(const as_metrics_snapshot* metrics_snapshot)
 		return false;
 	}
 
-	// Local timestamp is "YYYY-MM-DD HH:MM:SS".
-	if (strlen(metrics_snapshot->timestamp) != 19 || metrics_snapshot->timestamp[4] != '-' || metrics_snapshot->timestamp[7] != '-' ||
-			metrics_snapshot->timestamp[10] != ' ' || metrics_snapshot->timestamp[13] != ':' || metrics_snapshot->timestamp[16] != ':') {
+	// UTC timestamp is "YYYY-MM-DDTHH:MM:SSZ".
+	if (strlen(metrics_snapshot->timestamp) != 20 || metrics_snapshot->timestamp[4] != '-' || metrics_snapshot->timestamp[7] != '-' ||
+			metrics_snapshot->timestamp[10] != 'T' || metrics_snapshot->timestamp[13] != ':' || metrics_snapshot->timestamp[16] != ':' ||
+			metrics_snapshot->timestamp[19] != 'Z') {
 		return false;
 	}
 

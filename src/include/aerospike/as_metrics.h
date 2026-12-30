@@ -636,7 +636,7 @@ typedef struct as_metrics_policy_s {
 	 * - metrics.report_dir set: replaces report_dir. An empty value installs no
 	 *   file exporter.
 	 * - metrics.exporter file with no metrics.report_dir: installs the file
-	 *   exporter. An empty report_dir uses ".".
+	 *   exporter when report_dir is not empty.
 	 * - metrics.exporter none or custom: does not install the file exporter.
 	 * - metrics.enabled set, with neither metrics.report_dir nor metrics.exporter file:
 	 *   dynamic configuration owns the metrics state, so report_dir is empty and no file

@@ -150,15 +150,6 @@ as_metrics_policy_merge(aerospike* as, const as_metrics_policy* src, as_metrics_
 				cfg->export_interval : src->export_interval,
 			sizeof(mrg->export_interval));
 
-		// metrics.exporter file overrides an application report_dir that is empty
-		// only when metrics.report_dir is absent. An explicit "" stays empty.
-		if (as_field_is_set(bitmap, AS_METRICS_EXPORTER) &&
-				!as_field_is_set(bitmap, AS_METRICS_REPORT_DIR) &&
-				cfg->metrics_exporter == AS_METRICS_BUILTIN_EXPORTER_FILE &&
-				mrg->report_dir[0] == '\0') {
-			as_strncpy(mrg->report_dir, ".", sizeof(mrg->report_dir));
-		}
-
 		mrg->latency_unit = as_field_is_set(bitmap, AS_METRICS_LATENCY_UNIT) ?
 			cfg->latency_unit : src->latency_unit;
 		mrg->operational_enabled = as_field_is_set(bitmap, AS_METRICS_OPERATIONAL) ?

@@ -4818,7 +4818,7 @@ TEST(metrics_dynamic_config_rejects_unknown_exporter, "metrics.exporter accepts 
 	assert_int_eq((int64_t)policy.report_size_limit, 0);
 }
 
-TEST(metrics_dynamic_config_file_overrides_empty_report_dir, "metrics.exporter file installs the writer when the application report_dir is empty")
+TEST(metrics_dynamic_config_file_keeps_empty_report_dir, "metrics.exporter file installs no writer when the application report_dir is empty")
 {
 	as_metrics_policy policy;
 	as_metrics_builtin_exporter exporter;
@@ -4830,7 +4830,7 @@ TEST(metrics_dynamic_config_file_overrides_empty_report_dir, "metrics.exporter f
 		&policy, true, NULL, &exporter));
 
 	assert_int_eq(exporter, AS_METRICS_BUILTIN_EXPORTER_FILE);
-	assert_string_eq(policy.report_dir, ".");
+	assert_string_eq(policy.report_dir, "");
 }
 
 TEST(metrics_dynamic_config_empty_report_dir_skips_file, "empty metrics.report_dir overrides the application directory")
@@ -5062,7 +5062,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_dynamic_config_export);
 	suite_add(metrics_dynamic_config_keeps_export_interval);
 	suite_add(metrics_dynamic_config_rejects_unknown_exporter);
-	suite_add(metrics_dynamic_config_file_overrides_empty_report_dir);
+	suite_add(metrics_dynamic_config_file_keeps_empty_report_dir);
 	suite_add(metrics_dynamic_config_empty_report_dir_skips_file);
 	suite_add(metrics_dynamic_config_empty_export_interval);
 	suite_add(metrics_dynamic_config_enabled_and_operational);

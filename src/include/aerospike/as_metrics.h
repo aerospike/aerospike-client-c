@@ -134,6 +134,21 @@ typedef struct as_metrics_latency_snapshot_s {
 	 * as_metrics_snapshot.latency_unit.
 	 */
 	uint64_t sum;
+
+	/**
+	 * Number of recorded samples. Equal to the sum of the bucket totals.
+	 */
+	uint64_t count;
+
+	/**
+	 * Smallest recorded sample, in the histogram unit. Zero when count is zero.
+	 */
+	uint64_t min;
+
+	/**
+	 * Largest recorded sample, in the histogram unit. Zero when count is zero.
+	 */
+	uint64_t max;
 } as_metrics_latency_snapshot;
 
 /**
@@ -644,7 +659,8 @@ typedef struct as_metrics_policy_s {
 	 * - metrics.exporter none or custom: does not install the file exporter.
 	 * - metrics.enabled set, with neither metrics.report_dir nor metrics.exporter file:
 	 *   dynamic configuration owns the metrics state, so report_dir is empty and no file
-	 *   exporter is installed. A policy passed to aerospike_enable_metrics() keeps its report_dir.
+	 *   exporter is installed. A policy passed to aerospike_enable_metrics() before
+	 *   dynamic configuration had a metrics section keeps its report_dir.
 	 * - No metrics.exporter key: installs the file exporter when report_dir is not
 	 *   empty and no exporters were added. Added exporters are called instead.
 	 *
@@ -739,12 +755,19 @@ typedef struct as_metrics_policy_s {
 	 * flag. Otherwise:
 	 * - The legacy metrics.enable key turns it on.
 	 * - metrics.enabled leaves this flag as set.
-	 * - When dynamic configuration does not enable metrics, aerospike_enable_metrics()
+	 * - When dynamic configuration has no metrics section, aerospike_enable_metrics()
 	 *   turns it on if the built-in learn-metrics file exporter or deprecated
 	 *   listeners are used, and leaves it as set for added exporters or an empty
 	 *   report_dir.
 	 *
-	 * Default: false
+	 * Default: true, so aerospike_enable_metrics() turns on metrics and
+	 * operational metrics, and applications that already call it keep their
+	 * latency and namespace metrics. This intentionally differs from dynamic
+	 * configuration, where extended.operational.enabled defaults to false and
+	 * metrics.enabled alone does not turn operational metrics on.
+	 * `as_config.policies.metrics` uses the dynamic configuration default. Set
+	 * extended.operational.enabled in the dynamic configuration file to make
+	 * both agree.
 	 */
 	bool operational_enabled;
 
@@ -777,8 +800,8 @@ typedef struct as_metrics_policy_s {
 
 	/**
 	 * @private
-	 * Should metrics be started as part of dynamic configuration. If aerospike_enable_metrics()
-	 * is called, metrics will automaticallly be enabled and this field is ignored.
+	 * Should metrics be started at connect. A dynamic configuration file with a metrics
+	 * section replaces this value. See aerospike_enable_metrics().
 	 * For internal use only.
 	 */
 	bool enable;
@@ -795,11 +818,14 @@ typedef struct as_metrics_policy_s {
 	 * owns these exporters. aerospike_enable_metrics() keeps them registered until
 	 * aerospike_disable_metrics() or aerospike_close(), so a dynamic configuration
 	 * restart keeps calling them. Destroy them only after that. Enabling again without
-	 * a policy also keeps them. Enabling again with another policy replaces them.
+	 * a policy also keeps them. Enabling again with another policy replaces them. When
+	 * dynamic configuration has a metrics section, aerospike_disable_metrics() is
+	 * ignored, so destroy them only after aerospike_close().
 	 *
-	 * They are called when dynamic configuration metrics.exporter is custom, and
-	 * when that key is not set. file uses the built-in writer instead. none does
-	 * not call them.
+	 * They join the exporters registered with aerospike_add_metrics_exporter(), and
+	 * are called when dynamic configuration metrics.exporter is custom, and when
+	 * that key is not set. file uses the built-in writer instead. none does not
+	 * call them.
 	 *
 	 * Default: NULL
 	 */
@@ -1072,6 +1098,14 @@ as_metrics_departed_move_to_prior(struct as_cluster_s* cluster, struct as_node_s
  * Usage metrics stay off unless the policy enables them.
  * A NULL policy uses the client config's metrics policy. See as_metrics_policy.exporters
  * for the exporters it keeps from an earlier call.
+ *
+ * A dynamic configuration file with a metrics section owns the metrics enable state, and
+ * metrics.enabled defaults to false there. While such a file is in use, this function
+ * and aerospike_disable_metrics() log a warning, change nothing and return AEROSPIKE_OK.
+ * The policy is not used either, so register exporters with
+ * aerospike_add_metrics_exporter(). Other metrics keys that the section leaves out keep
+ * the application's values, except report_dir. See as_metrics_policy.report_dir. A file
+ * without a metrics section does not affect metrics.
  */
 AS_EXTERN as_status
 aerospike_enable_metrics(struct aerospike_s* as, as_error* err, const as_metrics_policy* policy);
@@ -1088,11 +1122,32 @@ aerospike_get_metrics_snapshot(struct aerospike_s* as, as_error* err, as_metrics
 /**
  * Disable extended periodic cluster and node latency metrics.
  * Stops collection and periodic export. Exporters added with
- * as_metrics_policy_add_exporter() are not called again. The file exporter that
- * enable installed from report_dir writes a final cluster line and closes its file.
+ * as_metrics_policy_add_exporter() or aerospike_add_metrics_exporter() are not called
+ * again until metrics are enabled again. The file exporter that enable installed from
+ * report_dir writes a final cluster line and closes its file. Ignored when dynamic
+ * configuration has a metrics section. See aerospike_enable_metrics().
  */
 AS_EXTERN as_status
 aerospike_disable_metrics(struct aerospike_s* as, as_error* err);
+
+/**
+ * Register an exporter on the client, independent of enable. A registered exporter
+ * stays registered across aerospike_enable_metrics(), aerospike_disable_metrics() and
+ * dynamic configuration changes until aerospike_close(), so it is the way to register
+ * exporters when dynamic configuration owns the metrics enable state.
+ *
+ * Registered exporters are called after the exporters of the enabling policy, in
+ * registration order, whenever those would be called. See as_metrics_policy.exporters.
+ * An exporter in both lists is called once. When metrics are enabled, the metrics
+ * thread restarts to include the new exporter, without a final export and without
+ * restarting the counters.
+ *
+ * The application owns `exporter` and destroys it only after aerospike_close().
+ * Call after aerospike_connect(). On error the exporter is not registered. If the
+ * restart failed, metrics are off, as after a failed aerospike_enable_metrics().
+ */
+AS_EXTERN as_status
+aerospike_add_metrics_exporter(struct aerospike_s* as, as_error* err, as_metrics_exporter* exporter);
 
 #ifdef __cplusplus
 } // end extern "C"

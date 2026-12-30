@@ -56,6 +56,7 @@ typedef enum as_status_e {
 
 	/**
 	 * There is a conflict between metrics enable/disable and dynamic configuration metrics.
+	 * No longer returned. See aerospike_enable_metrics().
 	 */
 	AEROSPIKE_METRICS_CONFLICT = -20,
 

@@ -772,6 +772,7 @@ as_event_command_begin(as_event_loop* event_loop, as_event_command* cmd)
 
 	if (! as_node_valid_error_rate(cmd->node)) {
 		event_loop->errors++;
+		as_event_add_attempt_failure(cmd, AEROSPIKE_MAX_ERROR_RATE, false);
 
 		if (as_event_command_retry(cmd, true)) {
 			return;

@@ -28,6 +28,7 @@
 #include <aerospike/as_config_file.h>
 #include <aerospike/as_error.h>
 #include <aerospike/as_event.h>
+#include <aerospike/as_file.h>
 #include <aerospike/as_info.h>
 #include <aerospike/as_key.h>
 #include <aerospike/as_latency.h>
@@ -4455,6 +4456,16 @@ metrics_read_dynamic_client_config_policy(
 static bool
 metrics_write_file(const char* path, const char* body)
 {
+#if defined(_MSC_VER)
+	// as_file_has_changed() compares whole seconds on Windows, so tend misses a second
+	// change within the same second.
+	as_file_status status;
+
+	if (as_file_get_status(path, &status)) {
+		as_sleep(1100);
+	}
+#endif
+
 	FILE* fp = fopen(path, "w");
 
 	if (!fp) {

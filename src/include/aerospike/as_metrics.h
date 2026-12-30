@@ -408,8 +408,10 @@ typedef struct as_metrics_snapshot_s {
 
 	/**
 	 * Cluster name. as_config.cluster_name when set, otherwise the server's
-	 * cluster-name. Empty string when neither is set. With as_config.use_shm, only
-	 * the process that tends the cluster knows the server's name.
+	 * cluster-name. Empty string when neither is known. With as_config.use_shm, a
+	 * process learns the server's name only when it validates a node while tending
+	 * the cluster. Other processes copy nodes from shared memory, which does not
+	 * hold the name. Set as_config.cluster_name to report it from every process.
 	 */
 	char* cluster_name;
 

@@ -4125,7 +4125,9 @@ metrics_read_unopened(uint16_t port, uint32_t total_timeout, metrics_unopened_re
 {
 	as_config config;
 	as_config_init(&config);
-	// Keep tend from resetting the circuit breaker during the test.
+	// Keep tend from resetting the circuit breaker during the test. A window longer than
+	// max_error_rate is invalid. See as_config_massage_error_rate().
+	config.max_error_rate = 1000;
 	config.error_rate_window = 1000;
 	aerospike* client = metrics_connect_client(&config);
 

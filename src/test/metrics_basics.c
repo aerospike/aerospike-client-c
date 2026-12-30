@@ -1848,7 +1848,7 @@ metrics_dynamic_enable_operational(const char* yaml_body, bool file_exporter, bo
 	return status == AEROSPIKE_OK;
 }
 
-TEST(metrics_departed_keeps_newest, "nodes_departed drops its oldest entry at the cap and counts pooled connections as closed")
+TEST(metrics_departed_keeps_newest, "nodes_departed drops its oldest entry at the cap")
 {
 	as_config config;
 	as_config_init(&config);
@@ -1862,24 +1862,8 @@ TEST(metrics_departed_keeps_newest, "nodes_departed drops its oldest entry at th
 	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
 	as_metrics_policy_destroy(&policy);
 
-	// Leave a connection in the pool of the node that holds the key.
-	as_key key;
-	as_key_init_str(&key, "test", "metrics", "metrics-departed-cap");
-	as_record* rec = NULL;
-	aerospike_key_exists(client, &err, NULL, &key, &rec);
-	as_record_destroy(rec);
-	as_key_destroy(&key);
-
 	as_cluster* cluster = client->cluster;
-	as_nodes* nodes = as_nodes_reserve(cluster);
-	as_node* node = NULL;
-
-	for (uint32_t i = 0; i < nodes->size; i++) {
-		if (as_node_get_sync_conns_opened(nodes->array[i]) > 0) {
-			node = nodes->array[i];
-			break;
-		}
-	}
+	as_node* node = as_node_get_random(cluster);
 
 	// This simulates only the metrics side of nodes leaving. See
 	// metrics_rejoin_leaves_nodes_departed. The failure count tells the entries apart.
@@ -1892,15 +1876,16 @@ TEST(metrics_departed_keeps_newest, "nodes_departed drops its oldest entry at th
 		as_metrics_runtime_node_close(&err, cluster, node);
 		pthread_mutex_unlock(&cluster->metrics_lock);
 	}
-	as_nodes_release(nodes);
+
+	if (node_found) {
+		as_node_release(node);
+	}
 
 	as_metrics_snapshot* metrics_snapshot = NULL;
 	as_status snapshot_status = aerospike_get_metrics_snapshot(client, &err, &metrics_snapshot);
 	uint32_t departed_count = 0;
 	uint32_t oldest_open_failures = 0;
 	uint32_t newest_open_failures = 0;
-	uint32_t newest_in_pool = UINT32_MAX;
-	uint32_t newest_closed = 0;
 	bool possibly_truncated = false;
 
 	if (snapshot_status == AEROSPIKE_OK) {
@@ -1908,11 +1893,8 @@ TEST(metrics_departed_keeps_newest, "nodes_departed drops its oldest entry at th
 		possibly_truncated = metrics_snapshot->nodes_departed_possibly_truncated;
 
 		if (departed_count > 0) {
-			as_metrics_node_snapshot* newest_node = metrics_snapshot->nodes_departed[departed_count - 1];
 			oldest_open_failures = metrics_snapshot->nodes_departed[0]->conn_open_failures;
-			newest_open_failures = newest_node->conn_open_failures;
-			newest_in_pool = newest_node->sync.in_pool;
-			newest_closed = newest_node->sync.closed;
+			newest_open_failures = metrics_snapshot->nodes_departed[departed_count - 1]->conn_open_failures;
 		}
 		as_metrics_snapshot_destroy(metrics_snapshot);
 	}
@@ -1926,8 +1908,78 @@ TEST(metrics_departed_keeps_newest, "nodes_departed drops its oldest entry at th
 	assert_true(possibly_truncated);
 	assert_int_eq(oldest_open_failures, 1);
 	assert_int_eq(newest_open_failures, max_departed);
-	assert_int_eq(newest_in_pool, 0);
-	assert_true(newest_closed > 0);
+}
+
+TEST(metrics_departed_closes_pooled, "a departed node's final values count its pooled connections as closed")
+{
+	as_config config;
+	as_config_init(&config);
+	aerospike* client = metrics_connect_client(&config);
+	assert_not_null(client);
+
+	as_metrics_policy policy;
+	metrics_policy_init_without_default_file_exporter(&policy);
+	as_error err;
+	as_status enable_status = aerospike_enable_metrics(client, &err, &policy);
+	as_metrics_policy_destroy(&policy);
+
+	// Leave a connection in the pool of the node that holds the key.
+	as_key key;
+	as_key_init_str(&key, "test", "metrics", "metrics-departed-pooled");
+	as_record* rec = NULL;
+	aerospike_key_exists(client, &err, NULL, &key, &rec);
+	as_record_destroy(rec);
+	as_key_destroy(&key);
+
+	as_cluster* cluster = client->cluster;
+	as_nodes* nodes = as_nodes_reserve(cluster);
+	uint32_t live_in_pool = 0;
+	uint32_t live_closed = 0;
+
+	// This simulates only the metrics side of a node leaving. See
+	// metrics_rejoin_leaves_nodes_departed.
+	for (uint32_t i = 0; i < nodes->size && live_in_pool == 0; i++) {
+		as_node* node = nodes->array[i];
+		as_metrics_node_snapshot* live_node = NULL;
+
+		pthread_mutex_lock(&cluster->metrics_lock);
+		as_metrics_node_snapshot_create(node, &live_node);
+		live_in_pool = live_node->sync.in_pool;
+		live_closed = live_node->sync.closed;
+
+		if (live_in_pool > 0) {
+			as_metrics_runtime_node_close(&err, cluster, node);
+		}
+		pthread_mutex_unlock(&cluster->metrics_lock);
+		as_metrics_node_snapshot_destroy(live_node);
+	}
+	as_nodes_release(nodes);
+
+	as_metrics_snapshot* metrics_snapshot = NULL;
+	as_status snapshot_status = aerospike_get_metrics_snapshot(client, &err, &metrics_snapshot);
+	uint32_t departed_count = 0;
+	uint32_t departed_in_pool = UINT32_MAX;
+	uint32_t departed_closed = 0;
+
+	if (snapshot_status == AEROSPIKE_OK) {
+		departed_count = metrics_snapshot->nodes_departed_count;
+
+		if (departed_count > 0) {
+			as_metrics_node_snapshot* departed_node = metrics_snapshot->nodes_departed[0];
+			departed_in_pool = departed_node->sync.in_pool;
+			departed_closed = departed_node->sync.closed;
+		}
+		as_metrics_snapshot_destroy(metrics_snapshot);
+	}
+	aerospike_close(client, &err);
+	aerospike_destroy(client);
+
+	assert_int_eq(enable_status, AEROSPIKE_OK);
+	assert_true(live_in_pool > 0);
+	assert_int_eq(snapshot_status, AEROSPIKE_OK);
+	assert_int_eq(departed_count, 1);
+	assert_int_eq(departed_in_pool, 0);
+	assert_int_eq(departed_closed, live_closed + live_in_pool);
 }
 
 TEST(metrics_server_cluster_name, "the snapshot has the server's cluster-name when the config sets none")
@@ -5166,6 +5218,7 @@ SUITE(metrics_basics, "metrics snapshot and exporter tests")
 	suite_add(metrics_rejoin_after_enable_drops_old_counts);
 	suite_add(metrics_departed_per_exporter);
 	suite_add(metrics_departed_keeps_newest);
+	suite_add(metrics_departed_closes_pooled);
 	suite_add(metrics_server_cluster_name);
 	suite_add(metrics_server_cluster_name_error);
 	suite_add(metrics_export_outside_lock);
